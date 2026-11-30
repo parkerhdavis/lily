@@ -34,18 +34,62 @@ The plan carries `keep_with_next`, `page_break_before`, and `keep_together` on a
 
 When the Lily app invokes the agent, it passes the client directory, plan, document, and output directory in the prompt and sets `LILY_AGENT_OUT`, `LILY_AGENT_CLIENT`, `LILY_AGENT_PLAN`, `LILY_AGENT_DOCX`, and `LILY_AGENT_REPO`. In that mode the agent writes three files instead of editing the client:
 
-- `$LILY_AGENT_OUT/proposal.lily`: a copy of the client `.lily` with only `variables` and `contact_bindings` changed.
+- `$LILY_AGENT_OUT/draft-spec.json`: the structured draft specification described below.
 - `$LILY_AGENT_OUT/flags.json`: a JSON array of objects with `severity` (`info`, `warning`, or `gap`), `message`, and an optional `path`.
 - `$LILY_AGENT_OUT/summary.md`: a short explanation of every proposed change and flag.
 
-The app renders the proposal as a candidate, shows the diff and flags, and the attorney approves before the client or the document changes. In this mode, never edit the client's `.lily`, the plan, or the document.
+The app validates the specification, renders it as a candidate, shows the diff and flags, and the attorney approves before the client or the document changes. In this mode, never edit the client's `.lily`, the plan, or the document. The app still accepts an older `proposal.lily` (a copy of the client `.lily` with only `variables` and `contact_bindings` changed) from a previous agent, but `draft-spec.json` is the current output.
+
+## Draft Specification
+
+The specification names the plan it was written against and carries every choice the candidate needs. Fields marked optional may be omitted.
+
+```json
+{
+  "lily_type": "draft-spec",
+  "version": 1,
+  "plan_id": "gpoa-template",
+  "plan_version": 1,
+  "variables": { "Client County": "Arapahoe" },
+  "contact_bindings": {},
+  "remove_bindings": ["Guardian"],
+  "parameters": { "Distribution Age": "30" },
+  "blocks": { "include": ["pour-over-residue"], "exclude": [] },
+  "clauses": { "include": ["family-married"], "exclude": ["family-single"] },
+  "custom_clauses": [
+    {
+      "id": "library-bequest",
+      "title": "Special Bequest",
+      "text": "I give my library to {Tangible Property Recipient}.",
+      "placement": { "after_block": "block-042" },
+      "source": "Client answer: give the library to my daughter.",
+      "explanation": "The plan has no library bequest.",
+      "conflicts_with": []
+    }
+  ],
+  "waivers": ["Successor Trustee"],
+  "explanation": [
+    {
+      "change": "Selected the married-settlors clause.",
+      "reason": "The client record says the settlors are married.",
+      "citations": [{ "field": "Has Spouse", "value": "true" }]
+    }
+  ]
+}
+```
+
+`variables` are written over the client's current values, and `contact_bindings` are merged in rather than replacing the map. `remove_bindings` names roles the composer wants cleared. `parameters` are extra values merged into the client variables for the candidate render, so a custom clause can use one by name. A `{Name}` in a custom clause must be a declared plan slot or a parameter.
+
+Place a custom clause after the body paragraph it continues, not after a heading. The candidate inherits the anchor paragraph's direct formatting, so the anchor is also the clause's visual style.
+
+The validator rejects an unknown block, clause, excerpt, or anchor; an included block or clause whose condition is false; a missing required slot or role without a waiver; a signature block or clause in the exclude list; a conflicting clause pair; an unresolved term or cross-reference; a duplicate custom clause; and a custom clause without text, a source, a unique ID, or a resolvable placeholder. It warns when an exclusion drops a condition that is currently true, when a waiver names nothing missing, and when a custom clause has no explanation.
 
 ## Rules
 
 - Never edit OOXML. The plan, the client data, and the approved clauses are the only inputs.
-- Never invent legal text. Use approved clauses. If the plan cannot express the intent, record a gap with the proposed clause and a reason.
-- Never fill a missing required value with a guess.
-- Never flip a condition to fit a narrative. Conditions follow the client facts.
+- Never invent legal text. Use approved clauses. If the plan cannot express the intent, record a gap or propose a custom clause with its source and explanation, and let the attorney approve it.
+- Never fill a missing required value with a guess. A missing required slot or role is either filled from the client's answers or named in `waivers`.
+- Never flip a condition to fit a narrative. Conditions follow the client facts; an included block or clause must have a true condition.
 - Keep client data local. Draft outputs go under `.tmp/draft/` in the task's worktree, or `~/.opencode/.tmp/<task>/` when there is no worktree.
 - The attorney's approval is the gate. Assist mode means propose, show, and wait.
 
@@ -54,7 +98,9 @@ The app renders the proposal as a candidate, shows the diff and flags, and the a
 - Every required slot has a value, and every optional empty value is deliberate.
 - Every condition evaluates to a known result; no unknown fact silently falls to false.
 - No unresolved cross-references or raw placeholders.
-- The diff contains only intended data fills, condition flips, clause selections, or flagged prose.
+- The diff contains only intended data fills, condition flips, clause selections, custom clauses, or flagged prose.
+- Every selected block and clause exists, its condition is true, and every required slot and role is filled or explicitly waived.
+- Every custom clause has a source, an explanation, a unique ID, and an anchor that is present and active.
 - The clause versions are approved and pinned.
 - The rendered document keeps the template's formatting. Spot-check the signature, notary, and any inserted paragraph.
 
@@ -83,4 +129,4 @@ The `plan render` command resolves the plan's `layout` path relative to the plan
 
 - Template authoring and compilation: the `lily-template-author` skill.
 - The plan schema, clause model, and excerpt model: the Lily design note in the software wiki.
-- The app's agent mode reads `proposal.lily`, `flags.json`, and `summary.md` and shows the candidate, diff, and flags for approval.
+- The app's agent mode reads `draft-spec.json`, `flags.json`, and `summary.md`, validates the specification, and shows the candidate, diff, and flags for approval.

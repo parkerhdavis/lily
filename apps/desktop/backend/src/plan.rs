@@ -68,6 +68,12 @@ pub struct DocumentPlan {
 	/// List-group definitions keyed by the `list` name used on blocks.
 	#[serde(default)]
 	pub lists: HashMap<String, ListGroup>,
+	/// Block IDs a composer may not remove.
+	#[serde(default)]
+	pub required_blocks: Vec<String>,
+	/// Clause ID pairs a composer may not select together.
+	#[serde(default)]
+	pub clause_conflicts: Vec<Vec<String>>,
 	/// Compiler metadata, including the source template path.
 	#[serde(default)]
 	pub metadata: Option<Value>,
@@ -1720,8 +1726,8 @@ fn non_breaking_hyphens_between(
 		return None;
 	}
 	let mut positions = Vec::new();
-	for index in from..to {
-		match items[index] {
+	for (index, item) in items.iter().enumerate().take(to).skip(from) {
+		match item {
 			SourceItem::Character('\u{2011}') => positions.push(index),
 			_ => return None,
 		}
@@ -2687,6 +2693,8 @@ pub struct PlanAudit {
     pub refs: Vec<String>,
     pub roles: Vec<String>,
     pub missing_roles: Vec<String>,
+    /// Clauses that contributed to the enabled blocks, in selection order.
+    pub selected_clauses: Vec<String>,
 }
 
 fn condition_names(condition: &Value, names: &mut Vec<String>) {
@@ -2731,6 +2739,7 @@ fn collect_audit_nodes(
     roles: &mut Vec<String>,
     conditions: &mut Vec<(String, Value)>,
     visited_clauses: &mut HashSet<String>,
+    selected_clauses: &mut Vec<String>,
 ) {
     for node in nodes {
         match node {
@@ -2755,6 +2764,9 @@ fn collect_audit_nodes(
                         continue;
                     }
                 }
+                if !selected_clauses.contains(clause) {
+                    selected_clauses.push(clause.clone());
+                }
                 if visited_clauses.insert(clause.clone()) {
                     collect_audit_nodes(
                         plan,
@@ -2767,6 +2779,7 @@ fn collect_audit_nodes(
                         roles,
                         conditions,
                         visited_clauses,
+                        selected_clauses,
                     );
                 }
             }
@@ -2803,6 +2816,7 @@ pub fn audit_plan(plan: &DocumentPlan, data: &DataView) -> PlanAudit {
     let mut roles: Vec<String> = Vec::new();
     let mut conditions: Vec<(String, Value)> = Vec::new();
     let mut visited_clauses: HashSet<String> = HashSet::new();
+    let mut selected_clauses: Vec<String> = Vec::new();
     for block in &plan.blocks {
         if let Some(condition) = &block.when {
             conditions.push((block.id.clone(), condition.clone()));
@@ -2821,6 +2835,7 @@ pub fn audit_plan(plan: &DocumentPlan, data: &DataView) -> PlanAudit {
             &mut roles,
             &mut conditions,
             &mut visited_clauses,
+            &mut selected_clauses,
         );
     }
     used_slots.sort();
@@ -2829,6 +2844,8 @@ pub fn audit_plan(plan: &DocumentPlan, data: &DataView) -> PlanAudit {
     refs.sort();
     roles.sort();
     roles.dedup();
+    selected_clauses.sort();
+    selected_clauses.dedup();
     let missing_roles: Vec<String> = roles
         .iter()
         .filter(|role| data.role_names(role, "full_name").is_empty())
@@ -2931,11 +2948,12 @@ pub fn audit_plan(plan: &DocumentPlan, data: &DataView) -> PlanAudit {
         refs,
         roles,
         missing_roles,
+        selected_clauses,
     }
 }
 
 /// Read a plan and remember the directory its excerpt paths resolve against.
-fn read_plan_file(plan_path: &Path) -> Result<DocumentPlan, String> {
+pub fn read_plan_file(plan_path: &Path) -> Result<DocumentPlan, String> {
 	let plan_text = fs::read_to_string(plan_path)
 		.map_err(|error| format!("Failed to read plan {}: {}", plan_path.display(), error))?;
 	let mut plan: DocumentPlan = serde_json::from_str(&plan_text)
@@ -2950,7 +2968,7 @@ fn read_plan_file(plan_path: &Path) -> Result<DocumentPlan, String> {
 /// Replace excerpt blocks with the blocks of the plan they point to, so an
 /// audit reports data gaps inside a selected excerpt. Excerpt block ids are
 /// prefixed with the parent block id; clause references keep their own names.
-fn inline_excerpts(plan: &DocumentPlan, data: &DataView) -> Result<DocumentPlan, String> {
+pub fn inline_excerpts(plan: &DocumentPlan, data: &DataView) -> Result<DocumentPlan, String> {
 	let mut expanded = DocumentPlan {
 		blocks: Vec::new(),
 		..plan.clone()
@@ -2980,6 +2998,12 @@ fn inline_excerpts(plan: &DocumentPlan, data: &DataView) -> Result<DocumentPlan,
 		}
 		for (name, slot) in nested.slots {
 			expanded.slots.entry(name).or_insert(slot);
+		}
+		for (id, term) in nested.terms {
+			expanded.terms.entry(id).or_insert(term);
+		}
+		for (name, list) in nested.lists {
+			expanded.lists.entry(name).or_insert(list);
 		}
 	}
 	Ok(expanded)
@@ -3057,7 +3081,17 @@ pub fn render_plan(
 	document_path: Option<&Path>,
 ) -> Result<RenderReport, String> {
 	let plan = read_plan_file(plan_path)?;
+	render_plan_struct(&plan, client_dir, skeleton_path, output_path, document_path)
+}
 
+/// Render an already-read plan, including any composer selections applied to it.
+pub fn render_plan_struct(
+	plan: &DocumentPlan,
+	client_dir: &Path,
+	skeleton_path: &Path,
+	output_path: &Path,
+	document_path: Option<&Path>,
+) -> Result<RenderReport, String> {
 	// Resolve contact-derived variables exactly as the app does before a fill.
 	lily_file::resolve_contact_variables(client_dir.to_string_lossy().to_string())?;
 	let lily = lily_file::read_lily_file(&client_dir.to_string_lossy())?;
@@ -3104,7 +3138,7 @@ pub fn render_plan(
 	let mut used = ClauseUsage::new();
 	let edited = edit_body(
 		&document_xml,
-		&plan,
+		plan,
 		&view,
 		&sources,
 		&mut warnings,
@@ -3114,7 +3148,7 @@ pub fn render_plan(
 		Some((document, count)) => (String::new(), count, Some(document)),
 		None => {
 			let (body, count) =
-				render_body_traced(&plan, &view, &sources, &mut warnings, &mut used)?;
+				render_body_traced(plan, &view, &sources, &mut warnings, &mut used)?;
 			(body, count, None)
 		}
 	};
@@ -3193,7 +3227,7 @@ pub fn render_plan(
 	};
 
 	Ok(RenderReport {
-		plan_id: plan.id,
+		plan_id: plan.id.clone(),
 		plan_version: plan.version,
 		output: output_path.to_string_lossy().to_string(),
 		blocks_rendered,
@@ -3225,6 +3259,8 @@ pub struct PlanCandidateReport {
 	pub summary: String,
 	#[serde(default)]
 	pub proposal_path: String,
+	#[serde(default)]
+	pub draft_spec_path: Option<String>,
 	pub provenance: DraftProvenance,
 }
 
@@ -3301,6 +3337,7 @@ pub fn render_plan_candidate(
 		flags: Vec::new(),
 		summary: String::new(),
 		proposal_path: String::new(),
+		draft_spec_path: None,
 		provenance: report.provenance,
 	})
 }
@@ -3995,6 +4032,8 @@ mod tests {
 			slots: HashMap::new(),
 			terms: HashMap::new(),
 			lists: HashMap::new(),
+			required_blocks: Vec::new(),
+			clause_conflicts: Vec::new(),
 			metadata: None,
 			base_dir: PathBuf::new(),
 		};
@@ -4036,6 +4075,8 @@ mod tests {
 			slots: HashMap::new(),
 			terms: HashMap::new(),
 			lists: HashMap::new(),
+			required_blocks: Vec::new(),
+			clause_conflicts: Vec::new(),
 			metadata: None,
 			base_dir: PathBuf::new(),
 		};
@@ -4088,6 +4129,8 @@ mod tests {
 			slots: HashMap::new(),
 			terms: HashMap::new(),
 			lists: HashMap::new(),
+			required_blocks: Vec::new(),
+			clause_conflicts: Vec::new(),
 			metadata: None,
 			base_dir: PathBuf::new(),
 		};
@@ -4177,6 +4220,8 @@ mod tests {
 			slots: HashMap::new(),
 			terms: HashMap::new(),
 			lists: HashMap::new(),
+			required_blocks: Vec::new(),
+			clause_conflicts: Vec::new(),
 			metadata: None,
 			base_dir: PathBuf::new(),
 		}
@@ -4966,6 +5011,47 @@ mod tests {
 			audit.conditions[0].variables.get("has_spouse"),
 			Some(&Some("true".to_string()))
 		);
+	}
+
+	#[test]
+	fn audit_lists_only_the_clauses_that_render() {
+		let mut plan = test_plan(vec![test_block(
+			"body",
+			"paragraph",
+			vec![
+				ContentNode::Clause {
+					clause: "chosen".to_string(),
+					when: None,
+				},
+				ContentNode::Clause {
+					clause: "inactive".to_string(),
+					when: None,
+				},
+			],
+			None,
+		)]);
+		plan.clauses.insert(
+			"chosen".to_string(),
+			Clause {
+				id: "chosen".to_string(),
+				version: 1,
+				title: String::new(),
+				body: vec![],
+				when: None,
+			},
+		);
+		plan.clauses.insert(
+			"inactive".to_string(),
+			Clause {
+				id: "inactive".to_string(),
+				version: 1,
+				title: String::new(),
+				body: vec![],
+				when: Some(json!({"eq": ["Has Spouse", false]})),
+			},
+		);
+		let audit = audit_plan(&plan, &view());
+		assert_eq!(audit.selected_clauses, vec!["chosen".to_string()]);
 	}
 
 	#[test]

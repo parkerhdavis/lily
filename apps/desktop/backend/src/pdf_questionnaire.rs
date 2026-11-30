@@ -1087,7 +1087,7 @@ fn read_releases(
 		label: label.to_string(),
 		assignments: Vec::new(),
 	};
-	for name in freeform.split(|character| character == '\n' || character == ';') {
+	for name in freeform.split(['\n', ';']) {
 		let name = name.trim();
 		if name.is_empty() {
 			continue;

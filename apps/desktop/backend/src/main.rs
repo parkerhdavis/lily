@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod draft_spec;
 mod docx_ops;
 mod history;
 mod lily_file;

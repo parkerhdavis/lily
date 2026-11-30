@@ -57,8 +57,17 @@ pub struct AgentProvenance {
     pub model: Option<String>,
     /// SHA-256 of the prompt sent to the agent.
     pub prompt_hash: String,
-    /// Where the agent wrote `proposal.lily`.
+    /// Where the agent wrote `proposal.lily` or `draft-spec.json`.
     pub proposal_path: String,
+    /// Where the agent wrote its structured draft specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_spec_path: Option<String>,
+    /// SHA-256 of the specification bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_spec_hash: Option<String>,
+    /// IDs of the custom clauses the specification added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_clauses: Vec<String>,
     pub flags: FlagSummary,
 }
 
@@ -280,6 +289,9 @@ mod tests {
             model: None,
             prompt_hash: "abc".to_string(),
             proposal_path: "/tmp/proposal.lily".to_string(),
+            draft_spec_path: None,
+            draft_spec_hash: None,
+            custom_clauses: Vec::new(),
             flags: FlagSummary::default(),
         });
         record.approve(None);

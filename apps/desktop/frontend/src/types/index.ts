@@ -122,6 +122,9 @@ export interface AgentProvenance {
 	model?: string | null;
 	prompt_hash: string;
 	proposal_path: string;
+	draft_spec_path?: string | null;
+	draft_spec_hash?: string | null;
+	custom_clauses?: string[];
 	flags: FlagSummary;
 }
 
@@ -512,6 +515,7 @@ export interface PlanAudit {
 	refs: string[];
 	roles: string[];
 	missing_roles: string[];
+	selected_clauses: string[];
 }
 
 /** One saved version of a client document. */
@@ -547,6 +551,7 @@ export interface PlanCandidateReport {
 	flags: AgentFlag[];
 	summary: string;
 	proposal_path: string;
+	draft_spec_path?: string | null;
 	provenance?: DraftProvenance | null;
 }
 
