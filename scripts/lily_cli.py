@@ -1582,6 +1582,39 @@ def command_plan_render(args) -> None:
 		"--output",
 		str(Path(args.output).expanduser().resolve()),
 	]
+	if args.spec:
+		command.extend(["--spec", str(Path(args.spec).expanduser().resolve())])
+	if args.json:
+		command.append("--json")
+	result = subprocess.run(command)
+	raise SystemExit(result.returncode)
+
+
+def command_plan_validate_spec(args) -> None:
+	binary = resolve_render_binary()
+	if not binary.is_file():
+		fail(
+			f"lily-render not found: {binary}\n"
+			"Build it with: cargo build --bin lily-render (from apps/desktop/backend)"
+		)
+
+	plan_path = Path(args.plan).expanduser().resolve()
+	if not plan_path.is_file():
+		fail(f"Plan not found: {plan_path}")
+	spec_path = Path(args.spec).expanduser().resolve()
+	if not spec_path.is_file():
+		fail(f"Specification not found: {spec_path}")
+
+	command = [
+		str(binary),
+		"--plan",
+		str(plan_path),
+		"--client-dir",
+		str(Path(args.client_dir).expanduser().resolve()),
+		"--spec",
+		str(spec_path),
+		"--validate-spec",
+	]
 	if args.json:
 		command.append("--json")
 	result = subprocess.run(command)
@@ -1661,8 +1694,21 @@ def build_parser() -> argparse.ArgumentParser:
 		help="Layout skeleton .docx; defaults to the plan's layout path",
 	)
 	plan_render.add_argument("--output", required=True, help="Output .docx path")
+	plan_render.add_argument(
+		"--spec",
+		help="Structured draft specification to validate and apply before rendering",
+	)
 	plan_render.add_argument("--json", action="store_true", help="Print the render report as JSON")
 	plan_render.set_defaults(func=command_plan_render)
+	plan_validate = plan_sub.add_parser(
+		"validate-spec",
+		help="Validate a structured draft specification against a plan and client",
+	)
+	plan_validate.add_argument("--plan", required=True, help="Path to the plan JSON")
+	plan_validate.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
+	plan_validate.add_argument("--spec", required=True, help="Path to the draft specification JSON")
+	plan_validate.add_argument("--json", action="store_true", help="Print the validation report as JSON")
+	plan_validate.set_defaults(func=command_plan_validate_spec)
 	plan_audit = plan_sub.add_parser(
 		"audit",
 		help="Report slot coverage, empty values, and condition results for a client",

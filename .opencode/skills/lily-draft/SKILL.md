@@ -40,6 +40,12 @@ When the Lily app invokes the agent, it passes the client directory, plan, docum
 
 The app validates the specification, renders it as a candidate, shows the diff and flags, and the attorney approves before the client or the document changes. In this mode, never edit the client's `.lily`, the plan, or the document. The app still accepts an older `proposal.lily` (a copy of the client `.lily` with only `variables` and `contact_bindings` changed) from a previous agent, but `draft-spec.json` is the current output.
 
+Before finishing, validate the specification yourself and fix every error:
+
+```bash
+scripts/lily plan validate-spec --plan <plan.json> --client-dir <client-dir>   --spec "$LILY_AGENT_OUT/draft-spec.json" --json
+```
+
 ## Draft Specification
 
 The specification names the plan it was written against and carries every choice the candidate needs. Fields marked optional may be omitted.
@@ -117,8 +123,10 @@ scripts/lily layout --docx .tmp/draft/<name>.docx \
 
 # Individual steps
 scripts/lily plan audit --plan <plan.json> --client-dir <client-dir> --json
+scripts/lily plan validate-spec --plan <plan.json> --client-dir <client-dir> \
+  --spec <spec.json> --json
 scripts/lily plan render --plan <plan.json> --client-dir <client-dir> \
-  --output .tmp/draft/<name>.docx --json
+  --spec <spec.json> --output .tmp/draft/<name>.docx --json
 scripts/lily docx text .tmp/draft/<name>.docx
 scripts/lily docx diff <existing.docx> .tmp/draft/<name>.docx
 ```

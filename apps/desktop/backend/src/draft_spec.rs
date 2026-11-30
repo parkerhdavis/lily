@@ -9,6 +9,7 @@
 
 use crate::lily_file::{self, LilyFile};
 use crate::plan::{self, Block, Clause, ContentNode, DataView, DocumentPlan};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -94,6 +95,18 @@ pub struct Explanation {
 pub struct Citation {
     pub field: String,
     pub value: String,
+}
+
+/// An approved specification kept with the client record, keyed by document
+/// filename. The full specification preserves the custom clauses' text,
+/// sources, placement, and explanation after the agent output is removed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftSpecRecord {
+    pub spec: DraftSpec,
+    pub spec_hash: String,
+    pub approved_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

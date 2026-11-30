@@ -106,7 +106,15 @@ Write exactly these files in the output directory:
 - `flags.json`: a JSON array of objects with `severity` (`info`, `warning`, or `gap`), `message`, and an optional `path`.
 - `summary.md`: a short explanation of every proposed change and every flag.
 
-Do not edit the client's .lily file, the plan, or the document. Do not edit OOXML. The app still accepts an older `proposal.lily` from a previous agent, but it reads `draft-spec.json` when one is written. Finish when those three files are written.
+Do not edit the client's .lily file, the plan, or the document. Do not edit OOXML. The app still accepts an older `proposal.lily` from a previous agent, but it reads `draft-spec.json` when one is written.
+
+Before finishing, validate the specification and fix every error:
+
+```
+scripts/lily plan validate-spec --plan {plan} --client-dir {client} --spec {out}/draft-spec.json --json
+```
+
+Finish when the three files are written and the specification validates.
 "#,
         client = client_dir.display(),
         plan = plan_path.display(),
@@ -299,7 +307,7 @@ pub fn run_draft_agent(
             &temp_client,
             Path::new(&skeleton_path),
             &candidate,
-            None,
+            Some(docx),
         )
         .inspect_err(|_| {
             let _ = fs::remove_dir_all(&out_dir);
@@ -342,7 +350,7 @@ pub fn run_draft_agent(
             &temp_client,
             Path::new(&skeleton_path),
             &candidate,
-            None,
+            Some(docx),
         )
         .inspect_err(|_| {
             let _ = fs::remove_dir_all(&out_dir);
@@ -423,16 +431,31 @@ pub fn approve_agent_candidate(
     let proposal_text = fs::read_to_string(&proposal_path)
         .map_err(|error| format!("Failed to read proposal {}: {}", proposal_path, error))?;
     let current = lily_file::read_lily_file(&client_dir)?;
-    let merged = match serde_json::from_str::<draft_spec::DraftSpec>(&proposal_text) {
-        Ok(spec) if spec.lily_type == "draft-spec" => {
-            draft_spec::build_client_from_spec(&current, &spec)
+    let (mut merged, spec_record) =
+        match serde_json::from_str::<draft_spec::DraftSpec>(&proposal_text) {
+            Ok(spec) if spec.lily_type == "draft-spec" => {
+                let merged = draft_spec::build_client_from_spec(&current, &spec);
+                let record = draft_spec::DraftSpecRecord {
+                    spec,
+                    spec_hash: provenance::sha256_hex(proposal_text.as_bytes()),
+                    approved_at: chrono::Utc::now(),
+                    approved_by: approved_by.clone(),
+                };
+                (merged, Some(record))
+            }
+            _ => {
+                let proposal: LilyFile = serde_json::from_str(&proposal_text)
+                    .map_err(|error| format!("Failed to parse proposal: {}", error))?;
+                (merge_proposal(&current, &proposal), None)
+            }
+        };
+    if let Some(record) = spec_record {
+        if let Some(filename) = Path::new(&docx_path).file_name() {
+            merged
+                .draft_specs
+                .insert(filename.to_string_lossy().to_string(), record);
         }
-        _ => {
-            let proposal: LilyFile = serde_json::from_str(&proposal_text)
-                .map_err(|error| format!("Failed to parse proposal: {}", error))?;
-            merge_proposal(&current, &proposal)
-        }
-    };
+    }
     lily_file::backup_client_lily(&client_dir)?;
     lily_file::write_client_lily(&client_dir, &merged)?;
     lily_file::resolve_contact_variables(client_dir.clone())?;
@@ -737,6 +760,14 @@ echo 'Proposed a custom closing.' > \"$LILY_AGENT_OUT/summary.md\"
         .expect("approve specification");
         let lily = lily_file::read_lily_file(&client_dir.to_string_lossy()).expect("client");
         assert_eq!(lily.variables["Client Full Name"], "PROPOSED");
+        let record = lily
+            .draft_specs
+            .get("Will.docx")
+            .expect("approved specification record");
+        assert_eq!(record.approved_by.as_deref(), Some("JANE ATTORNEY"));
+        assert!(!record.spec_hash.is_empty());
+        assert_eq!(record.spec.custom_clauses.len(), 1);
+        assert_eq!(record.spec.custom_clauses[0].id, "closing");
 
         fs::remove_dir_all(&directory).ok();
     }

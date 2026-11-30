@@ -362,6 +362,9 @@ pub struct LilyFile {
     /// Estate worksheet captured from the questionnaire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estate: Option<EstateWorksheet>,
+    /// Approved composer specifications, keyed by document filename.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub draft_specs: HashMap<String, crate::draft_spec::DraftSpecRecord>,
     /// Non-persisted warnings surfaced to the frontend on load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -435,6 +438,7 @@ impl Default for LilyFile {
             questionnaire_pdf: None,
             client_roles: BTreeMap::new(),
             estate: None,
+            draft_specs: HashMap::new(),
             warnings: Vec::new(),
         }
     }

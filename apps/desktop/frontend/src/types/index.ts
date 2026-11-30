@@ -269,8 +269,58 @@ export interface LilyFile {
 	client_roles?: Record<string, Record<string, ContactBinding>>;
 	/** Estate worksheet captured from the questionnaire. */
 	estate?: EstateWorksheet | null;
+	/** Approved composer specifications, keyed by document filename. */
+	draft_specs?: Record<string, DraftSpecRecord>;
 	/** Non-persisted warnings from loading this file. */
 	warnings: string[];
+}
+
+/** An approved composer specification kept with the client record. */
+export interface DraftSpecRecord {
+	spec: DraftSpec;
+	spec_hash: string;
+	approved_at: string;
+	approved_by?: string | null;
+}
+
+/** The structured draft specification written by the drafting agent. */
+export interface DraftSpec {
+	lily_type: string;
+	version: number;
+	plan_id: string;
+	plan_version: number;
+	variables: Record<string, string>;
+	contact_bindings: Record<string, ContactBinding>;
+	remove_bindings?: string[];
+	parameters?: Record<string, string>;
+	blocks?: DraftSelection;
+	clauses?: DraftSelection;
+	custom_clauses?: DraftCustomClause[];
+	waivers?: string[];
+	explanation?: DraftExplanation[];
+}
+
+export interface DraftSelection {
+	include?: string[];
+	exclude?: string[];
+}
+
+/** A client-specific clause the composer placed after an anchor block. */
+export interface DraftCustomClause {
+	id: string;
+	title?: string;
+	text: string;
+	placement: { after_block: string };
+	source: string;
+	explanation?: string;
+	conflicts_with?: string[];
+}
+
+/** Why the composer made a choice, with citations to the client record. */
+export interface DraftExplanation {
+	change: string;
+	reason: string;
+	citations?: Array<{ field: string; value: string }>;
 }
 
 export interface ClientProfile {
