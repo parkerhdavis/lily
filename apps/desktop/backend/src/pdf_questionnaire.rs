@@ -15,7 +15,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 /// The field-map version this module understands.
-pub const FIELD_MAP_VERSION: u32 = 2;
+pub const FIELD_MAP_VERSION: u32 = 3;
 
 /// One AcroForm value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,6 +544,8 @@ mod tests {
 		assert!(!form.fields.contains_key("people.12.name"));
 		assert!(form.fields.contains_key("a.hipaa.names"));
 		assert!(!form.fields.contains_key("a.hipaa.1.name"));
+		assert!(form.fields.contains_key("a.fpoa.4.name"));
+		assert!(form.fields.contains_key("a.pr.4.name"));
 	}
 }
 
@@ -762,12 +764,12 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 		.map(|person| (person.number, person.full_name.clone()))
 		.collect();
 	for (key, label, tiers) in [
-		("a.fpoa", "A Financial Power of Attorney", 3),
-		("a.hpoa", "A Health Care Power of Attorney", 3),
-		("a.pr", "A Personal Representative", 3),
-		("b.fpoa", "B Financial Power of Attorney", 3),
-		("b.hpoa", "B Health Care Power of Attorney", 3),
-		("b.pr", "B Personal Representative", 3),
+		("a.fpoa", "A Financial Power of Attorney", 4),
+		("a.hpoa", "A Health Care Power of Attorney", 4),
+		("a.pr", "A Personal Representative", 4),
+		("b.fpoa", "B Financial Power of Attorney", 4),
+		("b.hpoa", "B Health Care Power of Attorney", 4),
+		("b.pr", "B Personal Representative", 4),
 	] {
 		if let Some(role) = read_role(
 			form,
