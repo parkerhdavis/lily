@@ -1623,6 +1623,8 @@ fn parse_run(run_xml: &str) -> ParsedRun {
 			run.items.push(SourceItem::Break {
 				page: piece.contains("w:type=\"page\""),
 			});
+		} else if piece.starts_with("<w:noBreakHyphen") {
+			run.items.push(SourceItem::Character('\u{2011}'));
 		} else if !ignorable_piece(piece) {
 			run.extras.push(piece.to_string());
 		}
@@ -1693,6 +1695,26 @@ fn unescape_xml(text: &str) -> String {
 	}
 	output.push_str(&text[cursor..]);
 	output
+}
+
+/// The source positions of a run of non-breaking hyphens, if the span
+/// between two resolved segments contains nothing else.
+fn non_breaking_hyphens_between(
+	items: &[SourceItem],
+	from: usize,
+	to: usize,
+) -> Option<Vec<usize>> {
+	if from >= to {
+		return None;
+	}
+	let mut positions = Vec::new();
+	for index in from..to {
+		match items[index] {
+			SourceItem::Character('\u{2011}') => positions.push(index),
+			_ => return None,
+		}
+	}
+	Some(positions)
 }
 
 fn find_text(items: &[SourceItem], from: usize, text: &str) -> Option<usize> {
@@ -2006,6 +2028,21 @@ fn edit_paragraph(
 			Segment::Text { text, .. } if text.is_empty() => {}
 			Segment::Text { text, marks } => match find_text(&items, cursor, text) {
 				Some(position) => {
+					if let Some(hyphens) = non_breaking_hyphens_between(&items, cursor, position) {
+						let gap_marks = assignments
+							.last()
+							.map(|(_, segment)| segment_marks(segment))
+							.unwrap_or_default();
+						for index in hyphens {
+							assignments.push((
+								run_of[index],
+								Segment::Text {
+									text: "\u{2011}".to_string(),
+									marks: gap_marks.clone(),
+								},
+							));
+						}
+					}
 					let length = text.chars().count();
 					cursor = position + length;
 					// A single plan text node can span several source runs with
@@ -4705,6 +4742,53 @@ mod tests {
 		assert!(!underlined_run.contains("Body"));
 		assert!(edited.contains(". Body text."));
 		assert!(warnings.is_empty());
+	}
+
+	#[test]
+	fn non_breaking_hyphens_stay_between_the_text_they_join() {
+		let document = r#"<w:document><w:body><w:p><w:r><w:rPr/><w:t>Cite § 15</w:t><w:noBreakHyphen/><w:t>14</w:t><w:noBreakHyphen/><w:t>701 and more</w:t></w:r></w:p></w:body></w:document>"#;
+		let block = Block {
+			id: "block-000".to_string(),
+			kind: "paragraph".to_string(),
+			style: String::new(),
+			content: vec![
+				text_node("Cite § 15"),
+				text_node("14"),
+				text_node("701 and more"),
+			],
+			when: None,
+			numbering: None,
+			source_paragraph: Some(0),
+			list: None,
+			keep_with_next: false,
+			page_break_before: false,
+			keep_together: false,
+			path: None,
+			rows: vec![],
+		};
+		let mut warnings = Vec::new();
+		let (edited, _) = edit_body(
+			document,
+			&test_plan(vec![block]),
+			&view(),
+			&[],
+			&mut warnings,
+			&mut ClauseUsage::new(),
+		)
+		.unwrap()
+		.expect("body is editable");
+		assert!(!edited.contains("--"), "{edited}");
+		let first = edited.find("Cite § 15").expect("citation start");
+		let first_hyphen = edited.find('\u{2011}').expect("first hyphen");
+		let second = edited.find(">14</w:t>").expect("middle");
+		let second_hyphen = edited[first_hyphen + '\u{2011}'.len_utf8()..]
+			.find('\u{2011}')
+			.map(|offset| first_hyphen + '\u{2011}'.len_utf8() + offset)
+			.expect("second hyphen");
+		let last = edited.find("701 and more").expect("citation end");
+		assert!(first < first_hyphen && first_hyphen < second);
+		assert!(second < second_hyphen && second_hyphen < last);
+		assert!(warnings.is_empty(), "{warnings:?}");
 	}
 
 	#[test]
