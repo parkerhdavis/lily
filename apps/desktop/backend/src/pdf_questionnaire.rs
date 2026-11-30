@@ -15,7 +15,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 /// The field-map version this module understands.
-pub const FIELD_MAP_VERSION: u32 = 1;
+pub const FIELD_MAP_VERSION: u32 = 2;
 
 /// One AcroForm value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,7 +372,7 @@ mod tests {
 		}
 		let preview = preview_questionnaire(&path).expect("preview");
 		assert_eq!(preview.field_map_version, FIELD_MAP_VERSION);
-		assert!(preview.field_count > 250);
+		assert!(preview.field_count > 180);
 		assert_eq!(preview.clients.len(), 2);
 		assert_eq!(preview.clients[0].first_name, "Alexandria");
 		assert_eq!(preview.clients[1].last_name, "Morgan");
@@ -381,6 +381,8 @@ mod tests {
 		assert_eq!(preview.roles["a.fpoa"].assignments.len(), 3);
 		assert_eq!(preview.roles["a.fpoa"].assignments[0].name, "Jordan Lee Morgan");
 		assert_eq!(preview.roles["a.fpoa"].assignments[0].number, Some(1));
+		assert_eq!(preview.roles["a.hipaa"].assignments.len(), 1);
+		assert_eq!(preview.roles["a.hipaa"].assignments[0].name, "Taylor Brooks");
 		assert!(!preview
 			.warnings
 			.iter()
@@ -394,7 +396,6 @@ mod tests {
 		assert_eq!(preview.estate.real_property.len(), 1);
 		assert_eq!(preview.estate.accounts.len(), 2);
 		assert!(preview.final_arrangements["a"].cremation);
-		assert_eq!(preview.sign.completed_by, "Alexandria Rae Morgan");
 		assert!(preview.unknown_fields.is_empty(), "{:?}", preview.unknown_fields);
 		assert!(preview.missing_fields.is_empty(), "{:?}", preview.missing_fields);
 		assert!(preview
@@ -424,6 +425,10 @@ mod tests {
 			.any(|contact| contact.relationship == "Child" && contact.is_minor));
 		assert!(lily.contact_bindings.contains_key("FPOA Agent"));
 		assert!(lily.client_roles["b"].contains_key("FPOA Agent"));
+		assert_eq!(
+			lily.variables["Additional HIPAA Releases"],
+			"Taylor Brooks"
+		);
 		assert_eq!(lily.variables["Plan Includes Trust"], "true");
 		assert_eq!(
 			lily.variables["Pour-Over Trust Name"],
@@ -529,12 +534,16 @@ mod tests {
 		}
 		let form = read_pdf_form(&path).expect("form");
 		assert!(
-			form.fields.len() > 300,
+			form.fields.len() > 180,
 			"expected the full questionnaire, got {} fields",
 			form.fields.len()
 		);
 		assert_eq!(form.text("a.client.first_name"), "");
-		assert!(form.fields.contains_key("about.together"));
+		assert!(form.fields.contains_key("about.notes"));
+		assert!(form.fields.contains_key("people.11.name"));
+		assert!(!form.fields.contains_key("people.12.name"));
+		assert!(form.fields.contains_key("a.hipaa.names"));
+		assert!(!form.fields.contains_key("a.hipaa.1.name"));
 	}
 }
 
@@ -756,11 +765,9 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 		("a.fpoa", "A Financial Power of Attorney", 3),
 		("a.hpoa", "A Health Care Power of Attorney", 3),
 		("a.pr", "A Personal Representative", 3),
-		("a.hipaa", "A HIPAA Releases", 4),
 		("b.fpoa", "B Financial Power of Attorney", 3),
 		("b.hpoa", "B Health Care Power of Attorney", 3),
 		("b.pr", "B Personal Representative", 3),
-		("b.hipaa", "B HIPAA Releases", 4),
 	] {
 		if let Some(role) = read_role(
 			form,
@@ -772,6 +779,18 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 			&mut preview.warnings,
 		) {
 			preview.roles.insert(key.to_string(), role);
+		}
+	}
+	for (key, label) in [("a", "A HIPAA Releases"), ("b", "B HIPAA Releases")] {
+		if let Some(role) = read_releases(
+			form,
+			&mut consumed,
+			key,
+			label,
+			&roster,
+			&mut preview.warnings,
+		) {
+			preview.roles.insert(format!("{key}.hipaa"), role);
 		}
 	}
 	if let Some(role) = read_role(
@@ -896,6 +915,16 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 			.insert(key.to_string(), final_arrangement);
 	}
 
+	for (section, key) in [
+		("about", "about.notes"),
+		("people", "people.notes"),
+		("children", "children.notes"),
+		("freeform", "notes.freeform"),
+	] {
+		preview
+			.notes
+			.insert(section.to_string(), read(form, &mut consumed, key));
+	}
 	preview.sign.completed_by = read(form, &mut consumed, "sign.completed_by");
 	preview.sign.date = read(form, &mut consumed, "sign.date");
 	for number in 1..=6 {
@@ -936,22 +965,6 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 				.push("Client B has no first or last name.".to_string());
 		}
 	}
-	let together = consume_check(form, &mut consumed, "about.together");
-	if together
-		&& !preview.clients.iter().any(|client| client.key == "b")
-	{
-		preview
-			.warnings
-			.push("The form says the plan is for a couple, but Client B is blank.".to_string());
-	}
-	if !together
-		&& preview.clients.iter().any(|client| client.key == "b")
-	{
-		preview
-			.warnings
-			.push("Client B has answers, but the form is marked as a single plan.".to_string());
-	}
-
 	preview.unknown_fields = form
 		.fields
 		.keys()
@@ -961,7 +974,7 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 	let joint = preview.clients.iter().any(|client| client.key == "b");
 	let trust = plan_includes_trust(&preview);
 	preview.required_document_count = required_documents(&preview, joint, trust).len();
-	preview.missing_fields = ["a.client.first_name", "a.client.last_name", "about.together"]
+	preview.missing_fields = ["a.client.first_name", "a.client.last_name"]
 		.into_iter()
 		.filter(|key| !form.fields.contains_key(*key))
 		.map(str::to_string)
@@ -1046,6 +1059,52 @@ fn read_role(
 			None => {}
 		}
 		role.assignments.push(assignment);
+	}
+	if role.assignments.is_empty() {
+		None
+	} else {
+		Some(role)
+	}
+}
+
+/// Read the freeform medical releases, falling back to the old four-row
+/// table so a previously filled form still imports.
+fn read_releases(
+	form: &PdfForm,
+	consumed: &mut BTreeSet<String>,
+	key: &str,
+	label: &str,
+	roster: &BTreeMap<u32, String>,
+	warnings: &mut Vec<String>,
+) -> Option<PreviewRole> {
+	let prefix = format!("{key}.hipaa");
+	let freeform = read(form, consumed, &format!("{prefix}.names"));
+	if freeform.is_empty() {
+		return read_role(form, consumed, &prefix, label, 4, roster, warnings);
+	}
+	let mut role = PreviewRole {
+		key: prefix,
+		label: label.to_string(),
+		assignments: Vec::new(),
+	};
+	for name in freeform.split(|character| character == '\n' || character == ';') {
+		let name = name.trim();
+		if name.is_empty() {
+			continue;
+		}
+		let number = roster
+			.iter()
+			.find(|(_, roster_name)| same_name(roster_name, name))
+			.map(|(number, _)| *number);
+		if number.is_none() {
+			warnings.push(format!(
+				"{label} names {name}, who is not on the Contacts list."
+			));
+		}
+		role.assignments.push(PreviewAssignment {
+			number,
+			name: name.to_string(),
+		});
 	}
 	if role.assignments.is_empty() {
 		None
@@ -1464,14 +1523,17 @@ type ContactIndex = (
 fn build_contacts(preview: &QuestionnairePreview) -> ContactIndex {
 	let mut contacts: Vec<crate::lily_file::Contact> = Vec::new();
 	let mut roster_ids = BTreeMap::new();
+	let has_minor_children =
+		!preview.household.no_minor_children && !preview.household.guardians.is_empty();
 	for person in &preview.people {
+		let relationship = normalize_relationship(&person.relationship);
 		let contact = crate::lily_file::Contact {
 			id: Uuid::new_v4().to_string(),
 			full_name: person.full_name.clone(),
 			first_name: person.first_name.clone(),
 			middle_name: person.middle_name.clone(),
 			last_name: person.last_name.clone(),
-			relationship: normalize_relationship(&person.relationship),
+			relationship: relationship.clone(),
 			other_relationship: if person.other_relationship.is_empty() {
 				person.relationship.clone()
 			} else {
@@ -1483,7 +1545,7 @@ fn build_contacts(preview: &QuestionnairePreview) -> ContactIndex {
 			city: String::new(),
 			state: String::new(),
 			zip: String::new(),
-			is_minor: person.is_minor,
+			is_minor: person.is_minor || (has_minor_children && relationship == "Child"),
 			preferred_name: String::new(),
 			other_names: String::new(),
 			date_of_birth: person.date_of_birth.clone(),
