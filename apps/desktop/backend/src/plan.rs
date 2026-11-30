@@ -679,7 +679,19 @@ impl DataView {
 	}
 
 	pub fn get(&self, name: &str) -> Option<&str> {
-		self.variables.get(name).map(String::as_str)
+		if let Some(value) = self.variables.get(name) {
+			if !value.is_empty() {
+				return Some(value);
+			}
+		}
+		match name {
+			"Trust Name" => self
+				.variables
+				.get("Pour-Over Trust Name")
+				.map(String::as_str),
+			"Pour-Over Trust Name" => self.variables.get("Trust Name").map(String::as_str),
+			_ => None,
+		}
 	}
 
 	pub fn get_case_insensitive(&self, name: &str) -> Option<&str> {
@@ -3683,6 +3695,26 @@ mod tests {
 		assert!(result.contains("Jane A. Doe"));
 		assert!(result.contains("<w:pStyle w:val=\"Normal\"/>"));
 		assert!(warnings.is_empty());
+	}
+
+	#[test]
+	fn trust_names_fall_back_to_the_other_spelling() {
+		let mut lily = LilyFile::default();
+		lily.variables.insert(
+			"Pour-Over Trust Name".into(),
+			"The Morgan Family Trust".into(),
+		);
+		let view = DataView::from_lily(&lily);
+		assert_eq!(view.get("Trust Name"), Some("The Morgan Family Trust"));
+		assert_eq!(
+			view.get("Pour-Over Trust Name"),
+			Some("The Morgan Family Trust")
+		);
+
+		lily.variables
+			.insert("Trust Name".into(), "The New Trust".into());
+		let view = DataView::from_lily(&lily);
+		assert_eq!(view.get("Trust Name"), Some("The New Trust"));
 	}
 
 	#[test]
