@@ -354,6 +354,37 @@ mod tests {
 	}
 
 	#[test]
+	fn merge_removes_an_undrafted_shared_entry_for_a_now_per_client_template() {
+		let preview = synthetic_preview();
+		let mut lily = build_client_lily(&preview, "Questionnaire.pdf");
+		lily.required_documents
+			.push(crate::lily_file::RequiredDocument {
+				id: "shared-living-will".to_string(),
+				template_rel_path: LIVING_WILL_TEMPLATE.to_string(),
+				status: crate::lily_file::DocumentStatus::NotStarted,
+				document_filename: None,
+				notes: String::new(),
+				signed_artifacts: Vec::new(),
+				client_key: None,
+				draft_ready: true,
+				proposed_filename: None,
+			});
+		let before = lily.required_documents.len();
+		let counts = merge_questionnaire(&mut lily, &preview);
+		assert_eq!(counts.documents_added, 0);
+		assert_eq!(lily.required_documents.len(), before - 1);
+		let living_wills: Vec<_> = lily
+			.required_documents
+			.iter()
+			.filter(|document| document.template_rel_path == LIVING_WILL_TEMPLATE)
+			.collect();
+		assert_eq!(living_wills.len(), 2);
+		assert!(living_wills
+			.iter()
+			.all(|document| document.client_key.is_some()));
+	}
+
+	#[test]
 	fn builds_a_joint_client_from_a_synthetic_preview() {
 		let mut preview = synthetic_preview();
 		preview.required_document_count =
@@ -363,8 +394,8 @@ mod tests {
 		assert_eq!(lily.co_client.as_ref().expect("co-client").first_name, "Jordan");
 		assert_eq!(lily.contact_bindings["FPOA Agent"].assignments.as_ref().unwrap().len(), 1);
 		assert!(lily.client_roles["b"].contains_key("FPOA Agent"));
-		assert_eq!(lily.required_documents.len(), 10);
-		assert_eq!(preview.required_document_count, 10);
+		assert_eq!(lily.required_documents.len(), 12);
+		assert_eq!(preview.required_document_count, 12);
 		assert!(lily
 			.required_documents
 			.iter()
@@ -450,7 +481,7 @@ mod tests {
 			"The Alexandria and Jordan Morgan Family Trust"
 		);
 		assert!(lily.questionnaire_pdf.is_some());
-		assert_eq!(lily.required_documents.len(), 12);
+		assert_eq!(lily.required_documents.len(), 14);
 		assert!(lily
 			.required_documents
 			.iter()
@@ -477,7 +508,7 @@ mod tests {
 		)
 		.expect("create client");
 		assert_eq!(created.folder_name, "Morgan, Alexandria and Morgan, Jordan");
-		assert_eq!(created.required_document_count, 12);
+		assert_eq!(created.required_document_count, 14);
 		let directory = Path::new(&created.directory);
 		assert!(directory.join("Questionnaire.pdf").is_file());
 		let lily = crate::lily_file::read_lily_file(&created.directory).expect("lily");
@@ -1351,6 +1382,8 @@ const HPOA_TEMPLATE: &str =
 	"02 - Power of Attorney and Medical Templates/HPOA Template.docx";
 const HIPAA_TEMPLATE: &str =
 	"02 - Power of Attorney and Medical Templates/HIPAA Template.docx";
+const LIVING_WILL_TEMPLATE: &str =
+	"02 - Power of Attorney and Medical Templates/Living Will Template.docx";
 const LAST_WILL_TEMPLATE: &str =
 	"03 - Will Templates/Last Will and Testament Template.docx";
 const POUR_OVER_TEMPLATE: &str =
@@ -1937,6 +1970,13 @@ fn required_documents(
 			));
 		}
 		documents.push(required_document(
+			LIVING_WILL_TEMPLATE,
+			"Living Will",
+			&name,
+			Some(key),
+			ready,
+		));
+		documents.push(required_document(
 			LAST_WILL_TEMPLATE,
 			"Last Will",
 			&name,
@@ -2161,6 +2201,21 @@ fn merge_questionnaire(lily: &mut LilyFile, preview: &QuestionnairePreview) -> U
 	lily.co_client = fresh.co_client;
 	lily.estate = fresh.estate;
 	lily.questionnaire_pdf = fresh.questionnaire_pdf;
+
+	// A template that has become per-client replaces an undrafted shared entry
+	// from an earlier import. A drafted shared file is kept so its work is not
+	// lost.
+	let per_client_templates: BTreeSet<String> = fresh
+		.required_documents
+		.iter()
+		.filter(|document| document.client_key.is_some())
+		.map(|document| document.template_rel_path.clone())
+		.collect();
+	lily.required_documents.retain(|document| {
+		!(document.client_key.is_none()
+			&& document.document_filename.is_none()
+			&& per_client_templates.contains(&document.template_rel_path))
+	});
 
 	for fresh_document in fresh.required_documents {
 		let existing = lily.required_documents.iter_mut().find(|document| {
