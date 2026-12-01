@@ -37,7 +37,7 @@ Allowed edit operations:
 - delete_range: start and optional end are objects with a unique anchor or para_id. It removes whole body paragraphs including both anchors.
 - insert_snippet: after is a unique body-paragraph selector and snippet is the absolute path of an approved DOCX supplied in the prompt. Optional snippet_start and snippet_end select part of it.
 
-Do not include XML in replacement text. Every find string must be copied verbatim from the supplied template, never invented from the client record. Use exact replacement counts from the original template. Replace client placeholders in headers and footers as well as the body. Leave signing fields blank when instructed. Flag malformed or missing source material rather than improvising a correction.
+Do not include XML in replacement text. Every find string must be copied verbatim from the supplied template, never invented from the client record. Use exact replacement counts from the original template. Replace client placeholders in headers and footers as well as the body. When clearing a sample signing date, witness name, notary name, or commission expiration, replace it with an empty string. Do not insert underscore runs; the template already contains its signing blanks and tab stops. Flag malformed or missing source material rather than improvising a correction.
 """
 REVIEW_PROMPT = """Review the rendered legal document against its template, client instructions, text diff, extracted text, and every supplied page image. Inspect legal and factual consistency, residual sample content, headings, capitalization, underlining, tabs, spacing, blank pages, orphaned headings, and signature and notary blocks. Do not invent legal requirements or rewrite the instrument.
 
@@ -51,7 +51,7 @@ Return only a JSON object with this shape:
   "additional_edits": []
 }
 
-Use error for a defect preventing use, gap for a missing fact or instruction, warning for attorney review, and info otherwise. If a concrete revision is necessary, set needs_revision to true and put only the new operations needed to correct it in additional_edits. Do not return a complete edit_script. Every find string must come from the original template, never text introduced by an earlier edit. When changing a prior replacement, return the same original find string with the new replacement; the runner will merge it into that prior operation. Account for every supplied page in the summary.
+Use error for a defect preventing use, gap for a missing fact or instruction, warning for attorney review, and info only for observations that require no change. A visible layout defect affecting a heading, signing blank, signature block, notary block, or clause flow is an error, even when the cause looks cosmetic. If a concrete revision is necessary, set needs_revision to true and put only the new operations needed to correct it in additional_edits. Do not return a complete edit_script. Every find string must come from the original template, never text introduced by an earlier edit. When changing a prior replacement, return the same original find string with the new replacement; the runner will merge it into that prior operation. Account for every supplied page in the summary.
 """
 
 
@@ -144,7 +144,7 @@ def template_snapshot(base: Path) -> str:
 	for name, xml in read_docx_xml_parts(str(base)).items():
 		if name == "word/document.xml":
 			continue
-		paragraphs = docx_edit.parse_paragraphs(xml)
+		paragraphs = docx_edit.outermost_paragraphs(xml)
 		text = "\n".join(paragraph.text for paragraph in paragraphs if paragraph.text.strip())
 		if text:
 			output.extend([f"# {name}", text])

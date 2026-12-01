@@ -147,6 +147,20 @@ class DocxEditTests(unittest.TestCase):
 		self.assertEqual("I have signed this Will on ____.", paragraphs[0].text)
 		self.assertEqual("Subscribed before me on ____.", paragraphs[1].text)
 
+	def test_nested_footer_paragraph_text_is_planned_once_through_its_outer_paragraph(self) -> None:
+		body = (
+			'<w:p w14:paraId="00000054"><w:r><w:t xml:space="preserve">Outer </w:t></w:r>'
+			'<w:txbxContent><w:p w14:paraId="00000055"><w:r><w:t>{Client Full Name}</w:t></w:r></w:p>'
+			'<w:p w14:paraId="00000056"><w:r><w:t>{Client Full Name}</w:t></w:r></w:p></w:txbxContent></w:p>'
+		)
+		make_docx(self.base, body)
+		report = self.apply([
+			{"id": "footer-name", "op": "replace_text", "find": "{Client Full Name}", "replace": "TIMOTHY STEPHEN FLANAGAN", "expected": 2}
+		])
+		paragraphs = docx_edit.outermost_paragraphs(self.document_xml())
+		self.assertEqual("Outer TIMOTHY STEPHEN FLANAGANTIMOTHY STEPHEN FLANAGAN", paragraphs[0].text)
+		self.assertEqual(2, report["operations"][0]["replacements"])
+
 	def test_expected_replacement_count_is_mandatory(self) -> None:
 		make_docx(self.base, paragraph("JOHN DOE", "00000003"))
 		with self.assertRaisesRegex(ValueError, "expected 2 replacement"):

@@ -305,6 +305,15 @@ def without_paragraph_ids(paragraph_xml: str) -> str:
 	return opening + paragraph_xml[len(paragraph.opening) :]
 
 
+def outermost_paragraphs(xml: str) -> list[Paragraph]:
+	paragraphs = parse_paragraphs(xml)
+	return [
+		paragraph
+		for paragraph in paragraphs
+		if not any(other.start < paragraph.start and paragraph.end <= other.end for other in paragraphs)
+	]
+
+
 def replacement_matches(parts: dict[str, str], edit: dict) -> list[dict]:
 	find = edit.get("find")
 	if not isinstance(find, str) or not find or not isinstance(edit.get("replace"), str):
@@ -315,7 +324,7 @@ def replacement_matches(parts: dict[str, str], edit: dict) -> list[dict]:
 		raise ValueError(f"{edit.get('id') or 'replace_text'}: unknown DOCX parts {sorted(unknown)}")
 	matches = []
 	for part in selected_parts:
-		for paragraph_index, paragraph in enumerate(parse_paragraphs(parts[part])):
+		for paragraph_index, paragraph in enumerate(outermost_paragraphs(parts[part])):
 			if within := edit.get("within"):
 				if within not in paragraph.text:
 					continue
@@ -368,12 +377,17 @@ def apply_replacements(
 		by_paragraph.setdefault((match["part"], match["paragraph"]), []).append(match)
 	for (part, paragraph_index), matches in by_paragraph.items():
 		xml = parts[part]
-		paragraph = parse_paragraphs(xml)[paragraph_index]
+		paragraph = outermost_paragraphs(xml)[paragraph_index]
 		paragraph_xml = xml[paragraph.start : paragraph.end]
 		for match in sorted(matches, key=lambda match: match["start"], reverse=True):
 			edit = edits[match["index"]]
-			if paragraph_xml and paragraph.text[match["start"] : match["end"]] != edit["find"]:
-				raise ValueError(f"{edit.get('id') or 'replace_text'}: original paragraph mapping changed unexpectedly")
+			actual = paragraph.text[match["start"] : match["end"]]
+			if paragraph_xml and actual != edit["find"]:
+				raise ValueError(
+					f"{edit.get('id') or 'replace_text'}: original paragraph mapping changed unexpectedly "
+					f"at {part} paragraph {paragraph_index} offset {match['start']} "
+					f"(actual={actual!r}, find={edit['find']!r})"
+				)
 			paragraph_xml = replace_in_paragraph(
 				paragraph_xml, match["start"], match["end"], edit["replace"]
 			)
