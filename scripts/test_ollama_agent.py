@@ -582,6 +582,10 @@ class OllamaAgentTests(unittest.TestCase):
 			self.assertEqual("user", messages[-1]["role"])
 			self.assertIn("You did not call a tool.", messages[-1]["content"])
 
+	def test_person_names_must_be_uppercase_in_drafting_and_review(self) -> None:
+		self.assertIn("Every client or contact person's name must be uppercase", ollama_agent.SYSTEM_PROMPT)
+		self.assertIn("a mixed-case person name is an error requiring revision", ollama_agent.REVIEW_PROMPT)
+
 	def test_chat_uses_low_reasoning_by_default_and_sends_tools(self) -> None:
 		class Response:
 			def __enter__(self):

@@ -103,6 +103,7 @@ The default backend calls Ollama Cloud directly at `https://ollama.com/v1/chat/c
 - Never invent legal text or a missing client fact. Use written guidance and approved snippets; record a gap when they do not cover the need.
 - Never guess a condition from a desired narrative. Contradictory or legacy data belongs in the flags.
 - Make minimal edits. Standard template content stays unless the instructions require a change.
+- Use uppercase for every client or contact person's name in body text, snippets, headers, footers, and signing blocks. A mixed-case person name requires revision.
 - Preserve formatting through the tool. Never repair formatting by editing XML directly.
 - Review the actual pages, not only extracted text or an HTML preview.
 - Keep client data local and out of commits.

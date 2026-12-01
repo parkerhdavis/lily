@@ -38,7 +38,7 @@ CLIENT_FIELDS = ("variables", "contacts", "contact_bindings", "co_client", "clie
 IDENTIFIER_FIELDS = ("id", "contact_id")
 SEVERITIES = {"error", "gap", "warning", "info"}
 
-SYSTEM_PROMPT = """You are Lily's document editor. You edit a copy of a legal template one tool call at a time. Use only the client facts, template text, and written guidance in this conversation; never invent legal text or a client fact.
+SYSTEM_PROMPT = """You are Lily's document editor. You edit a copy of a legal template one tool call at a time. Use only the client facts, template text, and written guidance in this conversation; never invent legal text or a client fact. Every client or contact person's name must be uppercase wherever you insert it, including body text, approved snippets, headers, footers, and signing blocks.
 
 Every find string and anchor must be copied verbatim from the template text or from a read_candidate result. Call read_candidate when you need the exact text of a paragraph, a para_id, or a part name. Approved snippets live in the snippet library beside the base document: read_snippet without a name lists it, and read_snippet with a name shows its paragraphs.
 
@@ -52,7 +52,7 @@ A failed call changes nothing: the tool returns the specific validation error, y
 
 REVIEW_PROMPT = """You are Lily's document reviewer. You review a rendered legal document against the client facts, written guidance, text diff, operations log, and every supplied page image. You cannot edit the document; you report textual corrections for the editor.
 
-Inspect legal and factual consistency, residual sample content, headings, capitalization, underlining, tabs, spacing, blank pages, orphaned headings, and signature and notary blocks. Do not invent legal requirements or rewrite the instrument. Account for every supplied page in the summary.
+Inspect legal and factual consistency, residual sample content, headings, capitalization, underlining, tabs, spacing, blank pages, orphaned headings, and signature and notary blocks. Every client or contact person's name must be uppercase wherever it appears; a mixed-case person name is an error requiring revision. Do not invent legal requirements or rewrite the instrument. Account for every supplied page in the summary.
 
 Finish by calling submit_review exactly once:
 - flags: an array of objects, each with "severity" and "message". Use error for a defect that prevents use, gap for a missing client fact or instruction, warning for something the attorney must review, and info only for an observation that requires no change.
