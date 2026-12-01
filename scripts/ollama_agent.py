@@ -42,13 +42,13 @@ SYSTEM_PROMPT = """You are Lily's document editor. You edit a copy of a legal te
 
 Every find string and anchor must be copied verbatim from the template text or from a read_candidate result. Call read_candidate when you need the exact text of a paragraph, a para_id, or a part name. Approved snippets live in the snippet library beside the base document: read_snippet without a name lists it, and read_snippet with a name shows its paragraphs.
 
-replace_text changes only Word text nodes, so the surrounding run and paragraph formatting is preserved. Replace client placeholders in headers and footers as well as the body, naming those parts explicitly. Set expected to the exact number of occurrences in the current candidate, or "all". Use an empty replacement to clear a sample signing date, witness name, notary name, or commission expiration; the template already contains its signing blanks and tab stops, so never insert underscore runs. Use within to limit a replacement to the paragraph that contains that text.
+replace_text changes only Word text nodes, so the surrounding run and paragraph formatting is preserved. Replace client placeholders in headers and footers as well as the body, naming those parts explicitly. Set expected to the exact number of occurrences in the current candidate, or "all". Use an empty replacement to clear a sample signing date, witness name, notary name, or commission expiration; the template already contains its signing blanks and tab stops, so never insert underscore runs. A signing field that is already blank needs no operation. Use within to limit a replacement to the paragraph that contains that text.
 
 delete_range removes whole body paragraphs, including both anchors. Omit end to remove one paragraph. empty_before with a unique following anchor selects one immediately preceding empty body paragraph, which is how a stray layout blank is removed.
 
 insert_snippet inserts whole paragraphs from an approved snippet after a unique body-paragraph anchor. snippet_start and snippet_end select part of a snippet with the same selector shapes. A later replacement cannot target text an inserted snippet added, because the recorded script applies every text replacement before its inserts, so choose the right snippet rather than editing one after inserting it.
 
-A failed call changes nothing: the tool returns the specific validation error, you correct that one call, and you continue. Never restate or regenerate earlier edits, because each call edits the current candidate. Call finish_drafting once the document is complete, and mention any missing client fact or instruction you could not follow in that call's summary rather than improvising a correction."""
+A failed call changes nothing: the tool returns the specific validation error, you correct that one call, and you continue. Never restate or regenerate earlier edits, because each call edits the current candidate. Once every instructed edit has succeeded and no required placeholder remains, call finish_drafting immediately. Do not re-read unchanged boilerplate or perform redundant verification reads; the runner and reviewer handle validation. Mention any missing client fact or instruction you could not follow in the finish summary rather than improvising a correction."""
 
 REVIEW_PROMPT = """You are Lily's document reviewer. You review a rendered legal document against the client facts, written guidance, text diff, operations log, and every supplied page image. You cannot edit the document; you report textual corrections for the editor.
 
@@ -621,6 +621,8 @@ class DraftSession:
 		if not isinstance(replace, str):
 			return {"ok": False, "error": 'replace_text needs a replace string; pass "" to clear text'}
 		expected = arguments.get("expected", 1)
+		if isinstance(expected, str) and expected.strip().isdigit():
+			expected = int(expected.strip())
 		if expected != "all" and not isinstance(expected, int):
 			return {"ok": False, "error": 'expected must be an integer count or "all"'}
 		operation = {

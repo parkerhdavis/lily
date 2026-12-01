@@ -347,6 +347,26 @@ class OllamaAgentTests(unittest.TestCase):
 			self.assertEqual(1, snapshot.count("JESSIE FLANAGAN"))
 			self.assertIn("[00000070] JESSIE FLANAGAN", snapshot)
 
+	def test_expected_accepts_a_numeric_string_without_rejecting_the_edit(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			directory = Path(temporary)
+			base = directory / "Will.docx"
+			make_docx(base, paragraph("JOHN DOE", "00000070"))
+			output = directory / "output"
+			session = ollama_agent.DraftSession(base, output, directory / "Will Snippets")
+			try:
+				result = session.replace_text({
+					"find": "JOHN DOE",
+					"replace": "JESSIE FLANAGAN",
+					"expected": "1",
+				})
+				self.assertTrue(result["ok"])
+				self.assertEqual(1, session.operations[0]["expected"])
+				self.assertIn("JESSIE FLANAGAN", ollama_agent.template_snapshot(session.candidate))
+				session.finalize()
+			finally:
+				session.cleanup()
+
 	def test_snippet_directory_drops_an_optional_template_suffix(self) -> None:
 		self.assertEqual(
 			"GPOA Snippets",
@@ -585,6 +605,8 @@ class OllamaAgentTests(unittest.TestCase):
 	def test_person_names_must_be_uppercase_in_drafting_and_review(self) -> None:
 		self.assertIn("Every client or contact person's name must be uppercase", ollama_agent.SYSTEM_PROMPT)
 		self.assertIn("a mixed-case person name is an error requiring revision", ollama_agent.REVIEW_PROMPT)
+		self.assertIn("call finish_drafting immediately", ollama_agent.SYSTEM_PROMPT)
+		self.assertIn("already blank needs no operation", ollama_agent.SYSTEM_PROMPT)
 
 	def test_chat_uses_low_reasoning_by_default_and_sends_tools(self) -> None:
 		class Response:
