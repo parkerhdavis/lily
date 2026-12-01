@@ -421,6 +421,33 @@ def command_docx_fidelity(args) -> None:
 		raise SystemExit(1)
 
 
+def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
+	"""Derive the client record from the folder's canonical Questionnaire.pdf."""
+	questionnaire = client_dir / "Questionnaire.pdf"
+	if not questionnaire.is_file():
+		fail(f"No Questionnaire.pdf in {client_dir}; the drafting run imports the completed questionnaire")
+	binary = resolve_render_binary()
+	if not binary.is_file():
+		fail(
+			f"lily-render not found: {binary}\n"
+			"Build it with: cargo build --bin lily-render (from apps/desktop/backend)"
+		)
+	result = subprocess.run(
+		[str(binary), "--questionnaire", str(questionnaire)], capture_output=True, text=True
+	)
+	if result.returncode != 0:
+		fail(result.stderr.strip() or f"lily-render exited {result.returncode}")
+	try:
+		record = json.loads(result.stdout)
+	except json.JSONDecodeError as error:
+		fail(f"lily-render printed no client record for {questionnaire}: {error}")
+	if not isinstance(record, dict) or record.get("lily_type") != "client":
+		fail(f"lily-render printed an unusable client record for {questionnaire}")
+	path = output_dir / "client-record.lily"
+	path.write_text(json.dumps(record, indent=2) + "\n")
+	return path
+
+
 def command_docx_draft_agent(args) -> None:
 	base = Path(args.base).expanduser().resolve()
 	client_dir = Path(args.client_dir).expanduser().resolve()
@@ -429,9 +456,7 @@ def command_docx_draft_agent(args) -> None:
 	for path in (base, client_dir, *guidance):
 		if not path.exists():
 			fail(f"Path not found: {path}")
-	client_path, _ = find_client_lily(client_dir)
 	base_hash = docx_edit.sha256(base.read_bytes())
-	client_hash = docx_edit.sha256(client_path.read_bytes())
 	output_dir.mkdir(parents=True, exist_ok=True)
 	candidate = output_dir / "candidate.docx"
 	edit_report = output_dir / "edit-report.json"
@@ -446,6 +471,8 @@ def command_docx_draft_agent(args) -> None:
 	if args.agent_backend == "ollama":
 		from ollama_agent import API_URL, DEFAULT_MODEL, run_ollama_agent
 
+		client_path = import_questionnaire_record(client_dir, output_dir)
+		client_hash = docx_edit.sha256(client_path.read_bytes())
 		agent_command = API_URL
 		agent_model = args.agent_model or DEFAULT_MODEL
 		try:
@@ -461,6 +488,8 @@ def command_docx_draft_agent(args) -> None:
 		except (ValueError, KeyError, json.JSONDecodeError) as error:
 			fail(str(error))
 	else:
+		client_path, _ = find_client_lily(client_dir)
+		client_hash = docx_edit.sha256(client_path.read_bytes())
 		prompt_path = SCRIPT_DIR / "prompts" / "docx-drafting-agent.md"
 		lines = [
 			"",
@@ -1900,7 +1929,11 @@ def build_parser() -> argparse.ArgumentParser:
 		"draft-agent", help="Draft and visually review a copied DOCX with an agent"
 	)
 	docx_draft_agent.add_argument("--base", required=True, help="Template or existing DOCX to copy")
-	docx_draft_agent.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
+	docx_draft_agent.add_argument(
+		"--client-dir",
+		required=True,
+		help="Client folder; the Ollama path imports its Questionnaire.pdf, the opencode path needs the .lily file",
+	)
 	docx_draft_agent.add_argument("--output-dir", required=True, help="Candidate and review bundle directory")
 	docx_draft_agent.add_argument(
 		"--guidance", action="append", help="Written drafting guidance; repeat for multiple files"

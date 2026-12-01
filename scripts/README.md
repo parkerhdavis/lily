@@ -64,11 +64,15 @@ scripts/lily doctor --strict
 
 ## Agent-First DOCX Drafting
 
-The drafting agent writes a small `docx-edit-script` with `replace_text`, `delete_range`, and `insert_snippet` operations. The editor changes text inside existing runs or adds and removes whole recorded paragraphs. It never regenerates the document body. Approved snippets are plain DOCX paragraphs without relationships, fields, drawings, notes, or section properties.
+The drafted document is described by a small `docx-edit-script` with `replace_text`, `delete_range`, and `insert_snippet` operations. The editor changes text inside existing runs or adds and removes whole recorded paragraphs. It never regenerates the document body. Approved snippets are plain DOCX paragraphs without relationships, fields, drawings, notes, or section properties.
 
 `docx edit` writes a candidate and a receipt. `docx fidelity` independently compares the base and candidate: retained paragraph formatting XML, non-paragraph XML, and untouched package entries must remain identical, and every inserted or deleted paragraph must match the receipt. The agent must also inspect every rendered page and bind its review to the candidate hash. `docx draft-agent` independently reapplies the final script and requires a byte-identical candidate before reporting it as reviewable. See `prompts/docx-drafting-agent.md` for the edit schema and review contract, and the `lily-draft` skill for the drafting procedure.
 
-The default `--agent-backend ollama` calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions`; it does not start an OpenCode session. `--agent-model deepseek-v4.1-flash:1017#max` selects the enforced drafting model used by the batch runner. Set `OLLAMA_API_KEY` to a dedicated key, store it with `opencode service set env OLLAMA_API_KEY`, or rely on the active Ollama Cloud account from `opencode auth export`, in that precedence order. Use `--agent-backend opencode` only for the older session-based path.
+The default `--agent-backend ollama` calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions`; it does not start an OpenCode session. The editor drafts through incremental tool calls (`replace_text`, `delete_range`, `insert_snippet`, `read_candidate`, `read_snippet`, `finish_drafting`), so each operation is validated against the current candidate and a rejected call is corrected from its own tool response instead of by regenerating a script. The run starts from the base document, proves the accumulated operations reproduce its candidate byte for byte, then hands the rendered result to a fresh reviewer that inspects every page and submits its findings through `submit_review`; a revision resumes the same tool loop.
+
+`--agent-model deepseek-v4.1-flash:1017#low` is the default, where `#low` selects the `low` reasoning effort. `OLLAMA_API_KEY` is the only credential source, and a missing key fails the draft. Use `--agent-backend opencode` only for the older session-based path.
+
+Drafting inputs come from the client folder, the template, and the template's own sidecars. The Ollama path imports the folder's `Questionnaire.pdf` through `lily-render --questionnaire`, so the client record is current and no `.lily` file is needed; the opencode path still reads one. Only drafting-relevant client fields are sent. A template's optional `<name>.instructions.md` sidecar is read automatically beside `--guidance` files, and approved snippets resolve only inside the sibling `<name> Snippets/` directory.
 
 ## Release
 
@@ -78,13 +82,13 @@ The default `--agent-backend ollama` calls Ollama Cloud directly at `https://oll
 
 ## Environment
 
-- `LILY_RENDER_BIN` overrides the `lily-render` path. The default is `target/debug/lily-render` at the repository root.
+- `LILY_RENDER_BIN` overrides the `lily-render` path. The default is `target/debug/lily-render` at the repository root. `docx draft-agent` uses it to import the client questionnaire, and `plan render`, `draft`, `review`, and `doctor --strict` use it to render plans.
 - `LILY_TEMPLATES` overrides the template library path. The default is `~/Carelaw/carelaw-lily/Templates`.
-- `OLLAMA_API_KEY` supplies a dedicated Ollama Cloud key. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
+- `OLLAMA_API_KEY` supplies the Ollama Cloud key for the drafting run. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
 - `review` also needs `pdftotext` for page text statistics; `layout` and `review` need LibreOffice and `pdftoppm`.
 - `review-agent` runs `opencode` by default, or `LILY_AGENT_COMMAND`, and writes `agent-flags.json` and `agent-summary.md` into the bundle.
 
-Build the renderer before using `plan render`, `draft`, `review`, or `doctor --strict`:
+Build the renderer before using `docx draft-agent`, `plan render`, `draft`, `review`, or `doctor --strict`:
 
 ```bash
 cd apps/desktop/backend

@@ -12,7 +12,7 @@ The deterministic editing tool owns DOCX manipulation and formatting preservatio
 ## Inputs
 
 - The base DOCX: a pristine template for a new draft or the existing document for a revision.
-- The client directory containing one `.lily` file.
+- The client directory containing `Questionnaire.pdf`. The Ollama backend derives its record directly from the current PDF; the older OpenCode backend still reads the client `.lily`.
 - Written drafting guidance and approved DOCX snippets, when supplied.
 - An output directory for the candidate and review bundle. Keep client data in the task's `.tmp/` directory.
 
@@ -96,7 +96,7 @@ scripts/lily docx draft-agent \
 
 The command runs the agent, independently reapplies the edits, verifies the candidate and review hash, reruns the fidelity gate, and renders the verified pages. It reports `approvable: false` when the review is incomplete or an `error` or `gap` remains.
 
-The default backend calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions` and does not start an OpenCode session. It asks `deepseek-v4.1-flash:1017#max` for JSON edit and review responses, then uses those same deterministic checks. A dedicated `OLLAMA_API_KEY` takes precedence over the active account from `opencode auth export`; `--agent-backend opencode` retains the older session-based path.
+The default backend calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions` and does not start an OpenCode session. It uses `deepseek-v4.1-flash:1017#low` for incremental tool calls: each edit is validated on its own, the accumulated operations are reproduced from the base, and a fresh reviewer inspects every page. `OLLAMA_API_KEY` is the required credential source; `--agent-backend opencode` retains the older session-based path.
 
 ## Rules
 

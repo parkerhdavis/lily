@@ -147,6 +147,19 @@ class DocxEditTests(unittest.TestCase):
 		self.assertEqual("I have signed this Will on ____.", paragraphs[0].text)
 		self.assertEqual("Subscribed before me on ____.", paragraphs[1].text)
 
+	def test_replacement_of_text_an_earlier_edit_created_is_applied_after_it(self) -> None:
+		make_docx(self.base, paragraph("JOHN DOE", "00000032"))
+		report = self.apply([
+			{"id": "client", "op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE FLANAGAN", "expected": 1},
+			{"id": "correction", "op": "replace_text", "find": "JESSIE FLANAGAN", "replace": "JESSIE C. FLANAGAN", "expected": 1},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual("JESSIE C. FLANAGAN", paragraphs[0].text)
+		operations = {operation["id"]: operation for operation in report["operations"]}
+		self.assertEqual(1, operations["correction"]["replacements"])
+		self.assertEqual(0, operations["correction"]["original_matches"])
+		self.assertTrue(docx_edit.check_fidelity(self.base, self.output, self.report)["ok"])
+
 	def test_nested_footer_paragraph_text_is_planned_once_through_its_outer_paragraph(self) -> None:
 		body = (
 			'<w:p w14:paraId="00000054"><w:r><w:t xml:space="preserve">Outer </w:t></w:r>'

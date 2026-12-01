@@ -459,7 +459,9 @@ def apply_edits(base: Path, output: Path, script_path: Path) -> dict:
 	for index in deferred_replacements:
 		edit = edits[index]
 		matches = replacement_matches(parts, edit)
-		apply_replacements(parts, [edit], {index: matches}, touched)
+		# The single-edit call is rebuilt at position 0, so its match table is
+		# keyed 0 rather than by its place in the full edit list.
+		apply_replacements(parts, [edit], {0: matches}, touched)
 		replacement_counts[index] += len(matches)
 	for index, edit in enumerate(edits):
 		op = edit.get("op")

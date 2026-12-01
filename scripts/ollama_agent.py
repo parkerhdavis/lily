@@ -1,102 +1,312 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Direct Ollama Cloud drafting and visual review for copied DOCX files."""
+"""Direct Ollama Cloud tool-calling drafting and visual review for copied DOCX files.
+
+The editor drafts through OpenAI-compatible function calls: every edit tool
+applies exactly one operation to the current candidate through docx_edit, so a
+rejected call is corrected on its own instead of by regenerating a whole
+script. The accumulated operations stay a reproducible docx-edit-script
+version 1, and a fresh reviewer inspects every rendered page before it submits
+its review through a tool call.
+"""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
-import subprocess
 import sys
 import urllib.error
 import urllib.request
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import docx_edit
 from docx_utils import extract_document_text, read_docx_xml_parts
 
 API_URL = "https://ollama.com/v1/chat/completions"
-DEFAULT_MODEL = "deepseek-v4.1-flash:1017#max"
-SYSTEM_PROMPT = """You are Lily's document editor. Work only from the client record, template text, and written guidance supplied by the user. Do not invent legal text or client facts. Do not create a document plan or refer to source paragraph numbers.
+DEFAULT_MODEL = "deepseek-v4.1-flash:1017#low"
+DEFAULT_REASONING_EFFORT = "low"
+DRAFT_MAX_TOKENS = 8192
+REVIEW_MAX_TOKENS = 8192
+MAX_DRAFT_ITERATIONS = 32
+MAX_REVIEW_ROUNDS = 2
+MAX_REVIEW_ITERATIONS = 3
+MAX_CORRECTIONS = 2
+SNIPPET_DIRECTORY_SUFFIX = " Snippets"
+CLIENT_FIELDS = ("variables", "contacts", "contact_bindings", "co_client", "client_roles")
+IDENTIFIER_FIELDS = ("id", "contact_id")
+SEVERITIES = {"error", "gap", "warning", "info"}
 
-Return only a JSON object, never Markdown or commentary. A drafting response has this shape:
-{
-  "edit_script": {
-    "lily_type": "docx-edit-script",
-    "version": 1,
-    "edits": [
-      {"id": "client-name", "op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE FLANAGAN", "expected": "all"}
-    ]
-  },
-  "flags": [{"severity": "warning", "message": "Evidence-backed finding"}],
-  "summary": "A concise explanation of the substantive edits and remaining flags."
+SYSTEM_PROMPT = """You are Lily's document editor. You edit a copy of a legal template one tool call at a time. Use only the client facts, template text, and written guidance in this conversation; never invent legal text or a client fact.
+
+Every find string and anchor must be copied verbatim from the template text or from a read_candidate result. Call read_candidate when you need the exact text of a paragraph, a para_id, or a part name. Approved snippets live in the snippet library beside the base document: read_snippet without a name lists it, and read_snippet with a name shows its paragraphs.
+
+replace_text changes only Word text nodes, so the surrounding run and paragraph formatting is preserved. Replace client placeholders in headers and footers as well as the body, naming those parts explicitly. Set expected to the exact number of occurrences in the current candidate, or "all". Use an empty replacement to clear a sample signing date, witness name, notary name, or commission expiration; the template already contains its signing blanks and tab stops, so never insert underscore runs. Use within to limit a replacement to the paragraph that contains that text.
+
+delete_range removes whole body paragraphs, including both anchors. Omit end to remove one paragraph. empty_before with a unique following anchor selects one immediately preceding empty body paragraph, which is how a stray layout blank is removed.
+
+insert_snippet inserts whole paragraphs from an approved snippet after a unique body-paragraph anchor. snippet_start and snippet_end select part of a snippet with the same selector shapes. A later replacement cannot target text an inserted snippet added, because the recorded script applies every text replacement before its inserts, so choose the right snippet rather than editing one after inserting it.
+
+A failed call changes nothing: the tool returns the specific validation error, you correct that one call, and you continue. Never restate or regenerate earlier edits, because each call edits the current candidate. Call finish_drafting once the document is complete, and mention any missing client fact or instruction you could not follow in that call's summary rather than improvising a correction."""
+
+REVIEW_PROMPT = """You are Lily's document reviewer. You review a rendered legal document against the client facts, written guidance, text diff, operations log, and every supplied page image. You cannot edit the document; you report textual corrections for the editor.
+
+Inspect legal and factual consistency, residual sample content, headings, capitalization, underlining, tabs, spacing, blank pages, orphaned headings, and signature and notary blocks. Do not invent legal requirements or rewrite the instrument. Account for every supplied page in the summary.
+
+Finish by calling submit_review exactly once:
+- flags: an array of objects, each with "severity" and "message". Use error for a defect that prevents use, gap for a missing client fact or instruction, warning for something the attorney must review, and info only for an observation that requires no change.
+- summary: the content and page-layout review, including any limitations.
+- content_reviewed and formatting_reviewed: true only when you actually reviewed that dimension.
+- needs_revision: true only when a concrete correction is required before the candidate can be used.
+- corrections: the textual corrections the editor must make, one per entry, naming the location and the exact text. Leave it empty when no revision is needed.
+
+A visible layout defect affecting a heading, signing blank, signature block, notary block, or clause flow is an error, even when the cause looks cosmetic. Every find string in a correction must come from the current candidate, never from the client facts."""
+
+NO_TOOL_CORRECTION = (
+	"You did not call a tool. Reply with tool calls only: continue with replace_text, delete_range, "
+	"insert_snippet, read_candidate, or read_snippet, and call finish_drafting when the document is complete."
+)
+
+SELECTOR_SCHEMA = {
+	"type": "object",
+	"description": "A body-paragraph selector: exactly one of para_id, anchor, or empty_before.",
+	"properties": {
+		"para_id": {
+			"type": "string",
+			"description": "The w14:paraId of one body paragraph, as read_candidate reports it.",
+		},
+		"anchor": {
+			"type": "string",
+			"description": "Text that appears in exactly one body paragraph.",
+		},
+		"empty_before": {
+			"type": "string",
+			"description": "Text in exactly one body paragraph; selects the immediately preceding empty body paragraph.",
+		},
+	},
 }
 
-Allowed edit operations:
-- replace_text: find exact visible text and replace it. expected is an exact count in the original DOCX or "all". Optional within limits replacement to a paragraph, and parts limits the DOCX parts searched. Use this for names, facts, and paragraph revisions.
-- delete_range: start and optional end are objects with a unique anchor or para_id. It removes whole body paragraphs including both anchors. For layout cleanup, empty_before with a unique following anchor selects one immediately preceding empty body paragraph.
-- insert_snippet: after is a unique body-paragraph selector and snippet is the absolute path of an approved DOCX supplied in the prompt. Optional snippet_start and snippet_end select part of it.
+DRAFTING_TOOLS = [
+	{
+		"type": "function",
+		"function": {
+			"name": "replace_text",
+			"description": (
+				"Replace one exact text span in the current candidate. Changes only Word text nodes, "
+				"preserving run and paragraph formatting. One call performs one replacement."
+			),
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"find": {
+						"type": "string",
+						"description": "Exact visible text copied verbatim from the template or a read_candidate result.",
+					},
+					"replace": {
+						"type": "string",
+						"description": 'Replacement text. Use "" to clear sample content such as a signing date or witness name.',
+					},
+					"expected": {
+						"type": ["integer", "string"],
+						"description": 'The exact number of occurrences in the current candidate, or "all".',
+					},
+					"within": {
+						"type": "string",
+						"description": "Optional: replace only inside the one paragraph that contains this text.",
+					},
+					"parts": {
+						"type": "array",
+						"items": {"type": "string"},
+						"description": (
+							'Optional DOCX parts to search, for example ["word/header1.xml"]. '
+							"Defaults to every text-bearing part."
+						),
+					},
+					"id": {"type": "string", "description": "Optional short operation id."},
+				},
+				"required": ["find", "replace", "expected"],
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "delete_range",
+			"description": "Remove whole body paragraphs of the current candidate, including both anchors.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"start": SELECTOR_SCHEMA,
+					"end": SELECTOR_SCHEMA,
+					"id": {"type": "string", "description": "Optional short operation id."},
+				},
+				"required": ["start"],
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "insert_snippet",
+			"description": "Insert whole paragraphs from an approved snippet after one body paragraph of the current candidate.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"after": SELECTOR_SCHEMA,
+					"snippet": {
+						"type": "string",
+						"description": "Snippet file name inside the approved snippet library, for example \"Pet Trust.docx\".",
+					},
+					"snippet_start": SELECTOR_SCHEMA,
+					"snippet_end": SELECTOR_SCHEMA,
+					"id": {"type": "string", "description": "Optional short operation id."},
+				},
+				"required": ["after", "snippet"],
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "read_candidate",
+			"description": "Read the paragraphs of the current candidate, with their para_id and exact text.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"part": {
+						"type": "string",
+						"description": "DOCX part to read; defaults to word/document.xml.",
+					},
+					"contains": {
+						"type": "string",
+						"description": "Return only paragraphs containing this text.",
+					},
+					"limit": {
+						"type": "integer",
+						"description": "Maximum number of paragraphs to return; defaults to 80.",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "read_snippet",
+			"description": "List the approved snippet library, or read the paragraphs of one approved snippet.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"name": {
+						"type": "string",
+						"description": "Snippet file name inside the approved snippet library. Omit to list the library.",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "finish_drafting",
+			"description": "End drafting for this candidate. Call it alone after the last edit.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"summary": {
+						"type": "string",
+						"description": "Optional account of the drafting decisions and anything the guidance did not cover.",
+					},
+				},
+			},
+		},
+	},
+]
 
-Do not include XML in replacement text. Every find string must be copied verbatim from the supplied template, never invented from the client record. Use exact replacement counts from the original template. Replace client placeholders in headers and footers as well as the body. When clearing a sample signing date, witness name, notary name, or commission expiration, replace it with an empty string. Do not insert underscore runs; the template already contains its signing blanks and tab stops. Flag malformed or missing source material rather than improvising a correction.
-"""
-REVIEW_PROMPT = """Review the rendered legal document against its template, client instructions, text diff, extracted text, and every supplied page image. Inspect legal and factual consistency, residual sample content, headings, capitalization, underlining, tabs, spacing, blank pages, orphaned headings, and signature and notary blocks. Do not invent legal requirements or rewrite the instrument.
-
-Return only a JSON object with this shape:
-{
-  "flags": [{"severity": "error", "message": "Evidence-backed issue"}],
-  "summary": "The content and page-layout review, including any limitations.",
-  "content_reviewed": true,
-  "formatting_reviewed": true,
-  "needs_revision": false,
-  "additional_edits": []
+REVIEW_TOOL = {
+	"type": "function",
+	"function": {
+		"name": "submit_review",
+		"description": "Submit the completed review of the rendered candidate. Call it once, after reviewing every page.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"flags": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"properties": {
+							"severity": {"type": "string", "enum": ["error", "gap", "warning", "info"]},
+							"message": {"type": "string"},
+							"path": {"type": "string"},
+						},
+						"required": ["severity", "message"],
+					},
+				},
+				"summary": {"type": "string"},
+				"content_reviewed": {"type": "boolean"},
+				"formatting_reviewed": {"type": "boolean"},
+				"needs_revision": {"type": "boolean"},
+				"corrections": {"type": "array", "items": {"type": "string"}},
+			},
+			"required": [
+				"flags",
+				"summary",
+				"content_reviewed",
+				"formatting_reviewed",
+				"needs_revision",
+				"corrections",
+			],
+		},
+	},
 }
 
-Use error for a defect preventing use, gap for a missing fact or instruction, warning for attorney review, and info only for observations that require no change. A visible layout defect affecting a heading, signing blank, signature block, notary block, or clause flow is an error, even when the cause looks cosmetic. If a concrete revision is necessary, set needs_revision to true and put only the new operations needed to correct it in additional_edits. Do not return a complete edit_script. Every find string must come from the original template, never text introduced by an earlier edit. When changing a prior replacement, return the same original find string with the new replacement; the runner will merge it into that prior operation. Account for every supplied page in the summary.
-"""
 
+# ── Credential and transport ────────────────────────────────────────────────
 
 def load_api_key() -> str:
-	if os.environ.get("OLLAMA_API_KEY"):
-		return os.environ["OLLAMA_API_KEY"]
-	try:
-		dedicated = subprocess.check_output(
-			["opencode", "service", "get", "env", "OLLAMA_API_KEY"], text=True
-		).strip()
-	except subprocess.CalledProcessError:
-		dedicated = ""
-	if dedicated:
-		return dedicated
-	try:
-		entries = json.loads(subprocess.check_output(["opencode", "auth", "export"], text=True))
-		item = next(
-			entry
-			for entry in entries
-			if entry.get("integrationID") == "ollama-cloud" and entry.get("active")
-		)
-		key = item["value"]["key"]
-	except (subprocess.CalledProcessError, StopIteration, KeyError, json.JSONDecodeError) as error:
-		raise ValueError(
-			"No active Ollama Cloud credential. Set OLLAMA_API_KEY or configure one with opencode auth login."
-		) from error
+	"""Return the dedicated Ollama Cloud key.
+
+	The draft talks to Ollama Cloud directly, so the key comes from the
+	environment alone; no OpenCode session or CLI is consulted.
+	"""
+	key = os.environ.get("OLLAMA_API_KEY", "").strip()
 	if not key:
-		raise ValueError("The active Ollama Cloud credential is empty")
+		raise ValueError(
+			"No Ollama Cloud credential. Set OLLAMA_API_KEY in the environment that runs scripts/lily."
+		)
 	return key
 
 
-def chat(api_key: str, model: str, messages: list[dict], max_tokens: int, timeout: int) -> dict:
+def split_model(model: str) -> tuple[str, str]:
+	"""Split a ``model#effort`` selector into the API model and its reasoning effort."""
 	if "#" in model:
-		model_name, effort = model.rsplit("#", 1)
+		name, effort = model.rsplit("#", 1)
 	else:
-		model_name, effort = model, "max"
+		name, effort = model, DEFAULT_REASONING_EFFORT
+	return name, effort or DEFAULT_REASONING_EFFORT
+
+
+def chat(
+	api_key: str,
+	model: str,
+	messages: list[dict],
+	max_tokens: int,
+	timeout: int,
+	tools: list[dict] | None = None,
+) -> dict:
+	model_name, effort = split_model(model)
 	payload = {
 		"model": model_name,
 		"messages": messages,
 		"reasoning_effort": effort,
-		"response_format": {"type": "json_object"},
 		"max_tokens": max_tokens,
 		"temperature": 0.1,
 		"stream": False,
 	}
+	if tools:
+		payload["tools"] = tools
 	request = urllib.request.Request(
 		API_URL,
 		data=json.dumps(payload).encode("utf-8"),
@@ -110,44 +320,183 @@ def chat(api_key: str, model: str, messages: list[dict], max_tokens: int, timeou
 		raise ValueError(f"Ollama Cloud returned HTTP {error.code}: {detail}") from error
 	except urllib.error.URLError as error:
 		raise ValueError(f"Could not reach Ollama Cloud: {error.reason}") from error
-	choice = result["choices"][0]
-	content = choice["message"].get("content", "")
-	if not content.strip():
-		reason = choice.get("finish_reason", "unknown")
-		usage = result.get("usage", {})
-		raise ValueError(f"Ollama Cloud returned an empty response (finish_reason={reason}, usage={usage})")
+	choice = (result.get("choices") or [{}])[0]
+	message = choice.get("message") or {}
 	return {
-		"content": content,
+		"content": message.get("content") or "",
+		"tool_calls": message.get("tool_calls") or [],
+		"finish_reason": choice.get("finish_reason", "unknown"),
 		"model": result.get("model", model_name),
 		"usage": result.get("usage", {}),
 	}
 
 
-def parse_json_response(content: str) -> dict:
-	text = content.strip()
-	if text.startswith("```"):
-		text = text.removeprefix("```json").removeprefix("```").strip()
-		if text.endswith("```"):
-			text = text[:-3].strip()
+def assistant_message(response: dict, offset: int = 0) -> dict:
+	"""Return one assistant turn in OpenAI history form, with stable tool-call ids."""
+	message = {"role": "assistant", "content": response.get("content") or ""}
+	calls = []
+	for index, call in enumerate(response.get("tool_calls") or []):
+		function = call.get("function") or {}
+		arguments = function.get("arguments")
+		calls.append(
+			{
+				"id": call.get("id") or f"call-{offset + index + 1}",
+				"type": "function",
+				"function": {
+					"name": function.get("name") or "",
+					"arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
+				},
+			}
+		)
+	if calls:
+		message["tool_calls"] = calls
+	return message
+
+
+def tool_message(call_id: str, payload: dict) -> dict:
+	return {"role": "tool", "tool_call_id": call_id, "content": json.dumps(payload)}
+
+
+def parse_arguments(raw: str) -> tuple[dict | None, str | None]:
+	"""Parse tool-call arguments, returning either the object or a correction."""
+	if not isinstance(raw, str) or not raw.strip():
+		return {}, None
 	try:
-		value = json.loads(text)
+		value = json.loads(raw)
 	except json.JSONDecodeError as error:
-		raise ValueError(f"The model did not return valid JSON: {error}\n{text[:1000]}") from error
+		return None, f"Tool arguments are not valid JSON: {error}"
 	if not isinstance(value, dict):
-		raise ValueError("The model response must be a JSON object")
+		return None, "Tool arguments must be a JSON object"
+	return value, None
+
+
+def image_parts(images: list[str]) -> list[dict]:
+	parts = []
+	for image in images:
+		encoded = base64.b64encode(Path(image).read_bytes()).decode("ascii")
+		parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}})
+	return parts
+
+
+def record_call(output_dir: Path, name: str, messages: list[dict], response: dict) -> None:
+	"""Write one model call to the draft bundle, replacing page images with a marker."""
+	serializable = []
+	for message in messages:
+		content = message.get("content")
+		if isinstance(content, list):
+			serializable.append(
+				{
+					**message,
+					"content": [
+						part if part.get("type") == "text" else {"type": "image_url", "image_url": {"url": "<embedded page image>"}}
+						for part in content
+					],
+				}
+			)
+		else:
+			serializable.append(message)
+	(output_dir / f"{name}-request.json").write_text(json.dumps(serializable, indent=2) + "\n")
+	(output_dir / f"{name}-response.json").write_text(json.dumps(response, indent=2) + "\n")
+
+
+# ── Client facts ────────────────────────────────────────────────────────────
+
+def prune_empty(value):
+	"""Drop empty strings, lists, and objects, keeping the identifier fields."""
+	if isinstance(value, dict):
+		result = {}
+		for key, item in value.items():
+			pruned = prune_empty(item)
+			if key in IDENTIFIER_FIELDS or pruned not in (None, "", [], {}):
+				result[key] = pruned
+		return result
+	if isinstance(value, list):
+		result = []
+		for item in value:
+			pruned = prune_empty(item)
+			if pruned not in (None, "", [], {}):
+				result.append(pruned)
+		return result
 	return value
 
 
+def compact_client_record(client: dict) -> dict:
+	"""Keep only the client fields a drafting editor needs."""
+	compact = {}
+	for field in CLIENT_FIELDS:
+		value = client.get(field)
+		if value:
+			compact[field] = prune_empty(value)
+	return compact
+
+
+def load_client_facts(client_path: Path) -> dict:
+	"""Read a client record from the canonical importer and return compact drafting facts."""
+	client = json.loads(client_path.read_text(encoding="utf-8-sig"))
+	return compact_client_record(client)
+
+
+# ── Guidance, snippets, and document text ──────────────────────────────────
+
+def guidance_paths(base: Path, guidance: list[Path]) -> list[Path]:
+	"""The explicit guidance files plus the optional instructions sidecar beside the base."""
+	paths = list(guidance)
+	sidecar = base.with_name(f"{base.stem}.instructions.md")
+	if sidecar.is_file() and all(path.resolve() != sidecar.resolve() for path in paths):
+		paths.append(sidecar)
+	return paths
+
+
+def guidance_text(paths: list[Path]) -> str:
+	if not paths:
+		return "None supplied."
+	return "\n\n".join(f"## {path}\n\n{path.read_text().strip()}" for path in paths)
+
+
+def snippet_directory(base: Path) -> Path:
+	stem = base.stem.removesuffix(" Template")
+	return base.parent / f"{stem}{SNIPPET_DIRECTORY_SUFFIX}"
+
+
+def resolve_snippet(directory: Path, name: str) -> Path:
+	"""Resolve one approved snippet, refusing any path outside the snippet library."""
+	value = name.strip()
+	if not value:
+		raise ValueError("A snippet name is required")
+	if Path(value).is_absolute():
+		raise ValueError("Snippet names are relative to the approved snippet library, not filesystem paths")
+	candidate = directory / value
+	if candidate.suffix.lower() != ".docx":
+		if candidate.suffix:
+			raise ValueError(f"Only .docx snippets are supported, not {candidate.name}")
+		candidate = candidate.with_name(f"{candidate.name}.docx")
+	root = directory.resolve()
+	resolved = candidate.resolve()
+	if resolved != root and root not in resolved.parents:
+		raise ValueError(f"{name} resolves outside the approved snippet library {directory.name}")
+	if not resolved.is_file():
+		raise ValueError(f"No approved snippet named {name} in the {directory.name} library")
+	return resolved
+
+
+def paragraph_line(paragraph: docx_edit.Paragraph) -> str:
+	return f"[{paragraph.para_id or 'no-para-id'}] {paragraph.text or '(empty)'}"
+
+
 def template_snapshot(base: Path) -> str:
-	lines, meta = extract_document_text(base)
-	output = [f"# Paragraphs: {meta['paragraphs']}", f"# Tables: {meta['tables']}", *lines]
-	for name, xml in read_docx_xml_parts(str(base)).items():
+	"""The template's body paragraphs and its text-bearing header and footer parts."""
+	parts = read_docx_xml_parts(str(base))
+	output = []
+	document = parts.get("word/document.xml")
+	if document is not None:
+		body = [paragraph_line(p) for p in docx_edit.outermost_paragraphs(document) if p.text.strip()]
+		output.extend(["# word/document.xml", *body])
+	for name in sorted(parts):
 		if name == "word/document.xml":
 			continue
-		paragraphs = docx_edit.outermost_paragraphs(xml)
-		text = "\n".join(paragraph.text for paragraph in paragraphs if paragraph.text.strip())
-		if text:
-			output.extend([f"# {name}", text])
+		lines = [paragraph_line(p) for p in docx_edit.outermost_paragraphs(parts[name]) if p.text.strip()]
+		if lines:
+			output.extend([f"# {name}", *lines])
 	return "\n".join(output)
 
 
@@ -167,98 +516,478 @@ def text_diff(base: Path, candidate: Path) -> str:
 	) + f"\nParagraph counts: {left_meta['paragraphs']} -> {right_meta['paragraphs']}\n"
 
 
-def image_parts(images: list[str]) -> list[dict]:
-	parts = []
-	for image in images:
-		encoded = base64.b64encode(Path(image).read_bytes()).decode("ascii")
-		parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}})
-	return parts
+# ── Incremental drafting ────────────────────────────────────────────────────
 
+class DraftSession:
+	"""The current candidate and the operations that produced it."""
 
-def record_call(output_dir: Path, name: str, messages: list[dict], response: dict) -> None:
-	serializable_messages = []
-	for message in messages:
-		content = message["content"]
-		if isinstance(content, str):
-			serializable_messages.append(message)
-		else:
-			serializable_messages.append(
-				{
-					**message,
-					"content": [
-						part if part.get("type") == "text" else {"type": "image_url", "image_url": {"url": "<embedded page image>"}}
-						for part in content
-					],
-				}
+	def __init__(self, base: Path, output_dir: Path, snippets: Path) -> None:
+		self.base = base
+		self.output_dir = output_dir
+		self.snippets = snippets
+		self.candidate = output_dir / "candidate.docx"
+		self.next_candidate = output_dir / ".candidate-next.docx"
+		self.reproduced_candidate = output_dir / ".candidate-reproduced.docx"
+		self.script_path = output_dir / ".draft-script.json"
+		self.operations: list[dict] = []
+		output_dir.mkdir(parents=True, exist_ok=True)
+		# The working candidate starts as a copy of the base taken through the
+		# editor itself, so a .dotx converts once and an empty operations log
+		# already reproduces the candidate byte for byte.
+		self.apply(self.base, self.candidate, [])
+
+	def write_script(self, operations: list[dict]) -> Path:
+		self.script_path.write_text(
+			json.dumps({"lily_type": "docx-edit-script", "version": 1, "edits": operations}, indent=2) + "\n"
+		)
+		return self.script_path
+
+	def apply(self, base: Path, output: Path, operations: list[dict]) -> dict:
+		try:
+			return docx_edit.apply_edits(base, output, self.write_script(operations))
+		except zipfile.BadZipFile as error:
+			raise ValueError(f"Not a readable DOCX package: {base}") from error
+
+	def run_operation(self, operation: dict) -> dict:
+		"""Apply one operation to the current candidate and log it only on success."""
+		proposed = [*self.operations, operation]
+		try:
+			report = self.apply(self.candidate, self.next_candidate, [operation])
+		except (ValueError, KeyError, json.JSONDecodeError) as error:
+			return {"ok": False, "error": str(error)}
+		try:
+			self.apply(self.base, self.reproduced_candidate, proposed)
+		except (ValueError, KeyError, json.JSONDecodeError) as error:
+			return {
+				"ok": False,
+				"error": (
+					"The operation is valid on the current candidate, but the accumulated edit script "
+					f"did not reproduce it from the base document: {error}. A recorded script applies "
+					"every text replacement before its inserts and deletes, so an operation cannot "
+					"depend on text that an earlier insert added."
+				),
+			}
+		if self.next_candidate.read_bytes() != self.reproduced_candidate.read_bytes():
+			return {
+				"ok": False,
+				"error": (
+					"The operation would not be reproducible from the base document after the earlier "
+					"operations. Target text that the earlier operations left unchanged."
+				),
+			}
+		os.replace(self.next_candidate, self.candidate)
+		self.operations = proposed
+		payload = {
+			"ok": True,
+			"operation": report["operations"][0],
+			"candidate_sha256": report["candidate_sha256"],
+			"operations": len(self.operations),
+		}
+		deleted = [entry["text"] for entry in report.get("deleted", [])]
+		inserted = [entry["text"] for entry in report.get("inserted", [])]
+		if deleted:
+			payload["deleted"] = deleted
+		if inserted:
+			payload["inserted"] = inserted
+		return payload
+
+	def next_identifier(self, arguments: dict) -> str:
+		identifier = arguments.get("id")
+		if isinstance(identifier, str) and identifier.strip():
+			return identifier.strip()
+		return f"draft-{len(self.operations) + 1}"
+
+	def execute(self, name: str, arguments: dict) -> dict:
+		handlers = {
+			"replace_text": self.replace_text,
+			"delete_range": self.delete_range,
+			"insert_snippet": self.insert_snippet,
+			"read_candidate": self.read_candidate,
+			"read_snippet": self.read_snippet,
+		}
+		handler = handlers.get(name)
+		if handler is None:
+			return {
+				"ok": False,
+				"error": f"Unknown drafting tool {name!r}; use {sorted([*handlers, 'finish_drafting'])}",
+			}
+		return handler(arguments)
+
+	def replace_text(self, arguments: dict) -> dict:
+		find = arguments.get("find")
+		replace = arguments.get("replace")
+		if not isinstance(find, str) or not find:
+			return {"ok": False, "error": "replace_text needs a non-empty find string copied from the document"}
+		if not isinstance(replace, str):
+			return {"ok": False, "error": 'replace_text needs a replace string; pass "" to clear text'}
+		expected = arguments.get("expected", 1)
+		if expected != "all" and not isinstance(expected, int):
+			return {"ok": False, "error": 'expected must be an integer count or "all"'}
+		operation = {
+			"id": self.next_identifier(arguments),
+			"op": "replace_text",
+			"find": find,
+			"replace": replace,
+			"expected": expected,
+		}
+		within = arguments.get("within")
+		if isinstance(within, str) and within:
+			operation["within"] = within
+		parts = arguments.get("parts")
+		if isinstance(parts, list) and parts:
+			operation["parts"] = [str(part) for part in parts]
+		return self.run_operation(operation)
+
+	def delete_range(self, arguments: dict) -> dict:
+		start = arguments.get("start")
+		if not isinstance(start, dict) or not start:
+			return {"ok": False, "error": "delete_range needs a start selector with para_id, anchor, or empty_before"}
+		operation = {"id": self.next_identifier(arguments), "op": "delete_range", "start": start}
+		end = arguments.get("end")
+		if isinstance(end, dict) and end:
+			operation["end"] = end
+		return self.run_operation(operation)
+
+	def insert_snippet(self, arguments: dict) -> dict:
+		after = arguments.get("after")
+		if not isinstance(after, dict) or not after:
+			return {"ok": False, "error": "insert_snippet needs an after selector with para_id, anchor, or empty_before"}
+		name = arguments.get("snippet")
+		if not isinstance(name, str) or not name.strip():
+			return {"ok": False, "error": "insert_snippet needs a snippet name from the approved snippet library"}
+		try:
+			path = resolve_snippet(self.snippets, name)
+		except ValueError as error:
+			return {"ok": False, "error": str(error)}
+		operation = {
+			"id": self.next_identifier(arguments),
+			"op": "insert_snippet",
+			"after": after,
+			"snippet": str(path),
+		}
+		for key in ("snippet_start", "snippet_end"):
+			selector = arguments.get(key)
+			if isinstance(selector, dict) and selector:
+				operation[key] = selector
+		return self.run_operation(operation)
+
+	def read_candidate(self, arguments: dict) -> dict:
+		parts = read_docx_xml_parts(str(self.candidate))
+		part = arguments.get("part") or "word/document.xml"
+		if part not in parts:
+			return {"ok": False, "error": f"Unknown DOCX part {part!r}; available parts are {sorted(parts)}"}
+		limit = arguments.get("limit")
+		limit = limit if isinstance(limit, int) and limit > 0 else 80
+		contains = arguments.get("contains")
+		paragraphs = [
+			paragraph_line(paragraph)
+			for paragraph in docx_edit.outermost_paragraphs(parts[part])
+			if not isinstance(contains, str) or contains in paragraph.text
+		]
+		return {
+			"ok": True,
+			"part": part,
+			"parts": sorted(parts),
+			"paragraphs": paragraphs[:limit],
+			"shown": min(limit, len(paragraphs)),
+			"total": len(paragraphs),
+			"truncated": len(paragraphs) > limit,
+		}
+
+	def read_snippet(self, arguments: dict) -> dict:
+		names = []
+		if self.snippets.is_dir():
+			names = sorted(
+				path.name for path in self.snippets.iterdir() if path.is_file() and path.suffix.lower() == ".docx"
 			)
-	(output_dir / f"{name}-request.json").write_text(json.dumps(serializable_messages, indent=2) + "\n")
-	(output_dir / f"{name}-response.json").write_text(json.dumps(response, indent=2) + "\n")
+		name = arguments.get("name")
+		if not isinstance(name, str) or not name.strip():
+			return {"ok": True, "snippets": names}
+		try:
+			path = resolve_snippet(self.snippets, name)
+		except ValueError as error:
+			return {"ok": False, "error": str(error)}
+		try:
+			parts = read_docx_xml_parts(str(path))
+		except zipfile.BadZipFile:
+			return {"ok": False, "error": f"Not a readable DOCX package: {path}"}
+		paragraphs = [
+			paragraph_line(paragraph)
+			for paragraph in docx_edit.outermost_paragraphs(parts["word/document.xml"])
+			if paragraph.direct_body
+		]
+		return {"ok": True, "name": path.name, "paragraphs": paragraphs}
+
+	def finalize(self) -> tuple[dict, dict]:
+		"""Write the operations log and prove it reproduces the candidate from the base."""
+		edits_path = self.output_dir / "edits.json"
+		edits_path.write_text(
+			json.dumps({"lily_type": "docx-edit-script", "version": 1, "edits": self.operations}, indent=2) + "\n"
+		)
+		report = self.apply(self.base, self.reproduced_candidate, self.operations)
+		if self.reproduced_candidate.read_bytes() != self.candidate.read_bytes():
+			raise ValueError("The final edit script does not reproduce the drafted candidate")
+		os.replace(self.reproduced_candidate, self.candidate)
+		report["candidate"] = str(self.candidate.resolve())
+		report_path = self.output_dir / "edit-report.json"
+		report_path.write_text(json.dumps(report, indent=2) + "\n")
+		fidelity = docx_edit.check_fidelity(self.base, self.candidate, report_path)
+		if not fidelity["ok"]:
+			raise ValueError("Formatting fidelity check failed: " + "; ".join(fidelity["errors"]))
+		return report, fidelity
+
+	def cleanup(self) -> None:
+		for path in (self.script_path, self.next_candidate, self.reproduced_candidate):
+			path.unlink(missing_ok=True)
 
 
-def apply_with_repair(
+@dataclass
+class DraftBudget:
+	"""The drafting run's shared turn and tool-call counters."""
+
+	turns: int = 0
+	iterations: int = 0
+
+
+def tool_log(index: int, name: str, arguments, result: dict) -> str:
+	if isinstance(arguments, dict):
+		arguments = json.dumps(arguments, indent=2)
+	return (
+		f"## Tool Call {index}: {name}\n\n"
+		f"Arguments:\n```json\n{arguments}\n```\n\n"
+		f"Result:\n```json\n{json.dumps(result, indent=2)}\n```"
+	)
+
+
+def drafting_context(base: Path, facts: dict, guidance: str) -> str:
+	return (
+		f"Client facts:\n{json.dumps(facts, indent=2)}\n\n"
+		f"Template text:\n{template_snapshot(base)}\n\n"
+		f"Written guidance:\n{guidance}"
+	)
+
+
+def drafting_pass(
+	api_key: str,
+	model: str,
+	messages: list[dict],
+	session: DraftSession,
+	output_dir: Path,
+	timeout: int,
+	transcript: list[str],
+	budget: DraftBudget,
+) -> str:
+	"""Run drafting tool calls until finish_drafting, returning its summary."""
+	corrections = 0
+	while True:
+		if budget.iterations >= MAX_DRAFT_ITERATIONS:
+			raise ValueError(f"The editor used {MAX_DRAFT_ITERATIONS} tool calls without finishing the draft")
+		budget.turns += 1
+		print(f"Ollama Cloud: drafting turn {budget.turns}", file=sys.stderr, flush=True)
+		response = chat(api_key, model, messages, DRAFT_MAX_TOKENS, timeout, DRAFTING_TOOLS)
+		record_call(output_dir, f"ollama-draft-{budget.turns:02d}", messages, response)
+		assistant = assistant_message(response, budget.iterations)
+		calls = assistant.get("tool_calls", [])
+		if not calls:
+			corrections += 1
+			transcript.append(
+				f"## Drafting Correction {corrections}\n\n"
+				f"The model returned no tool call (finish_reason={response['finish_reason']}):\n\n{response['content']}"
+			)
+			if corrections > MAX_CORRECTIONS:
+				raise ValueError("The drafting model returned no tool call after two corrections")
+			messages.append(assistant)
+			messages.append({"role": "user", "content": NO_TOOL_CORRECTION})
+			continue
+		messages.append(assistant)
+		finished = False
+		summary = ""
+		for call in calls:
+			name = call["function"]["name"]
+			arguments, error = parse_arguments(call["function"]["arguments"])
+			if finished:
+				result = {"ok": False, "error": "Not executed: finish_drafting already ended this drafting pass."}
+			elif budget.iterations >= MAX_DRAFT_ITERATIONS:
+				result = {
+					"ok": False,
+					"error": f"The {MAX_DRAFT_ITERATIONS}-call drafting budget is exhausted; call finish_drafting.",
+				}
+			else:
+				budget.iterations += 1
+				if error:
+					result = {"ok": False, "error": error}
+				elif name == "finish_drafting":
+					finished = True
+					summary = str((arguments or {}).get("summary") or "")
+					result = {"ok": True, "operations": len(session.operations)}
+				else:
+					result = session.execute(name, arguments or {})
+			messages.append(tool_message(call["id"], result))
+			transcript.append(
+				tool_log(budget.iterations, name, arguments if arguments is not None else call["function"]["arguments"], result)
+			)
+		if finished:
+			return summary
+
+
+def validate_review(arguments: dict) -> dict:
+	flags = arguments.get("flags")
+	if not isinstance(flags, list) or not all(isinstance(flag, dict) for flag in flags):
+		raise ValueError("submit_review needs flags as an array of objects")
+	for flag in flags:
+		if flag.get("severity") not in SEVERITIES:
+			raise ValueError(f"Each flag needs a severity in {sorted(SEVERITIES)}")
+		if not isinstance(flag.get("message"), str) or not flag["message"].strip():
+			raise ValueError("Each flag needs a non-empty message")
+	summary = arguments.get("summary")
+	if not isinstance(summary, str) or not summary.strip():
+		raise ValueError("submit_review needs a non-empty summary")
+	corrections = arguments.get("corrections") or []
+	if not isinstance(corrections, list) or not all(isinstance(item, str) for item in corrections):
+		raise ValueError("corrections must be an array of textual corrections")
+	corrections = [item.strip() for item in corrections if item.strip()]
+	needs_revision = arguments.get("needs_revision") is True
+	if needs_revision and not corrections:
+		raise ValueError("needs_revision is true, so corrections must say what the editor has to change")
+	return {
+		"flags": flags,
+		"summary": summary.strip(),
+		"content_reviewed": arguments.get("content_reviewed") is True,
+		"formatting_reviewed": arguments.get("formatting_reviewed") is True,
+		"needs_revision": needs_revision,
+		"corrections": corrections,
+	}
+
+
+def review_context(
+	base: Path, candidate: Path, facts: dict, guidance: str, operations: list[dict], layout: dict
+) -> str:
+	names = [Path(image).name for image in layout["images"]]
+	script = {"lily_type": "docx-edit-script", "version": 1, "edits": operations}
+	return (
+		f"Client facts:\n{json.dumps(facts, indent=2)}\n\n"
+		f"Written guidance:\n{guidance}\n\n"
+		f"Text diff:\n{text_diff(base, candidate)}\n\n"
+		f"Operations log:\n{json.dumps(script, indent=2)}\n\n"
+		f"Page images: {len(names)} in order ({', '.join(names)}). Review every one."
+	)
+
+
+def run_review(
 	api_key: str,
 	model: str,
 	base: Path,
-	output_dir: Path,
-	edit_script: dict,
 	candidate: Path,
-	report_path: Path,
-	initial_messages: list[dict],
+	facts: dict,
+	guidance: str,
+	operations: list[dict],
+	layout: dict,
+	output_dir: Path,
 	timeout: int,
-) -> tuple[dict, dict, list[dict]]:
-	messages = list(initial_messages)
-	for attempt in range(3):
-		try:
-			report = docx_edit.apply_edits(base, candidate, write_script(output_dir, edit_script))
-			report_path.write_text(json.dumps(report, indent=2) + "\n")
-			return edit_script, report, messages
-		except (ValueError, KeyError, json.JSONDecodeError) as error:
-			if attempt == 2:
-				raise
+	transcript: list[str],
+	round_number: int,
+) -> dict:
+	"""Review the rendered candidate in a fresh conversation and return the submission."""
+	messages = [
+		{"role": "system", "content": REVIEW_PROMPT},
+		{
+			"role": "user",
+			"content": review_context(base, candidate, facts, guidance, operations, layout),
+		},
+	]
+	if layout["images"]:
+		messages.append({"role": "user", "content": image_parts(layout["images"])})
+	transcript.append(
+		f"# Review {round_number}\n\n"
+		f"{REVIEW_PROMPT}\n\n{messages[1]['content']}\n\n"
+		f"({layout['pages']} page image(s) supplied)"
+	)
+	corrections = 0
+	for attempt in range(MAX_REVIEW_ITERATIONS):
+		print(
+			f"Ollama Cloud: reviewing {layout['pages']} page(s), round {round_number}",
+			file=sys.stderr,
+			flush=True,
+		)
+		response = chat(api_key, model, messages, REVIEW_MAX_TOKENS, timeout, [REVIEW_TOOL])
+		record_call(output_dir, f"ollama-review-{round_number}-{attempt + 1}", messages, response)
+		assistant = assistant_message(response, attempt)
+		calls = assistant.get("tool_calls", [])
+		if not calls:
+			corrections += 1
+			transcript.append(
+				f"## Review Correction {corrections}\n\n"
+				f"The model returned no tool call (finish_reason={response['finish_reason']}):\n\n{response['content']}"
+			)
+			if corrections > MAX_CORRECTIONS:
+				raise ValueError("The review model returned no submit_review call after two corrections")
+			messages.append(assistant)
 			messages.append(
 				{
 					"role": "user",
 					"content": (
-						f"The edit script failed deterministic validation: {error}\n"
-						f"Rejected edit script:\n{json.dumps(edit_script, indent=2)}\n\n"
-						"Return a corrected drafting JSON object with a complete edit_script, flags, and summary. "
-						"Every find string must be copied verbatim from the supplied template, and every expected count must match that original template."
+						"You must finish by calling submit_review with flags, summary, content_reviewed, "
+						"formatting_reviewed, needs_revision, and corrections."
 					),
 				}
 			)
-			response = chat(api_key, model, messages, 32768, timeout)
-			record_call(output_dir, f"ollama-repair-{attempt + 1}", messages, response)
-			messages.append({"role": "assistant", "content": response["content"]})
-			edit_script = parse_json_response(response["content"])["edit_script"]
-	return edit_script, {}, messages
+			continue
+		messages.append(assistant)
+		review = None
+		for call in calls:
+			name = call["function"]["name"]
+			arguments, error = parse_arguments(call["function"]["arguments"])
+			if name != "submit_review":
+				payload = {"ok": False, "error": f"Unknown review tool {name!r}; call submit_review"}
+			elif error:
+				payload = {"ok": False, "error": error}
+			else:
+				try:
+					review = validate_review(arguments or {})
+					payload = {"ok": True, "recorded": True}
+				except ValueError as invalid:
+					payload = {"ok": False, "error": str(invalid)}
+			messages.append(tool_message(call["id"], payload))
+			transcript.append(tool_log(attempt + 1, name, arguments if arguments is not None else call["function"]["arguments"], payload))
+		if review is not None:
+			return review
+	raise ValueError("The review model did not submit a valid review")
 
 
-def write_script(output_dir: Path, edit_script: dict) -> Path:
-	path = output_dir / "edits.json"
-	path.write_text(json.dumps(edit_script, indent=2) + "\n")
-	return path
+def revision_request(review: dict, candidate: Path) -> str:
+	findings = {
+		"candidate_sha256": docx_edit.sha256(candidate.read_bytes()),
+		"summary": review["summary"],
+		"flags": review["flags"],
+		"corrections": review["corrections"],
+	}
+	return (
+		"The reviewer reviewed this candidate and requested revisions:\n"
+		f"{json.dumps(findings, indent=2)}\n\n"
+		"Correct these findings with further tool calls against the current candidate, then call "
+		"finish_drafting again. Each call performs one operation and edits the current candidate; "
+		"do not restate or regenerate earlier edits."
+	)
 
 
-def merge_review_edits(edit_script: dict, additional_edits: list[dict]) -> dict:
-	merged = json.loads(json.dumps(edit_script))
-	for addition in additional_edits:
-		if addition.get("op") == "replace_text":
-			match = next(
-				(
-					edit
-					for edit in merged["edits"]
-					if edit.get("op") == "replace_text"
-					and edit.get("find") == addition.get("find")
-					and edit.get("parts") == addition.get("parts")
-					and edit.get("within") == addition.get("within")
-				),
-				None,
-			)
-			if match is not None:
-				match["replace"] = addition.get("replace", "")
-				continue
-		merged["edits"].append(addition)
-	return merged
+def write_review(output_dir: Path, candidate: Path, review: dict, layout: dict) -> None:
+	candidate_hash = docx_edit.sha256(candidate.read_bytes())
+	(output_dir / "flags.json").write_text(json.dumps(review["flags"], indent=2) + "\n")
+	(output_dir / "summary.md").write_text(review["summary"] + "\n")
+	(output_dir / "review.json").write_text(
+		json.dumps(
+			{
+				"lily_type": "docx-agent-review",
+				"version": 1,
+				"candidate_sha256": candidate_hash,
+				"content_reviewed": review["content_reviewed"],
+				"formatting_reviewed": review["formatting_reviewed"],
+				"reviewed_pages": [Path(image).name for image in layout["images"]],
+			},
+			indent=2,
+		)
+		+ "\n"
+	)
 
 
 def run_ollama_agent(
@@ -271,89 +1000,62 @@ def run_ollama_agent(
 	render_pages,
 ) -> str:
 	api_key = load_api_key()
-	client = json.loads(client_path.read_text())
-	context = (
-		f"Client record:\n{json.dumps(client, indent=2)}\n\n"
-		f"Template text:\n{template_snapshot(base)}\n\n"
-		"Written guidance:\n"
-		+ "\n\n".join(path.read_text() for path in guidance)
-	)
+	facts = load_client_facts(client_path)
+	documents = guidance_paths(base, guidance)
+	guidance_block = guidance_text(documents)
+	context = drafting_context(base, facts, guidance_block)
+	session = DraftSession(base, output_dir, snippet_directory(base))
+	transcript = [f"# System Prompt\n\n{SYSTEM_PROMPT}", f"# Drafting Context\n\n{context}"]
 	messages = [
 		{"role": "system", "content": SYSTEM_PROMPT},
 		{"role": "user", "content": context},
 	]
+	budget = DraftBudget()
 	print(f"Ollama Cloud: drafting with {model}", file=sys.stderr, flush=True)
-	draft_response = chat(api_key, model, messages, 32768, timeout)
-	record_call(output_dir, "ollama-draft", messages, draft_response)
-	messages.append({"role": "assistant", "content": draft_response["content"]})
-	draft = parse_json_response(draft_response["content"])
-	candidate = output_dir / "candidate.docx"
-	report_path = output_dir / "edit-report.json"
-	edit_script, _, messages = apply_with_repair(
-		api_key, model, base, output_dir, draft["edit_script"], candidate, report_path, messages, timeout
-	)
-	prompt_log = SYSTEM_PROMPT + "\n\n" + context + "\n\n"
-
-	for iteration in range(3):
-		layout = render_pages(candidate, output_dir / f"ollama-pages-{iteration + 1}", 110)
-		diff = text_diff(base, candidate)
-		review_messages = [
-			{"role": "system", "content": REVIEW_PROMPT},
-			{
-				"role": "user",
-				"content": (
-					f"Client record:\n{json.dumps(client, indent=2)}\n\n"
-					f"Template text:\n{template_snapshot(base)}\n\n"
-					f"Candidate text:\n{template_snapshot(candidate)}\n\n"
-					f"Text diff:\n{diff}\n\n"
-					"Written guidance:\n"
-					+ "\n\n".join(path.read_text() for path in guidance)
-					+ f"\n\nReview these {len(layout['images'])} page images in order."
-				),
-			},
-			{"role": "user", "content": image_parts(layout["images"])},
-		]
-		print(
-			f"Ollama Cloud: reviewing {len(layout['images'])} page(s), iteration {iteration + 1}",
-			file=sys.stderr,
-			flush=True,
+	try:
+		summary = drafting_pass(api_key, model, messages, session, output_dir, timeout, transcript, budget)
+		if summary.strip():
+			transcript.append(f"# Drafting Finish\n\n{summary.strip()}")
+		report, _ = session.finalize()
+		transcript.append(
+			f"# Candidate Verification\n\ncandidate_sha256: {report['candidate_sha256']}\n"
+			f"fidelity: ok\noperations: {len(session.operations)}"
 		)
-		response = chat(api_key, model, review_messages, 65536, timeout)
-		record_call(output_dir, f"ollama-review-{iteration + 1}", review_messages, response)
-		review = parse_json_response(response["content"])
-		prompt_log += REVIEW_PROMPT + "\n\n" + template_snapshot(candidate) + "\n\n" + diff + "\n\n"
-		if not review.get("needs_revision"):
-			candidate_hash = docx_edit.sha256(candidate.read_bytes())
-			(output_dir / "flags.json").write_text(json.dumps(review.get("flags", []), indent=2) + "\n")
-			(output_dir / "summary.md").write_text(review.get("summary", ""))
-			(output_dir / "review.json").write_text(
-				json.dumps(
-					{
-						"lily_type": "docx-agent-review",
-						"version": 1,
-						"candidate_sha256": candidate_hash,
-						"content_reviewed": review.get("content_reviewed") is True,
-						"formatting_reviewed": review.get("formatting_reviewed") is True,
-						"reviewed_pages": [Path(image).name for image in layout["images"]],
-					},
-					indent=2,
-				)
-				+ "\n"
+		for round_index in range(MAX_REVIEW_ROUNDS + 1):
+			layout = render_pages(session.candidate, output_dir / f"ollama-pages-{round_index + 1}", 110)
+			review = run_review(
+				api_key,
+				model,
+				base,
+				session.candidate,
+				facts,
+				guidance_block,
+				session.operations,
+				layout,
+				output_dir,
+				timeout,
+				transcript,
+				round_index + 1,
 			)
-			(output_dir / "agent-prompt.md").write_text(prompt_log)
-			return prompt_log
-		edit_script = merge_review_edits(edit_script, review.get("additional_edits", []))
-		edit_script, _, _ = apply_with_repair(
-			api_key,
-			model,
-			base,
-			output_dir,
-			edit_script,
-			candidate,
-			report_path,
-			messages,
-			timeout,
-		)
-		(output_dir / "edits.json").write_text(json.dumps(edit_script, indent=2) + "\n")
-		iteration += 1
-	raise ValueError("The model requested revisions after three reviewed candidates")
+			if not review["needs_revision"]:
+				write_review(output_dir, session.candidate, review, layout)
+				prompt_log = "\n\n".join(transcript) + "\n"
+				(output_dir / "agent-prompt.md").write_text(prompt_log)
+				return prompt_log
+			if round_index == MAX_REVIEW_ROUNDS:
+				raise ValueError(f"The reviewer requested revisions after {MAX_REVIEW_ROUNDS} revision rounds")
+			request = revision_request(review, session.candidate)
+			transcript.append(f"# Revision {round_index + 1} Request\n\n{request}")
+			messages.append({"role": "user", "content": request})
+			print(f"Ollama Cloud: revising after review {round_index + 1}", file=sys.stderr, flush=True)
+			summary = drafting_pass(api_key, model, messages, session, output_dir, timeout, transcript, budget)
+			if summary.strip():
+				transcript.append(f"# Drafting Finish {round_index + 2}\n\n{summary.strip()}")
+			report, _ = session.finalize()
+			transcript.append(
+				f"# Candidate Verification {round_index + 2}\n\ncandidate_sha256: {report['candidate_sha256']}\n"
+				f"fidelity: ok\noperations: {len(session.operations)}"
+			)
+	finally:
+		session.cleanup()
+	raise ValueError("The reviewer never accepted a candidate")
