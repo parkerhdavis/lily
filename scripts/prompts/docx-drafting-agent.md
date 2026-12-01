@@ -29,6 +29,13 @@ Write `edits.json` in the output directory:
       "op": "insert_snippet",
       "after": { "anchor": "Unique preceding paragraph text" },
       "snippet": "/absolute/path/to/approved-snippet.docx"
+    },
+    {
+      "id": "repeat-recipient-row",
+      "op": "repeat_paragraph",
+      "source": { "anchor": "Unique source paragraph text" },
+      "after": { "anchor": "Unique preceding paragraph text" },
+      "text": "Complete final text for the new row"
     }
   ]
 }
@@ -36,7 +43,7 @@ Write `edits.json` in the output directory:
 
 `replace_text` changes only Word text nodes and preserves the surrounding run and paragraph formatting. It can cross split runs. Set `expected` to the exact occurrence count in the original DOCX or `"all"`; a zero-match or unexpected count fails rather than passing silently. The editor applies longer replacements before shorter nested replacements. Use `within` when a replacement must be limited to one paragraph and `parts` to limit the DOCX parts it touches.
 
-`delete_range` removes whole body paragraphs, including both anchors. Omit `end` to remove one paragraph. For layout cleanup, `empty_before` with a unique following anchor selects one immediately preceding empty body paragraph. `insert_snippet` inserts whole paragraphs from an approved DOCX after a unique body paragraph. `snippet_start` and `snippet_end` can select part of a snippet with the same selector shape. The tool rejects snippets carrying relationships, fields, drawings, notes, or section properties.
+`delete_range` removes whole body paragraphs, including both anchors. Omit `end` to remove one paragraph. For layout cleanup, `empty_before` with a unique following anchor selects one immediately preceding empty body paragraph. `insert_snippet` inserts whole paragraphs from an approved DOCX after a unique body paragraph. `snippet_start` and `snippet_end` can select part of a snippet with the same selector shape. The tool rejects snippets carrying relationships, fields, drawings, notes, or section properties. `repeat_paragraph` clones a plain body paragraph's formatting and inserts final text after a unique anchor, removing paragraph IDs so ordered groups of people can extend without a fixed cap. It rejects the same non-text structures and any bookmark that would duplicate an ID.
 
 # Draft and Review Loop
 

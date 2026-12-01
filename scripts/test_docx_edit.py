@@ -301,6 +301,221 @@ class DocxEditTests(unittest.TestCase):
 				{"op": "insert_snippet", "after": {"anchor": "Heading"}, "snippet": str(snippet)}
 			])
 
+	def test_repeat_paragraph_clones_formatting_and_replaces_its_visible_text(self) -> None:
+		body = (
+			paragraph("APPOINTMENT OF AGENT", "00000080", align="center")
+			+ '<w:p w14:paraId="00000081"><w:pPr><w:ind w:left="720"/><w:jc w:val="both"/></w:pPr>'
+			'<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">First: </w:t></w:r>'
+			'<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>ADAM ADAMS, 123 MAIN STREET</w:t></w:r></w:p>'
+			+ paragraph("Third: DAVID JONES", "00000082")
+		)
+		make_docx(self.base, body)
+		self.apply([
+			{
+				"id": "fourth-recipient",
+				"op": "repeat_paragraph",
+				"source": {"para_id": "00000081"},
+				"after": {"para_id": "00000081"},
+				"text": "Second: CAROL CLARK, 456 PINE STREET",
+			}
+		])
+		xml = self.document_xml()
+		paragraphs = docx_edit.parse_paragraphs(xml)
+		self.assertEqual(
+			[
+				"APPOINTMENT OF AGENT",
+				"First: ADAM ADAMS, 123 MAIN STREET",
+				"Second: CAROL CLARK, 456 PINE STREET",
+				"Third: DAVID JONES",
+			],
+			[paragraph.text for paragraph in paragraphs],
+		)
+		source_xml = xml[paragraphs[1].start : paragraphs[1].end]
+		clone_xml = xml[paragraphs[2].start : paragraphs[2].end]
+		self.assertEqual(
+			docx_edit.paragraph_skeleton(docx_edit.without_paragraph_ids(source_xml)),
+			docx_edit.paragraph_skeleton(clone_xml),
+		)
+		self.assertIn('<w:ind w:left="720"/>', clone_xml)
+		self.assertIn("<w:b/>", clone_xml)
+		self.assertIn('<w:u w:val="single"/>', clone_xml)
+		self.assertIn('w14:paraId="00000081"', source_xml)
+		self.assertNotIn("w14:", clone_xml)
+		report = json.loads(self.report.read_text())
+		self.assertEqual(
+			{"id": "fourth-recipient", "op": "repeat_paragraph", "paragraphs_inserted": 1},
+			report["operations"][0],
+		)
+		self.assertEqual(1, len(report["inserted"]))
+		self.assertEqual("Second: CAROL CLARK, 456 PINE STREET", report["inserted"][0]["text"])
+		self.assertEqual("00000081", report["inserted"][0]["source_para_id"])
+		self.assertTrue(docx_edit.check_fidelity(self.base, self.output, self.report)["ok"])
+
+	def test_repeat_paragraph_extends_a_list_to_any_length(self) -> None:
+		make_docx(self.base, paragraph("Third: DAVID JONES", "00000090", align="left"))
+		report = self.apply([
+			{
+				"id": "fourth",
+				"op": "repeat_paragraph",
+				"source": {"para_id": "00000090"},
+				"after": {"para_id": "00000090"},
+				"text": "Fourth: EVAN EVANS",
+			},
+			{
+				"id": "fifth",
+				"op": "repeat_paragraph",
+				"source": {"anchor": "Fourth: EVAN EVANS"},
+				"after": {"anchor": "Fourth: EVAN EVANS"},
+				"text": "Fifth: FRANCES FOSTER",
+			},
+			{
+				"id": "sixth",
+				"op": "repeat_paragraph",
+				"source": {"para_id": "00000090"},
+				"after": {"anchor": "Fifth: FRANCES FOSTER"},
+				"text": "Sixth: GEORGE GRAY",
+			},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual(
+			["Third: DAVID JONES", "Fourth: EVAN EVANS", "Fifth: FRANCES FOSTER", "Sixth: GEORGE GRAY"],
+			[paragraph.text for paragraph in paragraphs],
+		)
+		self.assertEqual(["fourth", "fifth", "sixth"], [entry["edit"] for entry in report["inserted"]])
+		self.assertEqual(3, len(report["inserted"]))
+		self.assertTrue(report["fidelity"]["ok"])
+
+	def test_repeat_paragraph_combines_with_replace_delete_and_insert(self) -> None:
+		body = (
+			paragraph("I, JOHN DOE, appoint my Agent.", "00000092")
+			+ paragraph("First: ADAM ADAMS", "00000093")
+			+ paragraph("Second: CAROL CLARK", "00000094")
+			+ paragraph("Optional sample clause.", "00000095")
+			+ paragraph("Third: DAVID JONES", "00000096")
+		)
+		make_docx(self.base, body)
+		snippet = self.directory / "snippet.docx"
+		make_docx(snippet, paragraph("Approved closing clause.", "00000097", marks='<w:u w:val="single"/>'))
+		report = self.apply([
+			{"id": "client", "op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE FLANAGAN", "expected": 1},
+			{"id": "drop-sample", "op": "delete_range", "start": {"anchor": "Optional sample clause."}},
+			{
+				"id": "fourth",
+				"op": "repeat_paragraph",
+				"source": {"anchor": "Third: DAVID JONES"},
+				"after": {"anchor": "Third: DAVID JONES"},
+				"text": "Fourth: EVAN EVANS",
+			},
+			{"id": "closing", "op": "insert_snippet", "after": {"anchor": "Fourth: EVAN EVANS"}, "snippet": str(snippet)},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual(
+			[
+				"I, JESSIE FLANAGAN, appoint my Agent.",
+				"First: ADAM ADAMS",
+				"Second: CAROL CLARK",
+				"Third: DAVID JONES",
+				"Fourth: EVAN EVANS",
+				"Approved closing clause.",
+			],
+			[paragraph.text for paragraph in paragraphs],
+		)
+		self.assertTrue(report["fidelity"]["ok"])
+		self.assertTrue(docx_edit.check_fidelity(self.base, self.output, self.report)["ok"])
+		reproduced = self.directory / "reproduced.docx"
+		docx_edit.apply_edits(self.base, reproduced, self.script)
+		self.assertEqual(self.output.read_bytes(), reproduced.read_bytes())
+
+	def test_repeat_paragraph_clones_a_source_without_a_para_id(self) -> None:
+		make_docx(
+			self.base,
+			'<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>Third: DAVID JONES</w:t></w:r></w:p>',
+		)
+		report = self.apply([
+			{
+				"id": "fourth",
+				"op": "repeat_paragraph",
+				"source": {"anchor": "Third: DAVID JONES"},
+				"after": {"anchor": "Third: DAVID JONES"},
+				"text": "Fourth: EVAN EVANS",
+			}
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual(
+			["Third: DAVID JONES", "Fourth: EVAN EVANS"],
+			[paragraph.text for paragraph in paragraphs],
+		)
+		self.assertIsNone(report["inserted"][0]["source_para_id"])
+		self.assertTrue(report["fidelity"]["ok"])
+
+	def test_repeat_paragraph_rejects_relationship_and_section_sources(self) -> None:
+		make_docx(
+			self.base,
+			paragraph("Appointment of Agent", "00000098")
+			+ '<w:p w14:paraId="00000099"><w:r><w:drawing r:embed="rId9"/></w:r>'
+			'<w:r><w:t>First: ADAM ADAMS</w:t></w:r></w:p>'
+			+ '<w:p w14:paraId="0000009A"><w:pPr><w:sectPr/></w:pPr>'
+			'<w:r><w:t>Second: CAROL CLARK</w:t></w:r></w:p>',
+		)
+		with self.assertRaisesRegex(ValueError, "relationship"):
+			self.apply([
+				{
+					"op": "repeat_paragraph",
+					"source": {"para_id": "00000099"},
+					"after": {"para_id": "00000098"},
+					"text": "Fourth: EVAN EVANS",
+				}
+			])
+		self.assertFalse(self.output.exists())
+		with self.assertRaisesRegex(ValueError, "section properties"):
+			self.apply([
+				{
+					"op": "repeat_paragraph",
+					"source": {"para_id": "0000009A"},
+					"after": {"para_id": "00000098"},
+					"text": "Fourth: EVAN EVANS",
+				}
+			])
+		self.assertFalse(self.output.exists())
+
+	def test_repeat_paragraph_rejects_bookmark_ids_that_would_be_duplicated(self) -> None:
+		make_docx(
+			self.base,
+			paragraph("Following", "0000009B")
+			+ '<w:p w14:paraId="0000009C"><w:bookmarkStart w:id="4" w:name="role"/><w:r><w:t>First: ADAM ADAMS</w:t></w:r><w:bookmarkEnd w:id="4"/></w:p>',
+		)
+		with self.assertRaisesRegex(ValueError, "contains a bookmark"):
+			self.apply([
+				{
+					"op": "repeat_paragraph",
+					"source": {"para_id": "0000009C"},
+					"after": {"para_id": "0000009B"},
+					"text": "Second: CAROL CLARK",
+				}
+			])
+		self.assertFalse(self.output.exists())
+
+	def test_repeat_paragraph_needs_visible_source_text_and_complete_text(self) -> None:
+		make_docx(self.base, paragraph("Appointment of Agent", "000000A0") + paragraph("", "000000A1"))
+		with self.assertRaisesRegex(ValueError, "visible text"):
+			self.apply([
+				{
+					"op": "repeat_paragraph",
+					"source": {"para_id": "000000A1"},
+					"after": {"anchor": "Appointment of Agent"},
+					"text": "Fourth: EVAN EVANS",
+				}
+			])
+		with self.assertRaisesRegex(ValueError, "complete text"):
+			self.apply([
+				{
+					"op": "repeat_paragraph",
+					"source": {"para_id": "000000A0"},
+					"after": {"anchor": "Appointment of Agent"},
+					"text": "   ",
+				}
+			])
+
 
 if __name__ == "__main__":
 	unittest.main()

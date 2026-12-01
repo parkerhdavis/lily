@@ -513,6 +513,156 @@ class OllamaAgentTests(unittest.TestCase):
 			snapshot = ollama_agent.template_snapshot(output / "candidate.docx")
 			self.assertIn("Approved residue clause.", snapshot)
 
+	def test_repeat_paragraph_extends_a_people_roster_with_a_fourth_row(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			directory = Path(temporary)
+			base = directory / "Trust.docx"
+			make_docx(
+				base,
+				paragraph("ARTICLE IV", "00000080", align="center")
+				+ paragraph("First: ADAM ADAMS", "00000081", align="left", marks='<w:u w:val="single"/>')
+				+ paragraph("Second: CAROL CLARK", "00000082", align="left", marks='<w:u w:val="single"/>')
+				+ paragraph("Third: DAVID JONES", "00000083", align="left", marks='<w:u w:val="single"/>'),
+			)
+			client = write_client(directory)
+			output = directory / "output"
+			fake = FakeOllama(
+				[
+					tool_turn(
+						(
+							"call-repeat",
+							"repeat_paragraph",
+							{
+								"source": {"anchor": "Third: DAVID JONES"},
+								"after": {"para_id": "00000083"},
+								"text": "Fourth: EVAN EVANS",
+							},
+						)
+					),
+					tool_turn(("call-done", "finish_drafting", {"summary": "Extended the roster to four people."})),
+					review_turn(),
+				]
+			)
+			self.run_agent(base, client, output, fake)
+
+			edits = json.loads((output / "edits.json").read_text())
+			self.assertEqual(["repeat_paragraph"], [edit["op"] for edit in edits["edits"]])
+			self.assertEqual({"anchor": "Third: DAVID JONES"}, edits["edits"][0]["source"])
+			self.assertEqual({"para_id": "00000083"}, edits["edits"][0]["after"])
+			self.assertEqual("Fourth: EVAN EVANS", edits["edits"][0]["text"])
+
+			candidate = output / "candidate.docx"
+			reproduced = directory / "reproduced.docx"
+			docx_edit.apply_edits(base, reproduced, output / "edits.json")
+			self.assertEqual(candidate.read_bytes(), reproduced.read_bytes())
+
+			with zipfile.ZipFile(candidate) as archive:
+				document = archive.read("word/document.xml").decode()
+			paragraphs = docx_edit.parse_paragraphs(document)
+			self.assertEqual(
+				[
+					"ARTICLE IV",
+					"First: ADAM ADAMS",
+					"Second: CAROL CLARK",
+					"Third: DAVID JONES",
+					"Fourth: EVAN EVANS",
+				],
+				[paragraph.text for paragraph in paragraphs],
+			)
+			fourth = document[paragraphs[4].start : paragraphs[4].end]
+			self.assertIn('<w:u w:val="single"/>', fourth)
+			self.assertNotIn("w14:", fourth)
+
+			report = json.loads((output / "edit-report.json").read_text())
+			self.assertTrue(report["fidelity"]["ok"])
+			self.assertEqual(1, len(report["inserted"]))
+			self.assertEqual("Fourth: EVAN EVANS", report["inserted"][0]["text"])
+			self.assertEqual("00000083", report["inserted"][0]["source_para_id"])
+			self.assertTrue(tool_payloads(fake.drafting()[1]["messages"])["call-repeat"]["ok"])
+
+			drafting = fake.drafting()
+			offered = {tool["function"]["name"]: tool for tool in drafting[0]["tools"]}
+			self.assertIn("repeat_paragraph", offered)
+			source = offered["repeat_paragraph"]["function"]["parameters"]["properties"]["source"]
+			self.assertEqual(["anchor", "para_id"], sorted(source["properties"]))
+			required = offered["repeat_paragraph"]["function"]["parameters"]["required"]
+			self.assertEqual(["after", "source", "text"], sorted(required))
+			prompt = (output / "agent-prompt.md").read_text()
+			self.assertIn("Ordered people lists are never capped", prompt)
+			self.assertIn("children, beneficiaries, recipients, grantors, grantees", prompt)
+			self.assertIn("compound pattern", prompt)
+
+	def test_repeat_paragraph_rejects_a_non_plain_source_and_text_a_later_edit_targets(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			directory = Path(temporary)
+			base = directory / "Trust.docx"
+			make_docx(
+				base,
+				paragraph("ARTICLE IV", "00000080")
+				+ '<w:p w14:paraId="00000081"><w:r><w:drawing r:embed="rId4"/></w:r>'
+				'<w:r><w:t>A sample seal.</w:t></w:r></w:p>'
+				+ paragraph("Third: DAVID JONES", "00000082"),
+			)
+			client = write_client(directory)
+			output = directory / "output"
+			fake = FakeOllama(
+				[
+					tool_turn(
+						(
+							"call-drawing",
+							"repeat_paragraph",
+							{
+								"source": {"para_id": "00000081"},
+								"after": {"para_id": "00000080"},
+								"text": "Fourth: EVAN EVANS",
+							},
+						)
+					),
+					tool_turn(
+						(
+							"call-no-text",
+							"repeat_paragraph",
+							{"source": {"anchor": "Third: DAVID JONES"}, "after": {"para_id": "00000080"}},
+						)
+					),
+					tool_turn(
+						(
+							"call-repeat",
+							"repeat_paragraph",
+							{
+								"source": {"anchor": "Third: DAVID JONES"},
+								"after": {"anchor": "Third: DAVID JONES"},
+								"text": "Fourth: EVAN EVANS",
+							},
+						)
+					),
+					tool_turn(("call-edit-row", "replace_text", {"find": "EVAN EVANS", "replace": "EVAN E. EVANS", "expected": 1})),
+					tool_turn(("call-done", "finish_drafting", {})),
+					review_turn(),
+				]
+			)
+			self.run_agent(base, client, output, fake)
+
+			drafting = fake.drafting()
+			drawing = tool_payloads(drafting[1]["messages"])["call-drawing"]
+			self.assertFalse(drawing["ok"])
+			self.assertIn("relationship", drawing["error"])
+			missing = tool_payloads(drafting[2]["messages"])["call-no-text"]
+			self.assertFalse(missing["ok"])
+			self.assertIn("complete final text", missing["error"])
+			repeated = tool_payloads(drafting[3]["messages"])["call-repeat"]
+			self.assertTrue(repeated["ok"])
+			self.assertEqual(1, repeated["operation"]["paragraphs_inserted"])
+			rejected = tool_payloads(drafting[4]["messages"])["call-edit-row"]
+			self.assertFalse(rejected["ok"])
+			self.assertIn("applies every text replacement before its inserts", rejected["error"])
+
+			edits = json.loads((output / "edits.json").read_text())
+			self.assertEqual(["repeat_paragraph"], [edit["op"] for edit in edits["edits"]])
+			snapshot = ollama_agent.template_snapshot(output / "candidate.docx")
+			self.assertIn("[no-para-id] Fourth: EVAN EVANS", snapshot)
+			self.assertNotIn("EVAN E. EVANS", snapshot)
+
 	def test_review_revision_resumes_editing_and_a_fresh_reviewer_returns(self) -> None:
 		with tempfile.TemporaryDirectory() as temporary:
 			directory = Path(temporary)

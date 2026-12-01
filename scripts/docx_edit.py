@@ -2,9 +2,10 @@
 """Minimal, formatting-preserving edits to a copied DOCX package.
 
 Text edits change only w:t contents. Structural edits add or remove whole
-body paragraphs from an approved DOCX snippet. Every other byte of XML and
-every other package entry is preserved. The independent fidelity check proves
-that the resulting differences have exactly those shapes.
+body paragraphs from an approved DOCX snippet, or clone one body paragraph's
+formatting for new final text. Every other byte of XML and every other package
+entry is preserved. The independent fidelity check proves that the resulting
+differences have exactly those shapes.
 """
 
 from __future__ import annotations
@@ -284,6 +285,16 @@ def paragraph_key(paragraph: Paragraph, xml: str) -> str:
 	return "xml:" + sha256(paragraph_skeleton(xml[paragraph.start : paragraph.end]))
 
 
+def require_plain_paragraph(paragraph_xml: str, label: str) -> None:
+	"""Refuse a paragraph that would duplicate more than its text and formatting."""
+	if RELATIONSHIP_RE.search(paragraph_xml):
+		raise ValueError(f"{label} contains a relationship, field, drawing, or note; use plain text paragraphs")
+	if "<w:sectPr" in paragraph_xml:
+		raise ValueError(f"{label} contains section properties")
+	if re.search(r"<w:bookmark(?:Start|End)\b", paragraph_xml):
+		raise ValueError(f"{label} contains a bookmark; use plain text paragraphs")
+
+
 def snippet_paragraphs(path: Path, start: dict | None, end: dict | None) -> list[str]:
 	entries = read_entries(path)
 	document = next((data.decode("utf-8") for info, data in entries if info.filename == "word/document.xml"), None)
@@ -300,10 +311,7 @@ def snippet_paragraphs(path: Path, start: dict | None, end: dict | None) -> list
 		raise ValueError("Snippet contains no selected body paragraphs")
 	xml = [document[p.start : p.end] for p in paragraphs]
 	for paragraph in xml:
-		if RELATIONSHIP_RE.search(paragraph):
-			raise ValueError("Snippet contains a relationship, field, drawing, or note; use plain text paragraphs")
-		if "<w:sectPr" in paragraph:
-			raise ValueError("Snippet contains section properties")
+		require_plain_paragraph(paragraph, "Snippet")
 	return xml
 
 
@@ -528,6 +536,34 @@ def apply_edits(base: Path, output: Path, script_path: Path) -> dict:
 			)
 			touched.add("word/document.xml")
 			operation_reports.append({"id": edit_id, "op": op, "paragraphs_inserted": len(new_paragraphs)})
+		elif op == "repeat_paragraph":
+			text = edit.get("text")
+			if not isinstance(text, str) or not text.strip():
+				raise ValueError(f"{edit_id}: repeat_paragraph needs the complete text for the new paragraph")
+			xml = parts["word/document.xml"]
+			paragraphs = parse_paragraphs(xml)
+			source = find_selector(paragraphs, edit.get("source") or {}, f"{edit_id} source")
+			anchor = find_selector(paragraphs, edit.get("after") or {}, f"{edit_id} after")
+			source_xml = xml[source.start : source.end]
+			require_plain_paragraph(source_xml, f"{edit_id} source")
+			if not source.text.strip():
+				raise ValueError(
+					f"{edit_id}: repeat_paragraph needs a source paragraph with visible text to clone"
+				)
+			replaced = replace_in_paragraph(source_xml, 0, len(source.text), text)
+			clone = without_paragraph_ids(replaced)
+			inserted.append(
+				{
+					"part": "word/document.xml",
+					"edit": edit_id,
+					"text": "".join(node.text for node in parse_text_nodes(clone)),
+					"skeleton_sha256": sha256(paragraph_skeleton(clone)),
+					"source_para_id": source.para_id,
+				}
+			)
+			parts["word/document.xml"] = xml[: anchor.end] + clone + xml[anchor.end :]
+			touched.add("word/document.xml")
+			operation_reports.append({"id": edit_id, "op": op, "paragraphs_inserted": 1})
 		else:
 			raise ValueError(f"{edit_id}: unsupported operation {op!r}")
 

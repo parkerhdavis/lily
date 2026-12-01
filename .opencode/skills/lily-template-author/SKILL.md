@@ -27,7 +27,7 @@ An approved snippet is a DOCX containing one or more plain body paragraphs with 
 
 ## Minimal Edit Contract
 
-The agent has three operations: `replace_text`, `delete_range`, and `insert_snippet`. Text replacement works across split runs. Structural edits add or remove whole recorded paragraphs. Retained paragraph formatting, non-paragraph XML, and untouched package entries must remain identical.
+The agent has four operations: `replace_text`, `delete_range`, `insert_snippet`, and `repeat_paragraph`. Text replacement works across split runs. Structural edits add, remove, or repeat whole recorded paragraphs. Retained paragraph formatting, non-paragraph XML, and untouched package entries must remain identical. `repeat_paragraph` clones a plain source paragraph's formatting for final text without duplicating its paragraph IDs or bookmarks, so ordered groups of people have no fixed depth.
 
 Do not add a feature that requires positional block IDs, a full document rebuild, or a new document-plan schema. If the existing operations cannot express a necessary change, improve the small DOCX editor and its independent fidelity gate instead.
 

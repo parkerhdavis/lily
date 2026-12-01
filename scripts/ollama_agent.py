@@ -48,6 +48,8 @@ delete_range removes whole body paragraphs, including both anchors. Omit end to 
 
 insert_snippet inserts whole paragraphs from an approved snippet after a unique body-paragraph anchor. snippet_start and snippet_end select part of a snippet with the same selector shapes. A later replacement cannot target text an inserted snippet added, because the recorded script applies every text replacement before its inserts, so choose the right snippet rather than editing one after inserting it.
 
+Ordered people lists are never capped. Assignment chains and rosters of children, beneficiaries, recipients, grantors, grantees, or any other ordered group of people keep exactly as many rows as the client facts and written guidance require. The written guidance and its sidecars define each list's grammar, its recurrence pattern, and any compound or co-assigned tier, and the list's indices ascend until every person is represented: fewer people trim the unused rows, and more people extend the list. A tier that is compound or co-assigned uses the guidance's compound pattern rather than being forced into singular wording. repeat_paragraph is how any list reaches the number of rows it needs: it clones the formatting of one plain-text body paragraph, inserts the copy after a unique body-paragraph selector, and sets the copy's complete visible text in the same call. The text you pass is final, so no later replacement can or should rewrite a row that repeat_paragraph created.
+
 A failed call changes nothing: the tool returns the specific validation error, you correct that one call, and you continue. Never restate or regenerate earlier edits, because each call edits the current candidate. Once every instructed edit has succeeded and no required placeholder remains, call finish_drafting immediately. Do not re-read unchanged boilerplate or perform redundant verification reads; the runner and reviewer handle validation. Mention any missing client fact or instruction you could not follow in the finish summary rather than improvising a correction."""
 
 REVIEW_PROMPT = """You are Lily's document reviewer. You review a rendered legal document against the client facts, written guidance, text diff, operations log, and every supplied page image. You cannot edit the document; you report textual corrections for the editor.
@@ -65,26 +67,35 @@ A visible layout defect affecting a heading, signing blank, signature block, not
 
 NO_TOOL_CORRECTION = (
 	"You did not call a tool. Reply with tool calls only: continue with replace_text, delete_range, "
-	"insert_snippet, read_candidate, or read_snippet, and call finish_drafting when the document is complete."
+	"insert_snippet, repeat_paragraph, read_candidate, or read_snippet, and call finish_drafting when "
+	"the document is complete."
 )
+
+SELECTOR_PROPERTIES = {
+	"para_id": {
+		"type": "string",
+		"description": "The w14:paraId of one body paragraph, as read_candidate reports it.",
+	},
+	"anchor": {
+		"type": "string",
+		"description": "Text that appears in exactly one body paragraph.",
+	},
+	"empty_before": {
+		"type": "string",
+		"description": "Text in exactly one body paragraph; selects the immediately preceding empty body paragraph.",
+	},
+}
 
 SELECTOR_SCHEMA = {
 	"type": "object",
 	"description": "A body-paragraph selector: exactly one of para_id, anchor, or empty_before.",
-	"properties": {
-		"para_id": {
-			"type": "string",
-			"description": "The w14:paraId of one body paragraph, as read_candidate reports it.",
-		},
-		"anchor": {
-			"type": "string",
-			"description": "Text that appears in exactly one body paragraph.",
-		},
-		"empty_before": {
-			"type": "string",
-			"description": "Text in exactly one body paragraph; selects the immediately preceding empty body paragraph.",
-		},
-	},
+	"properties": SELECTOR_PROPERTIES,
+}
+
+TEXT_PARAGRAPH_SCHEMA = {
+	"type": "object",
+	"description": "A selector for one body paragraph with visible text: exactly one of para_id or anchor.",
+	"properties": {key: SELECTOR_PROPERTIES[key] for key in ("para_id", "anchor")},
 }
 
 DRAFTING_TOOLS = [
@@ -163,6 +174,34 @@ DRAFTING_TOOLS = [
 					"id": {"type": "string", "description": "Optional short operation id."},
 				},
 				"required": ["after", "snippet"],
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "repeat_paragraph",
+			"description": (
+				"Clone one plain-text body paragraph's formatting into a new paragraph after another "
+				"paragraph, with the whole visible text replaced by final text. Use it to extend any "
+				"ordered people list, such as an assignment chain or a roster of children, "
+				"beneficiaries, recipients, grantors, or grantees, to as many rows as the facts need."
+			),
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"source": TEXT_PARAGRAPH_SCHEMA,
+					"after": SELECTOR_SCHEMA,
+					"text": {
+						"type": "string",
+						"description": (
+							"The complete final visible text of the new paragraph, already filled in; "
+							"never a fragment to revise with a later replacement."
+						),
+					},
+					"id": {"type": "string", "description": "Optional short operation id."},
+				},
+				"required": ["source", "after", "text"],
 			},
 		},
 	},
@@ -602,6 +641,7 @@ class DraftSession:
 			"replace_text": self.replace_text,
 			"delete_range": self.delete_range,
 			"insert_snippet": self.insert_snippet,
+			"repeat_paragraph": self.repeat_paragraph,
 			"read_candidate": self.read_candidate,
 			"read_snippet": self.read_snippet,
 		}
@@ -671,6 +711,28 @@ class DraftSession:
 			selector = arguments.get(key)
 			if isinstance(selector, dict) and selector:
 				operation[key] = selector
+		return self.run_operation(operation)
+
+	def repeat_paragraph(self, arguments: dict) -> dict:
+		source = arguments.get("source")
+		if not isinstance(source, dict) or not source:
+			return {
+				"ok": False,
+				"error": "repeat_paragraph needs a source selector with para_id or anchor for one plain-text paragraph",
+			}
+		after = arguments.get("after")
+		if not isinstance(after, dict) or not after:
+			return {"ok": False, "error": "repeat_paragraph needs an after selector with para_id or anchor"}
+		text = arguments.get("text")
+		if not isinstance(text, str) or not text.strip():
+			return {"ok": False, "error": "repeat_paragraph needs the complete final text for the new paragraph"}
+		operation = {
+			"id": self.next_identifier(arguments),
+			"op": "repeat_paragraph",
+			"source": source,
+			"after": after,
+			"text": text,
+		}
 		return self.run_operation(operation)
 
 	def read_candidate(self, arguments: dict) -> dict:
