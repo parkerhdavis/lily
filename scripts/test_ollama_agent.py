@@ -607,6 +607,8 @@ class OllamaAgentTests(unittest.TestCase):
 		self.assertIn("a mixed-case person name is an error requiring revision", ollama_agent.REVIEW_PROMPT)
 		self.assertIn("call finish_drafting immediately", ollama_agent.SYSTEM_PROMPT)
 		self.assertIn("already blank needs no operation", ollama_agent.SYSTEM_PROMPT)
+		self.assertIn("Julie Davis Ratner, Notary Public", ollama_agent.SYSTEM_PROMPT)
+		self.assertIn("My commission expires: April 16, 2028", ollama_agent.REVIEW_PROMPT)
 
 	def test_chat_uses_low_reasoning_by_default_and_sends_tools(self) -> None:
 		class Response:

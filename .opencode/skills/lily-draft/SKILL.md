@@ -104,6 +104,7 @@ The default backend calls Ollama Cloud directly at `https://ollama.com/v1/chat/c
 - Never guess a condition from a desired narrative. Contradictory or legacy data belongs in the flags.
 - Make minimal edits. Standard template content stays unless the instructions require a change.
 - Use uppercase for every client or contact person's name in body text, snippets, headers, footers, and signing blocks. A mixed-case person name requires revision.
+- Preserve the fixed notary lines exactly: `Julie Davis Ratner, Notary Public` and `My commission expires: April 16, 2028`. Never clear, substitute, or uppercase them.
 - Preserve formatting through the tool. Never repair formatting by editing XML directly.
 - Review the actual pages, not only extracted text or an HTML preview.
 - Keep client data local and out of commits.
