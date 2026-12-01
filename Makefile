@@ -394,7 +394,7 @@ test: ## Run all tests (Bun + Rust)
 	@echo "Running Rust tests..."
 	cd $(BACKEND); cargo test
 	@echo "Running DOCX editing tests..."
-	python3 -m unittest scripts.test_docx_edit scripts.test_docx_agent scripts.test_ollama_agent
+	python3 -m unittest scripts.test_docx_edit scripts.test_docx_agent scripts.test_ollama_agent scripts.test_track_changes
 	@echo "Tests complete"
 else
 lint: ## Run Biome linter and Rust clippy
@@ -427,7 +427,7 @@ test: ## Run all tests (Bun + Rust)
 	@echo "Running Rust tests..."
 	@cd $(BACKEND) && cargo test
 	@echo "Running DOCX editing tests..."
-	@python3 -m unittest scripts.test_docx_edit scripts.test_docx_agent scripts.test_ollama_agent
+	@python3 -m unittest scripts.test_docx_edit scripts.test_docx_agent scripts.test_ollama_agent scripts.test_track_changes
 	@echo "Tests complete"
 endif
 

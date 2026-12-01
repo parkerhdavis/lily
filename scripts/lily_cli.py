@@ -16,6 +16,7 @@ Usage:
 	scripts/lily docx diff <left.docx> <right.docx>
 	scripts/lily docx edit --base <base.docx> --edits <edits.json> --output <candidate.docx> --report <report.json>
 	scripts/lily docx fidelity --base <base.docx> --candidate <candidate.docx> --report <report.json>
+	scripts/lily docx tracked --base <template.docx> --candidate <draft.docx> --output <review.docx>
 	scripts/lily doctor [--strict]
 
 Every command prints JSON unless the command is explicitly a text diff. Errors
@@ -41,6 +42,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from docx_utils import extract_document_text, render_snapshot
 import docx_edit
 import lily_compile
+import track_changes
 import docx_structure
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -419,6 +421,32 @@ def command_docx_fidelity(args) -> None:
 	print(json.dumps(result, indent=2))
 	if not result["ok"]:
 		raise SystemExit(1)
+
+
+def command_docx_tracked(args) -> None:
+	base = Path(args.base).expanduser().resolve()
+	candidate = Path(args.candidate).expanduser().resolve()
+	output = Path(args.output).expanduser().resolve()
+	report_path = (
+		Path(args.report).expanduser().resolve() if args.report else output.with_suffix(".json")
+	)
+	for path in (base, candidate):
+		if not path.is_file():
+			fail(f"File not found: {path}")
+	try:
+		report = track_changes.build_tracked(base, candidate, output, args.author, args.date)
+		report_path.parent.mkdir(parents=True, exist_ok=True)
+		report_path.write_text(json.dumps(report, indent=2) + "\n")
+	except (ValueError, KeyError, zipfile.BadZipFile) as error:
+		fail(str(error))
+	summary = {
+		"output": str(output),
+		"report": str(report_path),
+		"parts": report["parts"],
+		"unrevised_parts": report["unrevised_parts"],
+		"verification": report["verification"],
+	}
+	print(json.dumps(summary, indent=2))
 
 
 def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
@@ -1924,6 +1952,23 @@ def build_parser() -> argparse.ArgumentParser:
 	docx_fidelity.add_argument("--candidate", required=True, help="Edited candidate .docx")
 	docx_fidelity.add_argument("--report", required=True, help="Report produced by docx edit")
 	docx_fidelity.set_defaults(func=command_docx_fidelity)
+
+	docx_tracked = docx_sub.add_parser(
+		"tracked", help="Build a tracked-changes review copy of a drafted DOCX"
+	)
+	docx_tracked.add_argument("--base", required=True, help="Template the draft was made from")
+	docx_tracked.add_argument("--candidate", required=True, help="Finished client draft")
+	docx_tracked.add_argument("--output", required=True, help="Revision copy to write")
+	docx_tracked.add_argument(
+		"--report", help="Revision report JSON; defaults to the output name with .json"
+	)
+	docx_tracked.add_argument(
+		"--author", default=track_changes.DEFAULT_AUTHOR, help="Name shown on every revision"
+	)
+	docx_tracked.add_argument(
+		"--date", default=None, help="Revision timestamp; defaults to now in UTC"
+	)
+	docx_tracked.set_defaults(func=command_docx_tracked)
 
 	docx_draft_agent = docx_sub.add_parser(
 		"draft-agent", help="Draft and visually review a copied DOCX with an agent"
