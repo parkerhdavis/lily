@@ -616,6 +616,15 @@ def command_docx_draft_agent(args) -> None:
 	fidelity = docx_edit.check_fidelity(base, verified, verified_report_path)
 	if not fidelity["ok"]:
 		fail("The verified candidate failed formatting fidelity: " + "; ".join(fidelity["errors"]))
+	# Every draft carries the revision copy an attorney reviews it against, so
+	# a bundle without one is not a finished draft.
+	review_copy = output_dir / "review-copy.docx"
+	review_copy_report_path = output_dir / "review-copy.json"
+	try:
+		review_copy_report = track_changes.build_tracked(base, verified, review_copy)
+	except (ValueError, KeyError, zipfile.BadZipFile) as error:
+		fail(f"The revision copy could not be built: {error}")
+	review_copy_report_path.write_text(json.dumps(review_copy_report, indent=2) + "\n")
 	approvable = (
 		review.get("content_reviewed") is True
 		and review.get("formatting_reviewed") is True
@@ -625,6 +634,9 @@ def command_docx_draft_agent(args) -> None:
 		"candidate": str(verified),
 		"edit_report": str(verified_report_path),
 		"review": str(review_path),
+		"review_copy": str(review_copy),
+		"review_copy_report": str(review_copy_report_path),
+		"review_copy_sha256": docx_edit.sha256(review_copy.read_bytes()),
 		"flags": flags,
 		"summary": summary_path.read_text(),
 		"layout": layout,
