@@ -924,60 +924,78 @@ def validate_review(arguments: dict) -> dict:
 
 
 def review_context(
-	base: Path, candidate: Path, facts: dict, guidance: str, operations: list[dict], layout: dict
+	base: Path, candidate: Path, facts: dict, guidance: str, operations: list[dict]
 ) -> str:
-	names = [Path(image).name for image in layout["images"]]
 	script = {"lily_type": "docx-edit-script", "version": 1, "edits": operations}
 	return (
 		f"Client facts:\n{json.dumps(facts, indent=2)}\n\n"
 		f"Written guidance:\n{guidance}\n\n"
 		f"Text diff:\n{text_diff(base, candidate)}\n\n"
-		f"Operations log:\n{json.dumps(script, indent=2)}\n\n"
-		f"Page images: {len(names)} in order ({', '.join(names)}). Review every one."
+		f"Operations log:\n{json.dumps(script, indent=2)}"
 	)
 
 
-def run_review(
+def page_note(images: list[str], start: int, total: int) -> str:
+	names = [Path(image).name for image in images]
+	last = start + len(images) - 1
+	if start == 1 and last == total:
+		return f"\n\nPage images: {total} in order ({', '.join(names)}). Review every one."
+	return (
+		f"\n\nPage images: pages {start} to {last} of {total} ({', '.join(names)}). "
+		"Another reviewer covers the remaining pages, so report what these pages show and do not "
+		"flag anything as missing because it falls outside them."
+	)
+
+
+class ReviewTruncated(Exception):
+	"""The reviewer spent its whole output budget without answering."""
+
+
+def review_once(
 	api_key: str,
 	model: str,
-	base: Path,
-	candidate: Path,
-	facts: dict,
-	guidance: str,
-	operations: list[dict],
-	layout: dict,
+	context: str,
+	images: list[str],
+	page_start: int,
+	page_total: int,
+	label: str,
 	output_dir: Path,
 	timeout: int,
 	transcript: list[str],
 	round_number: int,
 ) -> dict:
-	"""Review the rendered candidate in a fresh conversation and return the submission."""
+	"""Run one review conversation over this group of page images."""
 	messages = [
 		{"role": "system", "content": REVIEW_PROMPT},
-		{
-			"role": "user",
-			"content": review_context(base, candidate, facts, guidance, operations, layout),
-		},
+		{"role": "user", "content": context + page_note(images, page_start, page_total)},
 	]
-	if layout["images"]:
-		messages.append({"role": "user", "content": image_parts(layout["images"])})
+	if images:
+		messages.append({"role": "user", "content": image_parts(images)})
 	transcript.append(
-		f"# Review {round_number}\n\n"
+		f"# Review {round_number}{label}\n\n"
 		f"{REVIEW_PROMPT}\n\n{messages[1]['content']}\n\n"
-		f"({layout['pages']} page image(s) supplied)"
+		f"({len(images)} page image(s) supplied)"
 	)
 	corrections = 0
 	for attempt in range(MAX_REVIEW_ITERATIONS):
 		print(
-			f"Ollama Cloud: reviewing {layout['pages']} page(s), round {round_number}",
+			f"Ollama Cloud: reviewing {len(images)} page(s), round {round_number}{label}",
 			file=sys.stderr,
 			flush=True,
 		)
 		response = chat(api_key, model, messages, REVIEW_MAX_TOKENS, timeout, [REVIEW_TOOL])
-		record_call(output_dir, f"ollama-review-{round_number}-{attempt + 1}", messages, response)
+		record_call(output_dir, f"ollama-review-{round_number}{label}-{attempt + 1}", messages, response)
 		assistant = assistant_message(response, attempt)
 		calls = assistant.get("tool_calls", [])
 		if not calls:
+			if response["finish_reason"] == "length" and corrections == 0:
+				# Retrying cannot help a model that never reached its answer, and
+				# a long document is what pushes it past the budget.
+				transcript.append(
+					f"## Review Truncated\n\nThe model used its whole output budget without answering "
+					f"(finish_reason=length) on {len(images)} page(s)."
+				)
+				raise ReviewTruncated()
 			corrections += 1
 			transcript.append(
 				f"## Review Correction {corrections}\n\n"
@@ -1016,6 +1034,87 @@ def run_review(
 		if review is not None:
 			return review
 	raise ValueError("The review model did not submit a valid review")
+
+
+def merge_reviews(reviews: list[dict]) -> dict:
+	"""Combine the reviews of a split document into one round's review."""
+	return {
+		"flags": [flag for review in reviews for flag in review["flags"]],
+		"summary": "\n\n".join(review["summary"] for review in reviews),
+		"content_reviewed": all(review["content_reviewed"] for review in reviews),
+		"formatting_reviewed": all(review["formatting_reviewed"] for review in reviews),
+		"needs_revision": any(review["needs_revision"] for review in reviews),
+		"corrections": [correction for review in reviews for correction in review["corrections"]],
+	}
+
+
+def review_images(
+	api_key: str,
+	model: str,
+	context: str,
+	images: list[str],
+	page_start: int,
+	page_total: int,
+	label: str,
+	output_dir: Path,
+	timeout: int,
+	transcript: list[str],
+	round_number: int,
+) -> dict:
+	"""Review these pages, halving them when the model cannot answer in one pass."""
+	try:
+		return review_once(
+			api_key, model, context, images, page_start, page_total, label,
+			output_dir, timeout, transcript, round_number,
+		)
+	except ReviewTruncated:
+		if len(images) <= 1:
+			raise ValueError(
+				"The reviewer used its whole output budget on a single page and never answered"
+			) from None
+		middle = len(images) // 2
+		reviews = [
+			review_images(
+				api_key, model, context, images[:middle], page_start, page_total,
+				label + "a", output_dir, timeout, transcript, round_number,
+			),
+			review_images(
+				api_key, model, context, images[middle:], page_start + middle, page_total,
+				label + "b", output_dir, timeout, transcript, round_number,
+			),
+		]
+		return merge_reviews(reviews)
+
+
+def run_review(
+	api_key: str,
+	model: str,
+	base: Path,
+	candidate: Path,
+	facts: dict,
+	guidance: str,
+	operations: list[dict],
+	layout: dict,
+	output_dir: Path,
+	timeout: int,
+	transcript: list[str],
+	round_number: int,
+) -> dict:
+	"""Review the rendered candidate in a fresh conversation and return the submission."""
+	context = review_context(base, candidate, facts, guidance, operations)
+	return review_images(
+		api_key,
+		model,
+		context,
+		layout["images"],
+		1,
+		len(layout["images"]),
+		"",
+		output_dir,
+		timeout,
+		transcript,
+		round_number,
+	)
 
 
 def revision_request(review: dict, candidate: Path) -> str:

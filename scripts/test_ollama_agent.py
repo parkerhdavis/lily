@@ -826,5 +826,45 @@ class OllamaAgentTests(unittest.TestCase):
 				ollama_agent.load_api_key()
 
 
+class ReviewSplitTests(unittest.TestCase):
+	def test_a_truncated_review_is_split_across_page_groups(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			directory = Path(temporary)
+			base = directory / "base.docx"
+			candidate = directory / "candidate.docx"
+			make_docx(base, paragraph("JOHN DOE", "00000060"))
+			make_docx(candidate, paragraph("JESSIE FLANAGAN", "00000060"))
+			images = []
+			for index in range(1, 5):
+				image = directory / f"page-{index}.png"
+				image.write_bytes(b"fake-png")
+				images.append(str(image))
+			layout = {"pages": 4, "images": images}
+			seen: list[int] = []
+
+			def fake_chat(api_key, model, messages, max_tokens, timeout, tools=None):
+				images = [part for part in messages[-1]["content"] if part.get("type") == "image_url"]
+				seen.append(len(images))
+				if len(images) > 2:
+					return {"content": "", "tool_calls": [], "finish_reason": "length", "model": "fake", "usage": {}}
+				return review_turn(
+					flags=[{"severity": "warning", "message": f"Checked {len(images)} pages."}],
+					summary=f"Reviewed {len(images)} pages.",
+				)
+
+			transcript: list[str] = []
+			with patch.object(ollama_agent, "chat", side_effect=fake_chat):
+				review = ollama_agent.run_review(
+					"test-key", "fake-model", base, candidate, {}, "", [], layout, directory, 30, transcript, 1
+				)
+			self.assertEqual([4, 2, 2], seen)
+			self.assertTrue(review["content_reviewed"])
+			self.assertTrue(review["formatting_reviewed"])
+			self.assertEqual("Reviewed 2 pages.\n\nReviewed 2 pages.", review["summary"])
+			self.assertEqual(2, len(review["flags"]))
+			# The truncated full-document attempt plus the two halves it split into.
+			self.assertEqual(3, len([line for line in transcript if line.startswith("# Review 1")]))
+
+
 if __name__ == "__main__":
 	unittest.main()
