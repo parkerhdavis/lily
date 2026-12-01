@@ -7,18 +7,19 @@ draft as a Word revision document: every changed span becomes a w:del run
 holding the template's words and a w:ins run holding the draft's words, and a
 paragraph that exists on only one side is deleted or inserted whole.
 
-A replaced placeholder is written as the filled value instead of a tracked
-swap, because the struck-through token adds reading without adding meaning.
-The substitution is recorded in the report, and verification treats it as
-applied rather than reversible.
+A replaced placeholder is cleared without a revision mark and its value
+arrives as an insertion, which is what a hand edit looks like when tracking is
+switched off to delete the placeholder and back on to type the value. The
+substitution is recorded in the report, and verification treats the clearing
+as applied rather than reversible.
 
 The revision copy is proven against the two documents it came from. Accepting
 every change reproduces the drafting candidate's visible text and run
-formatting, and rejecting every change reproduces the template's text once the
-recorded placeholder fills are applied. A paragraph whose XML already differed
-in spelling between the two files keeps the draft's own bytes and is compared
-by wording alone, so serialization drift is never presented as an edit. A
-revision that fails either comparison is not written.
+formatting, and rejecting every change reproduces the template's text with
+each recorded placeholder site left as a gap. A paragraph whose XML already
+differed in spelling between the two files keeps the draft's own bytes and is
+compared by wording alone, so serialization drift is never presented as an
+edit. A revision that fails either comparison is not written.
 """
 
 from __future__ import annotations
@@ -139,7 +140,7 @@ def run_spans(paragraph_xml: str) -> list[tuple[int, int]]:
 
 
 def run_text(run_xml: str) -> str:
-	return "".join(node.text for node in parse_text_nodes(run_xml))
+	return direct_text(run_xml)
 
 
 def run_shell(run_xml: str) -> str:
@@ -209,6 +210,36 @@ def require_simple_run(run_xml: str) -> None:
 			raise UnsupportedContent(f"a changed run holds {needle}>")
 
 
+def direct_text(run_xml: str) -> str:
+	"""The text a run prints itself, not text held by a drawing inside it."""
+	spans = [span for span in run_children(run_xml) if TEXT_OPEN_RE.match(run_xml, span[0])]
+	return "".join(
+		node.text for node in parse_text_nodes(run_xml) if any(start <= node.start < end for start, end in spans)
+	)
+
+
+def masked_text(paragraph_xml: str) -> str:
+	"""Everything the paragraph prints except field results Word recalculates."""
+	markers: list[tuple[int, str]] = []
+	for match in TAG_RE.finditer(paragraph_xml):
+		if match.group(0).startswith("<w:fldChar"):
+			kind = re.search(r'w:fldCharType="(\w+)"', match.group(0))
+			markers.append((match.start(), kind.group(1) if kind else ""))
+	text: list[str] = []
+	for node in parse_text_nodes(paragraph_xml):
+		in_result = False
+		for position, kind in markers:
+			if position > node.start:
+				break
+			if kind == "separate":
+				in_result = True
+			elif kind in {"begin", "end"}:
+				in_result = False
+		if not in_result:
+			text.append(node.text)
+	return "".join(text)
+
+
 def pieces(paragraph_xml: str) -> list[Piece]:
 	"""Text-bearing runs, ignoring field results Word will recalculate."""
 	result: list[Piece] = []
@@ -225,12 +256,10 @@ def pieces(paragraph_xml: str) -> list[Piece]:
 				in_result = True
 			else:
 				in_result = False
-		nodes = parse_text_nodes(xml)
-		if not nodes or in_result:
+		text = direct_text(xml)
+		if not text or in_result:
 			continue
-		length = sum(len(node.text) for node in nodes)
-		if not length:
-			continue
+		length = len(text)
 		result.append(Piece(start, end, cursor, cursor + length, xml))
 		cursor += length
 	return result
@@ -303,9 +332,11 @@ def inline_paragraph(
 	runs = pieces(base_xml)
 	base_text = "".join(run_text(piece.xml) for piece in runs)
 	candidate_text = "".join(run_text(piece.xml) for piece in pieces(candidate_xml))
+	whole_base = masked_text(base_xml)
+	whole_candidate = masked_text(candidate_xml)
 	if not runs:
-		if base_text != candidate_text:
-			raise UnsupportedContent("a textless paragraph changed")
+		if whole_base != whole_candidate:
+			raise UnsupportedContent("a paragraph prints through a drawing or text box")
 		return base_xml, 0, 0, False, []
 	run_at: list[int] = []
 	for index, piece in enumerate(runs):
@@ -423,14 +454,10 @@ def inline_paragraph(
 			unit["tag"] != "equal" and replacement and FILL_RE.fullmatch(old)
 		)
 		if is_fill:
-			atoms.append(
-				{
-					"kind": "fill",
-					"text": replacement,
-					"run": run_at[start],
-					"draft": run_at_draft(candidate_start),
-				}
-			)
+			# The placeholder leaves without a revision mark and the value
+			# arrives as an insertion, the way a hand edit reads when tracking
+			# is switched off to clear the placeholder and back on to type.
+			emit_insert(replacement, start, candidate_start)
 			token_end = old.index("}}") + len("}}")
 			suffix = old[token_end:]
 			value = replacement[: -len(suffix)] if suffix and replacement.endswith(suffix) else replacement
@@ -445,14 +472,21 @@ def inline_paragraph(
 	for atom in atoms:
 		by_run.setdefault(atom["run"], []).append(atom)
 	touched = {atom["run"] for atom in atoms if atom["kind"] != "equal"}
+	consumed: set[int] = set()
+	for _, _, start, end, _ in fills:
+		consumed.update(run_at[start:end])
+	consumed -= set(by_run)
 	output: list[str] = []
 	cursor = 0
 	insertions = 0
 	deletions = 0
-	for index in sorted(by_run):
-		if index not in touched:
+	for index, piece in enumerate(runs):
+		if index not in by_run:
+			if index in consumed:
+				# A run holding only placeholder text simply leaves.
+				output.append(base_xml[cursor : piece.start])
+				cursor = piece.end
 			continue
-		piece = runs[index]
 		require_simple_run(piece.xml)
 		output.append(base_xml[cursor : piece.start])
 		for atom in by_run[index]:
@@ -492,6 +526,8 @@ def inline_paragraph(
 			+ result[base_properties.end() :]
 		)
 		drifted = True
+	if not insertions and not deletions and whole_base != whole_candidate:
+		raise UnsupportedContent("a change sits inside a drawing or text box")
 	return result, insertions, deletions, drifted, fills
 
 
@@ -601,7 +637,7 @@ def tracked_part(
 				stats["drifted_paragraphs"].append(base_index)
 			if fills:
 				stats["filled_paragraphs"][str(base_index)] = [
-					[start, end, replacement] for *_, start, end, replacement in fills
+					[start, end] for *_, start, end, _ in fills
 				]
 				for token, value, *_ in fills:
 					entry = stats["fills"].setdefault(token, {"token": token, "value": value, "count": 0})
@@ -812,8 +848,10 @@ def verify(base: Path, candidate: Path, entries: list[tuple[zipfile.ZipInfo, byt
 				errors.append(f"{name}: a token fill names a paragraph that does not exist")
 				continue
 			text = expected[index][0]
-			for start, end, value in reversed(spans):
-				text = text[:start] + value + text[end:]
+			for start, end in reversed(spans):
+				# Rejecting the value leaves nothing behind, because the
+				# placeholder was cleared with tracking switched off.
+				text = text[:start] + text[end:]
 			expected[index] = (text, "", ())
 		difference = first_difference(
 			document_signature(rejected),

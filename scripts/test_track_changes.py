@@ -112,22 +112,28 @@ class TrackedChangesTests(unittest.TestCase):
 		self.assertEqual("Dear JOHN,", self.text(track_changes.reject_changes(xml)))
 		self.assert_revision_reproduces_both_documents()
 
-	def test_a_placeholder_fill_is_written_without_markup(self) -> None:
+	def test_a_placeholder_leaves_silently_and_its_value_arrives_as_an_insertion(self) -> None:
 		report = self.build(
 			paragraph(run("I, {{CLIENT_"), run("NAME}}, appoint my Agent.")),
 			paragraph(run("I, TIMOTHY STEPHEN FLANAGAN, appoint my Agent.")),
 		)
 		xml = self.part()
-		self.assertEqual("I, TIMOTHY STEPHEN FLANAGAN, appoint my Agent.", self.text(xml))
 		self.assertNotIn("<w:del ", xml)
-		self.assertNotIn("<w:ins ", xml)
+		self.assertIn(
+			'<w:ins w:id="1" w:author="Lily" w:date="2026-12-01T00:00:00Z">'
+			'<w:r><w:rPr></w:rPr><w:t xml:space="preserve">TIMOTHY STEPHEN FLANAGAN</w:t></w:r></w:ins>',
+			xml,
+		)
+		self.assertNotIn("{{CLIENT_NAME}}", xml)
+		self.assertEqual("I, TIMOTHY STEPHEN FLANAGAN, appoint my Agent.", self.text(track_changes.accept_changes(xml)))
+		self.assertEqual("I, , appoint my Agent.", self.text(track_changes.reject_changes(xml)))
 		self.assertEqual(
 			[{"token": "{{CLIENT_NAME}}", "value": "TIMOTHY STEPHEN FLANAGAN", "count": 1}],
 			list(report["parts"]["word/document.xml"]["fills"].values()),
 		)
 		self.assertTrue(report["verification"]["ok"])
 
-	def test_a_prose_change_beside_a_fill_is_tracked_while_the_fill_is_not(self) -> None:
+	def test_a_prose_change_beside_a_fill_stays_tracked(self) -> None:
 		report = self.build(
 			paragraph(run("{{CLIENT_NAME}} appoints my Agent.")),
 			paragraph(run("TIMOTHY STEPHEN FLANAGAN appoints my Agent and trustee.")),
