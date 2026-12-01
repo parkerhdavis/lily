@@ -143,8 +143,9 @@ export default function QuestionnaireImportDialog({
 								{preview.source_filename}
 							</span>
 							<span className="text-base-content/50">
-								{preview.field_count} fields · {people} people · {documents}{" "}
-								proposed documents
+								{preview.field_count} fields
+								{preview.relationship ? ` · ${preview.relationship}` : ""} ·{" "}
+								{people} people · {documents} proposed documents
 							</span>
 						</div>
 

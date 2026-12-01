@@ -406,6 +406,8 @@ export interface QuestionnairePreview {
 	source_filename: string;
 	sha256: string;
 	suggested_folder_name: string;
+	/** How the two clients are related: Married, Civil Union, Partners, or Other. */
+	relationship: string;
 	clients: QuestionnairePreviewClient[];
 	people: QuestionnairePreviewPerson[];
 	roles: Record<string, QuestionnaireRole>;

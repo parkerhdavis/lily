@@ -407,13 +407,24 @@ impl DataView {
 				}
 				self.variables
 					.insert("Client Full Name".to_string(), full_name);
-				let spouse_name = lily
+				// Only a spouse gets the other client's name in the spouse
+				// variable. Civil unions, partners, and an unstated
+				// relationship are reviewed separately, and injecting a name
+				// there would make the documents claim a marriage.
+				let has_spouse = lily
 					.variables
-					.get("Client Full Name")
-					.cloned()
-					.unwrap_or_default();
-				self.variables
-					.insert("Client Spouse Name".to_string(), spouse_name);
+					.get("Has Spouse")
+					.map(|value| value.as_str() == "true")
+					.unwrap_or(false);
+				if has_spouse {
+					let spouse_name = lily
+						.variables
+						.get("Client Full Name")
+						.cloned()
+						.unwrap_or_default();
+					self.variables
+						.insert("Client Spouse Name".to_string(), spouse_name);
+				}
 			}
 		}
 
@@ -3894,6 +3905,7 @@ mod tests {
 		lily.variables.insert("Client First Name".into(), "Alexandria".into());
 		lily.variables.insert("Client Last Name".into(), "Morgan".into());
 		lily.variables.insert("Client Full Name".into(), "Alexandria Morgan".into());
+		lily.variables.insert("Has Spouse".into(), "true".into());
 		lily.co_client = Some(lily_file::ClientProfile {
 			first_name: "Jordan".into(),
 			last_name: "Morgan".into(),
@@ -3947,6 +3959,28 @@ mod tests {
 		assert_eq!(view.variables["Client Full Name"], "Jordan Morgan");
 		assert_eq!(view.variables["Client Spouse Name"], "Alexandria Morgan");
 		assert_eq!(view.roles["FPOA Agent"][0].contact_ids, vec!["a"]);
+	}
+
+	#[test]
+	fn client_scope_does_not_invent_a_spouse_for_a_partner() {
+		let mut lily = LilyFile::default();
+		lily.variables
+			.insert("Client First Name".into(), "Alexandria".into());
+		lily.variables
+			.insert("Client Last Name".into(), "Morgan".into());
+		lily.variables
+			.insert("Client Full Name".into(), "Alexandria Morgan".into());
+		lily.variables.insert("Has Spouse".into(), "false".into());
+		lily.co_client = Some(lily_file::ClientProfile {
+			first_name: "Jordan".into(),
+			last_name: "Morgan".into(),
+			..lily_file::ClientProfile::default()
+		});
+
+		let mut view = DataView::from_lily(&lily);
+		view.apply_client_scope(&lily, "b");
+		assert_eq!(view.variables["Client Full Name"], "Jordan Morgan");
+		assert!(!view.variables.contains_key("Client Spouse Name"));
 	}
 
 	#[test]

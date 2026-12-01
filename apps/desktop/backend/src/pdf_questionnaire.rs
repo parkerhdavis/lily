@@ -15,7 +15,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 /// The field-map version this module understands.
-pub const FIELD_MAP_VERSION: u32 = 3;
+pub const FIELD_MAP_VERSION: u32 = 4;
 
 /// One AcroForm value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,14 +212,22 @@ pub fn preview_pdf_questionnaire(pdf_path: String) -> Result<QuestionnairePrevie
 mod tests {
 	use super::*;
 
+	fn questionnaire_dir() -> std::path::PathBuf {
+		std::env::var("CARELAW_QUESTIONNAIRE_DIR")
+			.map(std::path::PathBuf::from)
+			.unwrap_or_else(|_| {
+				std::path::PathBuf::from(
+					"/home/parker/Carelaw/carelaw-lily/Templates/00 - Questionnaire",
+				)
+			})
+	}
+
 	fn questionnaire_path() -> std::path::PathBuf {
-		std::path::Path::new("/home/parker/Carelaw/carelaw-lily/Templates/00 - Questionnaire")
-			.join("Estate Planning Questionnaire.pdf")
+		questionnaire_dir().join("Estate Planning Questionnaire.pdf")
 	}
 
 	fn demo_path() -> std::path::PathBuf {
-		std::path::Path::new("/home/parker/Carelaw/carelaw-lily/Templates/00 - Questionnaire")
-			.join(".working/sample.pdf")
+		questionnaire_dir().join(".working/sample.pdf")
 	}
 
 	#[test]
@@ -372,15 +380,16 @@ mod tests {
 		}
 		let preview = preview_questionnaire(&path).expect("preview");
 		assert_eq!(preview.field_map_version, FIELD_MAP_VERSION);
-		assert!(preview.field_count > 180);
+		assert!(preview.field_count > 190);
 		assert_eq!(preview.clients.len(), 2);
 		assert_eq!(preview.clients[0].first_name, "Alexandria");
 		assert_eq!(preview.clients[1].last_name, "Morgan");
-		assert_eq!(preview.people.len(), 5);
-		assert_eq!(preview.people[0].full_name, "Jordan Lee Morgan");
+		assert_eq!(preview.relationship, "Married");
+		assert_eq!(preview.people.len(), 4);
+		assert_eq!(preview.people[0].full_name, "Casey Rae Morgan");
 		assert_eq!(preview.roles["a.fpoa"].assignments.len(), 3);
 		assert_eq!(preview.roles["a.fpoa"].assignments[0].name, "Jordan Lee Morgan");
-		assert_eq!(preview.roles["a.fpoa"].assignments[0].number, Some(1));
+		assert_eq!(preview.roles["a.fpoa"].assignments[0].number, None);
 		assert_eq!(preview.roles["a.hipaa"].assignments.len(), 1);
 		assert_eq!(preview.roles["a.hipaa"].assignments[0].name, "Taylor Brooks");
 		assert!(!preview
@@ -398,7 +407,7 @@ mod tests {
 		assert!(preview.final_arrangements["a"].cremation);
 		assert!(preview.unknown_fields.is_empty(), "{:?}", preview.unknown_fields);
 		assert!(preview.missing_fields.is_empty(), "{:?}", preview.missing_fields);
-		assert!(preview
+		assert!(!preview
 			.warnings
 			.iter()
 			.any(|warning| warning.contains("B Financial Power of Attorney tier 1")));
@@ -419,6 +428,12 @@ mod tests {
 		assert_eq!(lily.variables["Client Full Name"], "Alexandria Morgan");
 		assert_eq!(lily.co_client.as_ref().expect("co-client").first_name, "Jordan");
 		assert_eq!(lily.contacts.len(), 6);
+		assert!(lily.contacts.iter().any(|contact| {
+			contact.full_name == "Alexandria Rae Morgan" && contact.relationship == "Client"
+		}));
+		assert!(lily.contacts.iter().any(|contact| {
+			contact.full_name == "Jordan Lee Morgan" && contact.relationship == "Spouse"
+		}));
 		assert!(lily
 			.contacts
 			.iter()
@@ -546,6 +561,26 @@ mod tests {
 		assert!(!form.fields.contains_key("a.hipaa.1.name"));
 		assert!(form.fields.contains_key("a.fpoa.4.name"));
 		assert!(form.fields.contains_key("a.pr.4.name"));
+		assert!(!form.fields.contains_key("a.client.other_names"));
+		assert!(form.fields.contains_key("about.relationship.married"));
+		assert!(form.fields.contains_key("about.relationship.civil_union"));
+		assert!(form.fields.contains_key("about.relationship.partners"));
+		assert!(form.fields.contains_key("about.relationship.other"));
+	}
+
+	#[test]
+	fn does_not_treat_partners_as_spouses() {
+		let mut preview = synthetic_preview();
+		preview.relationship = "Partners".to_string();
+		assert_eq!(co_client_relationship(&preview), "Partner");
+		let lily = build_client_lily(&preview, "Questionnaire.pdf");
+		assert!(lily.contacts.iter().any(|contact| {
+			contact.full_name == "Jordan Morgan" && contact.relationship == "Partner"
+		}));
+		assert!(!lily
+			.contacts
+			.iter()
+			.any(|contact| contact.relationship == "Spouse"));
 	}
 }
 
@@ -561,6 +596,8 @@ pub struct QuestionnairePreview {
 	pub source_filename: String,
 	pub sha256: String,
 	pub suggested_folder_name: String,
+	/// How the two clients are related: Married, Civil Union, Partners, or Other.
+	pub relationship: String,
 	pub clients: Vec<PreviewClient>,
 	pub people: Vec<PreviewPerson>,
 	pub roles: BTreeMap<String, PreviewRole>,
@@ -758,11 +795,89 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 		});
 	}
 
+	let mut relationship = String::new();
+	let mut relationship_choices = Vec::new();
+	for (key, label) in [
+		("about.relationship.married", "Married"),
+		("about.relationship.civil_union", "Civil Union"),
+		("about.relationship.partners", "Partners"),
+		("about.relationship.other", "Other"),
+	] {
+		if form.fields.contains_key(key) {
+			if consume_check(form, &mut consumed, key) {
+				relationship_choices.push(label);
+			}
+		} else {
+			consumed.insert(key.to_string());
+		}
+	}
+	if let Some(choice) = relationship_choices.first() {
+		relationship = (*choice).to_string();
+	}
+	if relationship_choices.len() > 1 {
+		preview.warnings.push(format!(
+			"More than one relationship is checked ({}); using {}.",
+			relationship_choices.join(", "),
+			relationship
+		));
+	}
+	let has_relationship_field = form.fields.contains_key("about.relationship.married");
+	let joint = preview.clients.iter().any(|client| client.key == "b");
+	if joint {
+		if relationship.is_empty() {
+			let spouse_in_roster = preview.people.iter().any(|person| {
+				person.relationship.eq_ignore_ascii_case("spouse")
+					|| person.other_relationship.eq_ignore_ascii_case("spouse")
+			});
+			if !has_relationship_field && spouse_in_roster {
+				relationship = "Married".to_string();
+			} else {
+				preview.warnings.push(
+					"Client B is named, but the clients' relationship is not selected; Lily is treating them as spouses until confirmed."
+						.to_string(),
+				);
+			}
+		} else if relationship != "Married" {
+			preview.warnings.push(format!(
+				"The clients are not married ({}). Review any spouse-specific language before drafting.",
+				relationship
+			));
+		}
+		if relationship == "Other" {
+			preview.warnings.push(
+				"The clients chose Other for their relationship; read the About You notes."
+					.to_string(),
+			);
+		}
+	} else if !relationship.is_empty() {
+		preview.warnings.push(
+			"A relationship is selected, but Client B is blank.".to_string(),
+		);
+	}
+	preview.relationship = relationship;
+
 	let roster: BTreeMap<u32, String> = preview
 		.people
 		.iter()
 		.map(|person| (person.number, person.full_name.clone()))
 		.collect();
+	let client_names: Vec<String> = preview
+		.clients
+		.iter()
+		.map(|client| {
+			[client.first_name.as_str(), client.middle_name.as_str(), client.last_name.as_str()]
+				.iter()
+				.filter(|part| !part.is_empty())
+				.copied()
+				.collect::<Vec<_>>()
+				.join(" ")
+		})
+		.filter(|name| !name.is_empty())
+		.collect();
+	let names = RosterNames {
+		roster: &roster,
+		clients: &client_names,
+	};
 	for (key, label, tiers) in [
 		("a.fpoa", "A Financial Power of Attorney", 4),
 		("a.hpoa", "A Health Care Power of Attorney", 4),
@@ -777,7 +892,7 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 			key,
 			label,
 			tiers,
-			&roster,
+			&names,
 			&mut preview.warnings,
 		) {
 			preview.roles.insert(key.to_string(), role);
@@ -789,7 +904,7 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 			&mut consumed,
 			key,
 			label,
-			&roster,
+			&names,
 			&mut preview.warnings,
 		) {
 			preview.roles.insert(format!("{key}.hipaa"), role);
@@ -801,7 +916,7 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 		"household.trustee",
 		"Successor Trustee",
 		3,
-		&roster,
+		&names,
 		&mut preview.warnings,
 	) {
 		preview.household.trustees = role.assignments;
@@ -812,7 +927,7 @@ pub fn map_form(form: &PdfForm) -> QuestionnairePreview {
 		"household.guardian",
 		"Guardian",
 		2,
-		&roster,
+		&names,
 		&mut preview.warnings,
 	) {
 		preview.household.guardians = role.assignments;
@@ -1010,13 +1125,20 @@ fn has_client(client: &PreviewClient) -> bool {
 		|| !client.county.is_empty()
 }
 
+/// The two name sources a role can refer to: the numbered roster and the
+/// clients, who are named on About You rather than in the roster.
+struct RosterNames<'a> {
+	roster: &'a BTreeMap<u32, String>,
+	clients: &'a [String],
+}
+
 fn read_role(
 	form: &PdfForm,
 	consumed: &mut BTreeSet<String>,
 	prefix: &str,
 	label: &str,
 	tiers: u32,
-	roster: &BTreeMap<u32, String>,
+	names: &RosterNames<'_>,
 	warnings: &mut Vec<String>,
 ) -> Option<PreviewRole> {
 	let mut role = PreviewRole {
@@ -1031,12 +1153,16 @@ fn read_role(
 			continue;
 		}
 		let number = contact.trim().parse::<u32>().ok();
+		let is_client = names
+			.clients
+			.iter()
+			.any(|client_name| same_name(client_name, &name));
 		let mut assignment = PreviewAssignment {
 			number,
 			name: name.clone(),
 		};
 		match number {
-			Some(number) => match roster.get(&number) {
+			Some(number) => match names.roster.get(&number) {
 				Some(roster_name) if !name.is_empty() && !same_name(roster_name, &name) => {
 					warnings.push(format!(
 						"{label} tier {tier} names {name} but roster number {number} is {roster_name}."
@@ -1048,14 +1174,16 @@ fn read_role(
 				)),
 			},
 			None if !name.is_empty() => {
-				match roster
+				match names
+					.roster
 					.iter()
 					.find(|(_, roster_name)| same_name(roster_name, &name))
 				{
 					Some((number, _)) => assignment.number = Some(*number),
-					None => warnings.push(format!(
-						"{label} tier {tier} names {name}, who is not on the Your People list."
+					None if !is_client => warnings.push(format!(
+						"{label} tier {tier} names {name}, who is not on the Contacts or client list."
 					)),
+					None => {}
 				}
 			}
 			None => {}
@@ -1076,13 +1204,21 @@ fn read_releases(
 	consumed: &mut BTreeSet<String>,
 	key: &str,
 	label: &str,
-	roster: &BTreeMap<u32, String>,
+	names: &RosterNames<'_>,
 	warnings: &mut Vec<String>,
 ) -> Option<PreviewRole> {
 	let prefix = format!("{key}.hipaa");
 	let freeform = read(form, consumed, &format!("{prefix}.names"));
 	if freeform.is_empty() {
-		return read_role(form, consumed, &prefix, label, 4, roster, warnings);
+		return read_role(
+			form,
+			consumed,
+			&prefix,
+			label,
+			4,
+			names,
+			warnings,
+		);
 	}
 	let mut role = PreviewRole {
 		key: prefix,
@@ -1094,13 +1230,18 @@ fn read_releases(
 		if name.is_empty() {
 			continue;
 		}
-		let number = roster
+		let number = names
+			.roster
 			.iter()
 			.find(|(_, roster_name)| same_name(roster_name, name))
 			.map(|(number, _)| *number);
-		if number.is_none() {
+		let is_client = names
+			.clients
+			.iter()
+			.any(|client_name| same_name(client_name, name));
+		if number.is_none() && !is_client {
 			warnings.push(format!(
-				"{label} names {name}, who is not on the Contacts list."
+				"{label} names {name}, who is not on the Contacts or client list."
 			));
 		}
 		role.assignments.push(PreviewAssignment {
@@ -1522,6 +1663,18 @@ type ContactIndex = (
 	BTreeMap<String, String>,
 );
 
+fn co_client_relationship(preview: &QuestionnairePreview) -> String {
+	match preview.relationship.as_str() {
+		"Married" => "Spouse".to_string(),
+		"Civil Union" => "Civil Union Partner".to_string(),
+		"Partners" => "Partner".to_string(),
+		"Other" => "Other".to_string(),
+		// An older form has no relationship field; its joint clients were
+		// spouses by default.
+		_ => "Spouse".to_string(),
+	}
+}
+
 fn build_contacts(preview: &QuestionnairePreview) -> ContactIndex {
 	let mut contacts: Vec<crate::lily_file::Contact> = Vec::new();
 	let mut roster_ids = BTreeMap::new();
@@ -1581,7 +1734,7 @@ fn build_contacts(preview: &QuestionnairePreview) -> ContactIndex {
 					middle_name: client.middle_name.clone(),
 					last_name: client.last_name.clone(),
 					relationship: if client.key == "b" {
-						"Spouse".to_string()
+						co_client_relationship(preview)
 					} else {
 						"Client".to_string()
 					},
@@ -1610,8 +1763,16 @@ fn build_contacts(preview: &QuestionnairePreview) -> ContactIndex {
 		contact.preferred_name = client.preferred_name.clone();
 		contact.other_names = client.other_names.clone();
 		contact.date_of_birth = client.date_of_birth.clone();
+		contact.roster_number = None;
 		if client.key == "b" {
-			contact.relationship = "Spouse".to_string();
+			contact.relationship = co_client_relationship(preview);
+			if preview.relationship == "Other" {
+				contact.other_relationship =
+					"Co-client — see questionnaire notes".to_string();
+			}
+		} else {
+			contact.relationship = "Client".to_string();
+			contact.other_relationship = String::new();
 		}
 		client_ids.insert(client.key.clone(), contact.id.clone());
 	}
