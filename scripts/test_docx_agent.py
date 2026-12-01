@@ -59,6 +59,7 @@ report = docx_edit.apply_edits(base, candidate, edits)
 				client_dir=str(client),
 				output_dir=str(output),
 				guidance=[],
+				agent_backend="opencode",
 				agent_command=str(agent),
 				agent_model=None,
 				timeout=30,

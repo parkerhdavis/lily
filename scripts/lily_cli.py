@@ -443,66 +443,86 @@ def command_docx_draft_agent(args) -> None:
 		if path.exists():
 			path.unlink()
 
-	prompt_path = SCRIPT_DIR / "prompts" / "docx-drafting-agent.md"
-	lines = [
-		"",
-		"# This Draft",
-		"",
-		f"- Base DOCX: {base}",
-		f"- Client directory: {client_dir}",
-		f"- Output directory: {output_dir}",
-		f"- Lily repository: {REPO_ROOT}",
-		"- Written guidance:",
-	]
-	lines.extend(f"  - {path}" for path in guidance) if guidance else lines.append("  - none")
-	lines.extend(
-		[
+	if args.agent_backend == "ollama":
+		from ollama_agent import API_URL, DEFAULT_MODEL, run_ollama_agent
+
+		agent_command = API_URL
+		agent_model = args.agent_model or DEFAULT_MODEL
+		try:
+			prompt = run_ollama_agent(
+				base,
+				client_path,
+				guidance,
+				output_dir,
+				agent_model,
+				args.timeout,
+				render_pdf_pages,
+			)
+		except (ValueError, KeyError, json.JSONDecodeError) as error:
+			fail(str(error))
+	else:
+		prompt_path = SCRIPT_DIR / "prompts" / "docx-drafting-agent.md"
+		lines = [
 			"",
-			"Replace the literal command placeholders BASE.docx and OUTPUT with the paths above.",
-			f"Write only within {output_dir}; do not alter the base, client, template library, or repository.",
+			"# This Draft",
+			"",
+			f"- Base DOCX: {base}",
+			f"- Client directory: {client_dir}",
+			f"- Output directory: {output_dir}",
+			f"- Lily repository: {REPO_ROOT}",
+			"- Written guidance:",
 		]
-	)
-	prompt = prompt_path.read_text().rstrip() + "\n" + "\n".join(lines) + "\n"
-	(output_dir / "agent-prompt.md").write_text(prompt)
-	command = [
-		args.agent_command,
-		"run",
-		"--format",
-		"json",
-		"--auto",
-		"--title",
-		"Lily DOCX drafting agent",
-	]
-	if args.agent_model:
-		command.extend(["--model", args.agent_model])
-	command.append(prompt)
-	environment = os.environ.copy()
-	environment.update(
-		{
-			"LILY_AGENT_OUT": str(output_dir),
-			"LILY_AGENT_BASE": str(base),
-			"LILY_AGENT_CLIENT": str(client_dir),
-			"LILY_AGENT_REPO": str(REPO_ROOT),
-		}
-	)
-	try:
-		result = subprocess.run(
-			command,
-			cwd=str(REPO_ROOT),
-			env=environment,
-			capture_output=True,
-			text=True,
-			timeout=args.timeout,
+		lines.extend(f"  - {path}" for path in guidance) if guidance else lines.append("  - none")
+		lines.extend(
+			[
+				"",
+				"Replace the literal command placeholders BASE.docx and OUTPUT with the paths above.",
+				f"Write only within {output_dir}; do not alter the base, client, template library, or repository.",
+			]
 		)
-	except FileNotFoundError:
-		fail(f"Drafting agent command not found: {args.agent_command}")
-	except subprocess.TimeoutExpired:
-		fail(f"Drafting agent timed out after {args.timeout} seconds")
-	(output_dir / "agent-stdout.log").write_text(result.stdout)
-	(output_dir / "agent-stderr.log").write_text(result.stderr)
-	if result.returncode != 0:
-		detail = result.stderr.strip() or result.stdout.strip()
-		fail(f"Drafting agent exited with {result.returncode}" + (f":\n{detail}" if detail else ""))
+		prompt = prompt_path.read_text().rstrip() + "\n" + "\n".join(lines) + "\n"
+		(output_dir / "agent-prompt.md").write_text(prompt)
+		command = [
+			args.agent_command,
+			"run",
+			"--format",
+			"json",
+			"--auto",
+			"--title",
+			"Lily DOCX drafting agent",
+		]
+		if args.agent_model:
+			command.extend(["--model", args.agent_model])
+		command.append(prompt)
+		environment = os.environ.copy()
+		environment.update(
+			{
+				"LILY_AGENT_OUT": str(output_dir),
+				"LILY_AGENT_BASE": str(base),
+				"LILY_AGENT_CLIENT": str(client_dir),
+				"LILY_AGENT_REPO": str(REPO_ROOT),
+			}
+		)
+		try:
+			result = subprocess.run(
+				command,
+				cwd=str(REPO_ROOT),
+				env=environment,
+				capture_output=True,
+				text=True,
+				timeout=args.timeout,
+			)
+		except FileNotFoundError:
+			fail(f"Drafting agent command not found: {args.agent_command}")
+		except subprocess.TimeoutExpired:
+			fail(f"Drafting agent timed out after {args.timeout} seconds")
+		(output_dir / "agent-stdout.log").write_text(result.stdout)
+		(output_dir / "agent-stderr.log").write_text(result.stderr)
+		if result.returncode != 0:
+			detail = result.stderr.strip() or result.stdout.strip()
+			fail(f"Drafting agent exited with {result.returncode}" + (f":\n{detail}" if detail else ""))
+		agent_command = args.agent_command
+		agent_model = args.agent_model
 	if docx_edit.sha256(base.read_bytes()) != base_hash:
 		fail("The drafting agent modified the base document")
 	if docx_edit.sha256(client_path.read_bytes()) != client_hash:
@@ -554,8 +574,8 @@ def command_docx_draft_agent(args) -> None:
 		"candidate_sha256": candidate_hash,
 		"approvable": approvable,
 		"agent": {
-			"command": args.agent_command,
-			"model": args.agent_model,
+			"command": agent_command,
+			"model": agent_model,
 			"prompt_sha256": docx_edit.sha256(prompt),
 		},
 	}
@@ -1884,6 +1904,12 @@ def build_parser() -> argparse.ArgumentParser:
 	docx_draft_agent.add_argument("--output-dir", required=True, help="Candidate and review bundle directory")
 	docx_draft_agent.add_argument(
 		"--guidance", action="append", help="Written drafting guidance; repeat for multiple files"
+	)
+	docx_draft_agent.add_argument(
+		"--agent-backend",
+		choices=["ollama", "opencode"],
+		default=os.environ.get("LILY_AGENT_BACKEND", "ollama"),
+		help="Model invocation path (default: direct Ollama Cloud)",
 	)
 	docx_draft_agent.add_argument(
 		"--agent-command", default=os.environ.get("LILY_AGENT_COMMAND", "opencode")

@@ -106,6 +106,47 @@ class DocxEditTests(unittest.TestCase):
 		self.assertIn('<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">Section 1. Remaining Property. </w:t></w:r>', xml)
 		self.assertIn('<w:sz w:val="24"/>', xml)
 
+	def test_overlapping_replacements_use_original_counts_and_longest_spans_first(self) -> None:
+		body = (
+			paragraph("JANE DOE", "00000047")
+			+ paragraph("I, JANE DOE, hereby appoint ALICE ADAMS as my Agent.", "00000048")
+		)
+		make_docx(self.base, body)
+		report = self.apply([
+			{"id": "principal", "op": "replace_text", "find": "JANE DOE", "replace": "TIMOTHY STEPHEN FLANAGAN", "expected": 2},
+			{"id": "agent", "op": "replace_text", "find": "ALICE ADAMS as my Agent", "replace": "JESSIE CAMPBELL FLANAGAN as my Agent", "expected": 1},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual("TIMOTHY STEPHEN FLANAGAN", paragraphs[0].text)
+		self.assertEqual("I, TIMOTHY STEPHEN FLANAGAN, hereby appoint JESSIE CAMPBELL FLANAGAN as my Agent.", paragraphs[1].text)
+		self.assertEqual({"agent": 1, "principal": 2}, {operation["id"]: operation["original_matches"] for operation in report["operations"]})
+
+	def test_nested_replacement_is_suppressed_instead_of_applied_twice(self) -> None:
+		make_docx(self.base, paragraph("I appoint CAROL CLARK as my Agent.", "00000049"))
+		report = self.apply([
+			{"id": "short", "op": "replace_text", "find": "as my Agent.", "replace": "as my Agent. If CAROL CLARK cannot serve, I appoint DAVID JONES as my Agent.", "expected": 1},
+			{"id": "long", "op": "replace_text", "find": "I appoint CAROL CLARK as my Agent.", "replace": "I appoint JESSIE FLANAGAN as my Agent. If JESSIE FLANAGAN cannot serve, I appoint CHRISTOPHER FLANAGAN as my Agent.", "expected": 1},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual("I appoint JESSIE FLANAGAN as my Agent. If JESSIE FLANAGAN cannot serve, I appoint CHRISTOPHER FLANAGAN as my Agent.", paragraphs[0].text)
+		operations = {operation["id"]: operation for operation in report["operations"]}
+		self.assertEqual(0, operations["short"]["replacements"])
+		self.assertEqual(1, operations["long"]["replacements"])
+
+	def test_expected_count_can_follow_an_earlier_replacement(self) -> None:
+		make_docx(
+			self.base,
+			paragraph("I have signed this Will on November 15, 2026.", "00000052")
+			+ paragraph("Subscribed before me on November 15, 2026.", "00000053"),
+		)
+		self.apply([
+			{"op": "replace_text", "find": "I have signed this Will on November 15, 2026.", "replace": "I have signed this Will on ____.", "expected": 1},
+			{"op": "replace_text", "find": "on November 15, 2026.", "replace": "on ____.", "expected": 1},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual("I have signed this Will on ____.", paragraphs[0].text)
+		self.assertEqual("Subscribed before me on ____.", paragraphs[1].text)
+
 	def test_expected_replacement_count_is_mandatory(self) -> None:
 		make_docx(self.base, paragraph("JOHN DOE", "00000003"))
 		with self.assertRaisesRegex(ValueError, "expected 2 replacement"):

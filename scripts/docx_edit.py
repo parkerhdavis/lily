@@ -305,6 +305,84 @@ def without_paragraph_ids(paragraph_xml: str) -> str:
 	return opening + paragraph_xml[len(paragraph.opening) :]
 
 
+def replacement_matches(parts: dict[str, str], edit: dict) -> list[dict]:
+	find = edit.get("find")
+	if not isinstance(find, str) or not find or not isinstance(edit.get("replace"), str):
+		raise ValueError(f"{edit.get('id') or 'replace_text'}: replace_text needs find and replace strings")
+	selected_parts = edit.get("parts") or list(parts)
+	unknown = set(selected_parts) - set(parts)
+	if unknown:
+		raise ValueError(f"{edit.get('id') or 'replace_text'}: unknown DOCX parts {sorted(unknown)}")
+	matches = []
+	for part in selected_parts:
+		for paragraph_index, paragraph in enumerate(parse_paragraphs(parts[part])):
+			if within := edit.get("within"):
+				if within not in paragraph.text:
+					continue
+			cursor = 0
+			while (position := paragraph.text.find(find, cursor)) >= 0:
+				matches.append(
+					{
+						"part": part,
+						"paragraph": paragraph_index,
+						"start": position,
+						"end": position + len(find),
+					}
+				)
+				cursor = position + len(find)
+	return matches
+
+
+def apply_replacements(
+	parts: dict[str, str], edits: list[dict], original_matches: dict[int, list[dict]], touched: set[str]
+) -> dict[int, int]:
+	# Longer edits win overlapping spans. This prevents a short replacement from
+	# being applied again inside a longer paragraph replacement.
+	candidates = []
+	for index, edit in enumerate(edits):
+		if edit.get("op") != "replace_text":
+			continue
+		for match in original_matches[index]:
+			candidates.append(
+				{
+					**match,
+					"index": index,
+					"length": len(edit["find"]),
+				}
+			)
+	candidates.sort(key=lambda match: (-match["length"], match["index"], match["start"]))
+	accepted = []
+	for candidate in candidates:
+		if any(
+			candidate["part"] == other["part"]
+			and candidate["paragraph"] == other["paragraph"]
+			and candidate["start"] < other["end"]
+			and other["start"] < candidate["end"]
+			for other in accepted
+		):
+			continue
+		accepted.append(candidate)
+	counts = {index: 0 for index in original_matches}
+	by_paragraph = {}
+	for match in accepted:
+		by_paragraph.setdefault((match["part"], match["paragraph"]), []).append(match)
+	for (part, paragraph_index), matches in by_paragraph.items():
+		xml = parts[part]
+		paragraph = parse_paragraphs(xml)[paragraph_index]
+		paragraph_xml = xml[paragraph.start : paragraph.end]
+		for match in sorted(matches, key=lambda match: match["start"], reverse=True):
+			edit = edits[match["index"]]
+			if paragraph_xml and paragraph.text[match["start"] : match["end"]] != edit["find"]:
+				raise ValueError(f"{edit.get('id') or 'replace_text'}: original paragraph mapping changed unexpectedly")
+			paragraph_xml = replace_in_paragraph(
+				paragraph_xml, match["start"], match["end"], edit["replace"]
+			)
+			counts[match["index"]] += 1
+		parts[part] = xml[: paragraph.start] + paragraph_xml + xml[paragraph.end :]
+		touched.add(part)
+	return counts
+
+
 def apply_edits(base: Path, output: Path, script_path: Path) -> dict:
 	if base.resolve() == output.resolve():
 		raise ValueError("The candidate must not overwrite the base document")
@@ -334,53 +412,47 @@ def apply_edits(base: Path, output: Path, script_path: Path) -> dict:
 	deleted = []
 	inserted = []
 	operation_reports = []
+	original_matches = {}
+	deferred_replacements = []
+	validation_parts = dict(parts)
+	for index, edit in enumerate(edits):
+		if edit.get("op") != "replace_text":
+			continue
+		matches = replacement_matches(parts, edit)
+		sequential_matches = replacement_matches(validation_parts, edit)
+		expected = edit.get("expected", 1)
+		edit_id = edit.get("id") or f"edit-{index + 1}"
+		if expected != "all" and expected not in {len(matches), len(sequential_matches)}:
+			raise ValueError(
+				f"{edit_id}: expected {expected} replacement(s), found {len(sequential_matches)}"
+			)
+		if not matches and not sequential_matches:
+			raise ValueError(f"{edit_id}: text was not found")
+		if not matches and sequential_matches:
+			deferred_replacements.append(index)
+		original_matches[index] = matches
+		apply_replacements(validation_parts, [edit], {0: sequential_matches}, set())
 
+	replacement_counts = apply_replacements(parts, edits, original_matches, touched)
+	for index in deferred_replacements:
+		edit = edits[index]
+		matches = replacement_matches(parts, edit)
+		apply_replacements(parts, [edit], {index: matches}, touched)
+		replacement_counts[index] += len(matches)
 	for index, edit in enumerate(edits):
 		op = edit.get("op")
 		edit_id = edit.get("id") or f"edit-{index + 1}"
 		if op == "replace_text":
-			find = edit.get("find")
-			replace = edit.get("replace")
-			if not isinstance(find, str) or not find or not isinstance(replace, str):
-				raise ValueError(f"{edit_id}: replace_text needs find and replace strings")
-			selected_parts = edit.get("parts") or list(parts)
-			unknown = set(selected_parts) - set(parts)
-			if unknown:
-				raise ValueError(f"{edit_id}: unknown DOCX parts {sorted(unknown)}")
-			count = 0
-			for part in selected_parts:
-				before = count
-				xml = parts[part]
-				paragraphs = parse_paragraphs(xml)
-				for paragraph in reversed(paragraphs):
-					if within := edit.get("within"):
-						if within not in paragraph.text:
-							continue
-					text = paragraph.text
-					matches = []
-					cursor = 0
-					while (position := text.find(find, cursor)) >= 0:
-						matches.append(position)
-						cursor = position + len(find)
-					if not matches:
-						continue
-					paragraph_xml = xml[paragraph.start : paragraph.end]
-					for position in reversed(matches):
-						paragraph_xml = replace_in_paragraph(
-							paragraph_xml, position, position + len(find), replace
-						)
-					xml = xml[: paragraph.start] + paragraph_xml + xml[paragraph.end :]
-					count += len(matches)
-				parts[part] = xml
-				if count > before:
-					touched.add(part)
-			expected = edit.get("expected", 1)
-			if expected != "all" and count != expected:
-				raise ValueError(f"{edit_id}: expected {expected} replacement(s), found {count}")
-			if count == 0:
-				raise ValueError(f"{edit_id}: text was not found")
-			operation_reports.append({"id": edit_id, "op": op, "replacements": count})
-		elif op == "delete_range":
+			operation_reports.append(
+				{
+					"id": edit_id,
+					"op": op,
+					"replacements": replacement_counts[index],
+					"original_matches": len(original_matches[index]),
+				}
+			)
+			continue
+		if op == "delete_range":
 			xml = parts["word/document.xml"]
 			paragraphs = parse_paragraphs(xml)
 			first = find_selector(paragraphs, edit.get("start") or {}, f"{edit_id} start")

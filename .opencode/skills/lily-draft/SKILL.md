@@ -57,7 +57,7 @@ The deterministic editing tool owns DOCX manipulation and formatting preservatio
 }
 ```
 
-`replace_text` works across split Word runs and changes only text nodes. Unchanged words retain their source runs. `expected` is an exact count or `"all"`; zero matches and unexpected counts fail. Optional `within` restricts a replacement to a paragraph and `parts` restricts the DOCX parts searched.
+`replace_text` works across split Word runs and changes only text nodes. Unchanged words retain their source runs. `expected` is an exact count in the original DOCX or `"all"`; zero matches and unexpected counts fail. The editor applies longer replacements before shorter nested replacements and records both original matches and actual replacements. Optional `within` restricts a replacement to a paragraph and `parts` restricts the DOCX parts searched.
 
 `delete_range` removes whole body paragraphs, including both anchors. Omit `end` to remove one paragraph. `insert_snippet` inserts whole paragraphs from an approved DOCX after a unique anchor. Optional `snippet_start` and `snippet_end` select part of the snippet. Relationship-bearing drawings, hyperlinks, notes, fields, and section-property snippets are rejected rather than merged incorrectly.
 
@@ -95,6 +95,8 @@ scripts/lily docx draft-agent \
 ```
 
 The command runs the agent, independently reapplies the edits, verifies the candidate and review hash, reruns the fidelity gate, and renders the verified pages. It reports `approvable: false` when the review is incomplete or an `error` or `gap` remains.
+
+The default backend calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions` and does not start an OpenCode session. It asks `deepseek-v4.1-flash:1017#max` for JSON edit and review responses, then uses those same deterministic checks. A dedicated `OLLAMA_API_KEY` takes precedence over the active account from `opencode auth export`; `--agent-backend opencode` retains the older session-based path.
 
 ## Rules
 

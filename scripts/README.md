@@ -68,6 +68,8 @@ The drafting agent writes a small `docx-edit-script` with `replace_text`, `delet
 
 `docx edit` writes a candidate and a receipt. `docx fidelity` independently compares the base and candidate: retained paragraph formatting XML, non-paragraph XML, and untouched package entries must remain identical, and every inserted or deleted paragraph must match the receipt. The agent must also inspect every rendered page and bind its review to the candidate hash. `docx draft-agent` independently reapplies the final script and requires a byte-identical candidate before reporting it as reviewable. See `prompts/docx-drafting-agent.md` for the edit schema and review contract, and the `lily-draft` skill for the drafting procedure.
 
+The default `--agent-backend ollama` calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions`; it does not start an OpenCode session. `--agent-model deepseek-v4.1-flash:1017#max` selects the enforced drafting model used by the batch runner. Set `OLLAMA_API_KEY` to a dedicated key, store it with `opencode service set env OLLAMA_API_KEY`, or rely on the active Ollama Cloud account from `opencode auth export`, in that precedence order. Use `--agent-backend opencode` only for the older session-based path.
+
 ## Release
 
 `scripts/release.py` owns the version files. `make release V=X.Y.Z` updates `package.json`, the frontend `package.json`, `Cargo.toml`, `tauri.conf.json`, and the `lily` entry in `Cargo.lock`, then commits `Bump version to X.Y.Z`. After that bump merges, `make release-tag V=X.Y.Z` tags `origin/main` with the annotated version tag. Push the tag to start the release workflow.
@@ -78,6 +80,7 @@ The drafting agent writes a small `docx-edit-script` with `replace_text`, `delet
 
 - `LILY_RENDER_BIN` overrides the `lily-render` path. The default is `target/debug/lily-render` at the repository root.
 - `LILY_TEMPLATES` overrides the template library path. The default is `~/Carelaw/carelaw-lily/Templates`.
+- `OLLAMA_API_KEY` supplies a dedicated Ollama Cloud key. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
 - `review` also needs `pdftotext` for page text statistics; `layout` and `review` need LibreOffice and `pdftoppm`.
 - `review-agent` runs `opencode` by default, or `LILY_AGENT_COMMAND`, and writes `agent-flags.json` and `agent-summary.md` into the bundle.
 
