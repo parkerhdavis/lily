@@ -112,16 +112,48 @@ class TrackedChangesTests(unittest.TestCase):
 		self.assertEqual("Dear JOHN,", self.text(track_changes.reject_changes(xml)))
 		self.assert_revision_reproduces_both_documents()
 
-	def test_a_token_split_across_runs_is_replaced_as_one_span(self) -> None:
-		self.build(
+	def test_a_placeholder_fill_is_written_without_markup(self) -> None:
+		report = self.build(
 			paragraph(run("I, {{CLIENT_"), run("NAME}}, appoint my Agent.")),
 			paragraph(run("I, TIMOTHY STEPHEN FLANAGAN, appoint my Agent.")),
 		)
 		xml = self.part()
-		self.assertEqual("I, {{CLIENT_NAME}}, appoint my Agent.", self.text(track_changes.reject_changes(xml)))
-		self.assertEqual("I, TIMOTHY STEPHEN FLANAGAN, appoint my Agent.", self.text(track_changes.accept_changes(xml)))
-		self.assertEqual(2, xml.count("<w:del "))
-		self.assert_revision_reproduces_both_documents()
+		self.assertEqual("I, TIMOTHY STEPHEN FLANAGAN, appoint my Agent.", self.text(xml))
+		self.assertNotIn("<w:del ", xml)
+		self.assertNotIn("<w:ins ", xml)
+		self.assertEqual(
+			[{"token": "{{CLIENT_NAME}}", "value": "TIMOTHY STEPHEN FLANAGAN", "count": 1}],
+			list(report["parts"]["word/document.xml"]["fills"].values()),
+		)
+		self.assertTrue(report["verification"]["ok"])
+
+	def test_a_prose_change_beside_a_fill_is_tracked_while_the_fill_is_not(self) -> None:
+		report = self.build(
+			paragraph(run("{{CLIENT_NAME}} appoints my Agent.")),
+			paragraph(run("TIMOTHY STEPHEN FLANAGAN appoints my Agent and trustee.")),
+		)
+		xml = self.part()
+		self.assertIn("<w:ins ", xml)
+		self.assertNotIn("<w:del ", xml)
+		self.assertEqual(
+			"TIMOTHY STEPHEN FLANAGAN appoints my Agent and trustee.",
+			self.text(track_changes.accept_changes(xml)),
+		)
+		self.assertNotIn("{{", xml)
+		self.assertEqual(1, report["parts"]["word/document.xml"]["fills"]["{{CLIENT_NAME}}"]["count"])
+		self.assertTrue(report["verification"]["ok"])
+
+	def test_a_removed_placeholder_is_still_a_tracked_deletion(self) -> None:
+		report = self.build(
+			paragraph(run("Appoint {{GUARDIAN_NAME}} as guardian.")),
+			paragraph(run("Appoint as guardian.")),
+		)
+		xml = self.part()
+		self.assertIn("<w:delText", xml)
+		self.assertIn("{{GUARDIAN_NAME}}", track_changes.reject_changes(xml))
+		self.assertNotIn("{{GUARDIAN_NAME}}", track_changes.accept_changes(xml))
+		self.assertEqual({}, report["parts"]["word/document.xml"]["fills"])
+		self.assertTrue(report["verification"]["ok"])
 
 	def test_unchanged_words_keep_their_own_runs(self) -> None:
 		self.build(

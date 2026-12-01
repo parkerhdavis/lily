@@ -7,13 +7,18 @@ draft as a Word revision document: every changed span becomes a w:del run
 holding the template's words and a w:ins run holding the draft's words, and a
 paragraph that exists on only one side is deleted or inserted whole.
 
+A replaced placeholder is written as the filled value instead of a tracked
+swap, because the struck-through token adds reading without adding meaning.
+The substitution is recorded in the report, and verification treats it as
+applied rather than reversible.
+
 The revision copy is proven against the two documents it came from. Accepting
 every change reproduces the drafting candidate's visible text and run
-formatting, and rejecting every change reproduces the template's text. A
-paragraph whose XML already differed in spelling between the two files keeps
-the draft's own bytes and is compared by wording alone, so serialization drift
-is never presented as an edit. A revision that fails either comparison is not
-written.
+formatting, and rejecting every change reproduces the template's text once the
+recorded placeholder fills are applied. A paragraph whose XML already differed
+in spelling between the two files keeps the draft's own bytes and is compared
+by wording alone, so serialization drift is never presented as an edit. A
+revision that fails either comparison is not written.
 """
 
 from __future__ import annotations
@@ -44,6 +49,8 @@ from docx_utils import is_variable_part
 
 DEFAULT_AUTHOR = "Lily"
 PPR_RE = re.compile(r"<w:pPr\b[^>]*?(?:/>|>.*?</w:pPr>)", re.DOTALL)
+FILL_RE = re.compile(r"\{\{[^}]+\}\}[.,;:]?\s*")
+
 RPR_RE = re.compile(r"<w:rPr\b[^>]*>.*?</w:rPr>", re.DOTALL)
 PARAGRAPH_OPEN_RE = re.compile(r"<w:p\b[^>]*>")
 TEXT_OPEN_RE = re.compile(r"<w:t\b")
@@ -285,7 +292,12 @@ def wrap_paragraph(
 def inline_paragraph(
 	base_xml: str, candidate_xml: str, ids: ChangeIds, author: str, date: str
 ) -> tuple[str, int, int, bool]:
-	"""Mark the word-level differences between two versions of one paragraph."""
+	"""Mark the word-level differences between two versions of one paragraph.
+
+	Replacing a template placeholder is not a revision to read, so the filled
+	value is written as ordinary draft text and recorded separately. Every
+	other change stays a deletion and an insertion.
+	"""
 	base_xml = split_complex_runs(base_xml)
 	candidate_xml = split_complex_runs(candidate_xml)
 	runs = pieces(base_xml)
@@ -294,7 +306,7 @@ def inline_paragraph(
 	if not runs:
 		if base_text != candidate_text:
 			raise UnsupportedContent("a textless paragraph changed")
-		return base_xml, 0, 0, False
+		return base_xml, 0, 0, False, []
 	run_at: list[int] = []
 	for index, piece in enumerate(runs):
 		run_at.extend([index] * (piece.char_end - piece.char_start))
@@ -326,6 +338,7 @@ def inline_paragraph(
 		raise ValueError("Paragraph text was not fully tokenized")
 
 	atoms: list[dict] = []
+	fills: list[tuple[str, str, int, int, str]] = []
 
 	def emit_base(kind: str, start: int, end: int, draft_start: int | None = None) -> None:
 		origin = start
@@ -348,17 +361,82 @@ def inline_paragraph(
 		atoms.append({"kind": "ins", "text": text, "run": run, "draft": draft_run})
 
 	matcher = difflib.SequenceMatcher(a=base_tokens, b=candidate_tokens, autojunk=False)
+	operations = []
 	for tag, a1, a2, b1, b2 in matcher.get_opcodes():
 		start = base_positions[a1] if a1 < len(base_tokens) else len(base_text)
 		end = base_positions[a2 - 1] + len(base_tokens[a2 - 1]) if a2 > a1 else start
-		replacement = "".join(candidate_tokens[b1:b2])
 		candidate_start = candidate_positions[b1] if b1 < len(candidate_tokens) else len(candidate_text)
-		if tag == "equal":
+		candidate_end = (
+			candidate_positions[b2 - 1] + len(candidate_tokens[b2 - 1]) if b2 > b1 else candidate_start
+		)
+		operations.append(
+			{
+				"tag": tag,
+				"start": start,
+				"end": end,
+				"candidate_start": candidate_start,
+				"candidate_end": candidate_end,
+			}
+		)
+	# A placeholder and its value can diff as several edits around a shared
+	# space, so a run of edits that spans one placeholder is treated as one fill.
+	units = []
+	index = 0
+	while index < len(operations):
+		operation = operations[index]
+		if operation["tag"] == "equal":
+			units.append(operation)
+			index += 1
+			continue
+		last = index
+		while (
+			last + 2 < len(operations)
+			and operations[last + 1]["tag"] == "equal"
+			and not base_text[operations[last + 1]["start"] : operations[last + 1]["end"]].strip()
+			and operations[last + 2]["tag"] != "equal"
+		):
+			last += 2
+		span = base_text[operation["start"] : operations[last]["end"]]
+		if last > index and FILL_RE.fullmatch(span):
+			units.append(
+				{
+					"tag": "fill",
+					"start": operation["start"],
+					"end": operations[last]["end"],
+					"candidate_start": operation["candidate_start"],
+					"candidate_end": operations[last]["candidate_end"],
+				}
+			)
+		else:
+			units.append(operation)
+			index += 1
+			continue
+		index = last + 1
+
+	for unit in units:
+		start = unit["start"]
+		end = unit["end"]
+		candidate_start = unit["candidate_start"]
+		replacement = candidate_text[candidate_start : unit["candidate_end"]]
+		old = base_text[start:end]
+		is_fill = unit["tag"] == "fill" or (
+			unit["tag"] != "equal" and replacement and FILL_RE.fullmatch(old)
+		)
+		if is_fill:
+			atoms.append(
+				{
+					"kind": "fill",
+					"text": replacement,
+					"run": run_at[start],
+					"draft": run_at_draft(candidate_start),
+				}
+			)
+			token_end = old.index("}}") + len("}}")
+			suffix = old[token_end:]
+			value = replacement[: -len(suffix)] if suffix and replacement.endswith(suffix) else replacement
+			fills.append((old[:token_end], value, start, end, replacement))
+		elif unit["tag"] == "equal":
 			emit_base("equal", start, end, candidate_start)
-		elif tag == "delete":
-			emit_base("del", start, end)
-		elif tag == "insert":
-			emit_insert(replacement, start, candidate_start)
 		else:
 			emit_base("del", start, end)
 			emit_insert(replacement, start, candidate_start)
@@ -378,7 +456,7 @@ def inline_paragraph(
 		require_simple_run(piece.xml)
 		output.append(base_xml[cursor : piece.start])
 		for atom in by_run[index]:
-			if atom["kind"] == "equal":
+			if atom["kind"] in {"equal", "fill"}:
 				output.append(run_with_text(atom.get("draft") or piece.xml, atom["text"]))
 			elif atom["kind"] == "ins":
 				output.append(change_open("ins", ids.next(), author, date))
@@ -414,7 +492,7 @@ def inline_paragraph(
 			+ result[base_properties.end() :]
 		)
 		drifted = True
-	return result, insertions, deletions, drifted
+	return result, insertions, deletions, drifted, fills
 
 
 def alignment_key(paragraph, xml: str) -> str:
@@ -502,22 +580,32 @@ def tracked_part(
 		"deleted_paragraphs": 0,
 		"revised_paragraphs": 0,
 		"drifted_paragraphs": [],
+		"filled_paragraphs": {},
+		"fills": {},
 	}
 	base_index = 0
 	for kind, left, right in operations:
 		if kind == "inline":
 			paragraph_xml = base_xml[left.start : left.end]
 			candidate_xml_paragraph = candidate_xml[right.start : right.end]
-			revised, insertions, deletions, drifted = inline_paragraph(
+			revised, insertions, deletions, drifted, fills = inline_paragraph(
 				paragraph_xml, candidate_xml_paragraph, ids, author, date
 			)
 			if not insertions and not deletions and paragraph_xml != candidate_xml_paragraph:
 				# Same words, different XML spelling: keep the draft's own bytes
 				# rather than presenting serialization drift as a revision.
-				drifted = True
+				if not fills:
+					drifted = True
 				revised = candidate_xml_paragraph
 			if drifted:
 				stats["drifted_paragraphs"].append(base_index)
+			if fills:
+				stats["filled_paragraphs"][str(base_index)] = [
+					[start, end, replacement] for *_, start, end, replacement in fills
+				]
+				for token, value, *_ in fills:
+					entry = stats["fills"].setdefault(token, {"token": token, "value": value, "count": 0})
+					entry["count"] += 1
 			output.append(base_xml[cursor : left.start])
 			output.append(revised)
 			cursor = left.end
@@ -716,13 +804,26 @@ def verify(base: Path, candidate: Path, entries: list[tuple[zipfile.ZipInfo, byt
 		difference = first_difference(document_signature(accepted), document_signature(candidate_xml))
 		if difference:
 			errors.append(f"{name}: accepting every change does not reproduce the draft ({difference})")
+		base_signature = document_signature(base_xml)
+		expected = list(base_signature)
+		filled = {int(index): spans for index, spans in parts[name].get("filled_paragraphs", {}).items()}
+		for index, spans in filled.items():
+			if index >= len(expected):
+				errors.append(f"{name}: a token fill names a paragraph that does not exist")
+				continue
+			text = expected[index][0]
+			for start, end, value in reversed(spans):
+				text = text[:start] + value + text[end:]
+			expected[index] = (text, "", ())
 		difference = first_difference(
 			document_signature(rejected),
-			document_signature(base_xml),
-			set(parts[name].get("drifted_paragraphs", [])),
+			expected,
+			set(parts[name].get("drifted_paragraphs", [])) | set(filled),
 		)
 		if difference:
-			errors.append(f"{name}: rejecting every change does not reproduce the template ({difference})")
+			errors.append(
+				f"{name}: rejecting every change does not reproduce the template with its token fills ({difference})"
+			)
 		if "<w:delText" in accepted:
 			errors.append(f"{name}: accepted text still holds deleted words")
 		for kind, attribute in (("ins", "w:author"), ("del", "w:author")):
