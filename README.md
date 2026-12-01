@@ -3,7 +3,7 @@
 
 Legal document drafting and client info management toolkit, created custom for an estate-planning law firm.
 
-Lily streamlines the process of gathering client information and using it to populate initial drafts of client documents derived from Word documents (.docx/.dotx) templated with a custom syntax, which legal professionals can then polish and supervise to execution. Users select a working directory (typically a client folder), choose a template, and fill in variables; Lily handles copying, previewing, and saving the completed document, which can be edited like any normal Word document and re-opened at any time to adjust variables.
+Lily reads a client's Estate Planning Questionnaire into a structured client record, then an agent edits a copy of the appropriate Word template and reviews every rendered page. Deterministic checks preserve unrelated formatting and bind the review to the exact candidate, and the attorney approves the result before it enters the client folder.
 
 
 ![Screenshot from v0.3.0 dev build 2026-03-25](./.github/assets/lily_screenshot_home.png)
@@ -24,22 +24,22 @@ Lily streamlines the process of gathering client information and using it to pop
 - **Contacts** can be added and assigned to roles (e.g., "Healthcare POA Agent"); their properties auto-fill across documents via `{Role.property}` syntax
 
 ### Document Drafting
-1. Choose a template (`.docx` / `.dotx`) from the configured templates folder
-2. A copy is placed in the client folder — the original is never modified
-3. Fill in variables via the sidebar form — the preview updates live
-4. Variables are **shared across all documents** for the same client — fill in `{Client Full Name}` once and it carries over everywhere
+1. Choose a template (`.docx` / `.dotx`) to add it to the client's drafting queue
+2. The agent edits a copy of the actual template and reviews every page
+3. An independent fidelity check proves that unrelated formatting did not change
+4. Review the candidate, its changes, and the agent's flags, then approve it as the client draft
+5. Open the finished file without Lily rewriting it, or start a new agent revision from the current document
 
-### Variable Types
-- **Replacement** — `{Variable Name}` with case-aware substitution (ALL CAPS, Title Case, lowercase)
-- **Conditional** — `{Label ?? "true text" :: "false text"}` controlled by a toggle
-- **Contact-role** — `{Role.property}` auto-filled from assigned contacts
+### Client Data
+- The filled questionnaire supplies client identities, contacts, roles, and document selections
+- Joint matters carry separate identities and role assignments for each client
+- Written guidance and approved DOCX snippets supply instructions that do not belong in the client record
 
 ### Save and Track
-- **Autosave** writes changes after a 2-second pause (or manual `Ctrl+S`)
 - Track documents through statuses: Not Started → Drafting → Reviewing → Complete → Executed
 - Create **dated versions** of documents to preserve history (kept under Lily's local data directory, 20 per document)
+- Retain the edit script, formatting receipt, page review, and approval record for each agent-drafted document
 - The completed `.docx` is a standard Word file, ready for editing in any word processor
-- Lily templating is saved under the surface; you can bring the .docx back into Lily anytime
 
 ![Screenshot from v0.3.0 dev build 2026-03-25](./.github/assets/lily_screenshot_hpoa.png)
 ![](./.github/assets/lily_screenshot_saved.png)

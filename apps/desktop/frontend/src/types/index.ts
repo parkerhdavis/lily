@@ -607,6 +607,20 @@ export interface PlanCandidateReport {
 	provenance?: DraftProvenance | null;
 }
 
+/** An agent-edited DOCX candidate with a verified formatting and page review. */
+export interface DocxAgentCandidateReport {
+	candidate_path: string;
+	candidate_html: string;
+	diff: DocumentDiffLine[];
+	flags: AgentFlag[];
+	summary: string;
+	reviewed_pages: string[];
+	candidate_sha256: string;
+	approvable: boolean;
+	document_id: string;
+	proposed_filename: string;
+}
+
 /** A node in the template folder tree. */
 export type TemplateTreeNode =
 	| { kind: "folder"; name: string; children: TemplateTreeNode[] }

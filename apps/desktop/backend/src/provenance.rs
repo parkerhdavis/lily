@@ -24,9 +24,9 @@ pub const RENDERER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct DraftProvenance {
     /// When the document was rendered.
     pub generated_at: DateTime<Utc>,
-    /// Plan identifier from the plan JSON.
+    /// Plan identifier from the plan JSON, or `docx-edit` for an agent-edited document.
     pub plan_id: String,
-    /// Plan version from the plan JSON.
+    /// Plan version, or the edit-script schema version for `docx-edit`.
     pub plan_version: u32,
     /// Lily renderer version.
     pub renderer_version: String,
@@ -57,9 +57,9 @@ pub struct AgentProvenance {
     pub model: Option<String>,
     /// SHA-256 of the prompt sent to the agent.
     pub prompt_hash: String,
-    /// Where the agent wrote `proposal.lily` or `draft-spec.json`.
+    /// Where the agent wrote its proposal, or the retained DOCX fidelity receipt.
     pub proposal_path: String,
-    /// Where the agent wrote its structured draft specification.
+    /// Where the agent wrote its structured draft specification or DOCX edit script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_spec_path: Option<String>,
     /// SHA-256 of the specification bytes.
@@ -91,6 +91,7 @@ pub struct ApprovalEvent {
     pub approved_by: Option<String>,
 }
 
+#[allow(dead_code)]
 impl DraftProvenance {
     /// Mark this record as approved and name the path that produced it.
     pub fn approve(&mut self, approved_by: Option<String>) {
@@ -180,6 +181,7 @@ fn canonical_json(value: &Value) -> String {
 
 /// Sidecar path for a candidate document: `Name.docx` becomes
 /// `Name.provenance.json`.
+#[allow(dead_code)]
 fn candidate_provenance_path(candidate: &Path) -> PathBuf {
     let mut name = candidate
         .file_name()
@@ -190,6 +192,7 @@ fn candidate_provenance_path(candidate: &Path) -> PathBuf {
 }
 
 /// Write the provenance that will be attached when a candidate is approved.
+#[allow(dead_code)]
 pub fn write_candidate_provenance(
     candidate: &Path,
     provenance: &DraftProvenance,
@@ -202,6 +205,7 @@ pub fn write_candidate_provenance(
 }
 
 /// Read a candidate's provenance sidecar, when one exists.
+#[allow(dead_code)]
 pub fn read_candidate_provenance(candidate: &Path) -> Option<DraftProvenance> {
     let path = candidate_provenance_path(candidate);
     let text = fs::read_to_string(path).ok()?;
@@ -209,6 +213,7 @@ pub fn read_candidate_provenance(candidate: &Path) -> Option<DraftProvenance> {
 }
 
 /// Remove a candidate's provenance sidecar.
+#[allow(dead_code)]
 pub fn remove_candidate_provenance(candidate: &Path) {
     let _ = fs::remove_file(candidate_provenance_path(candidate));
 }

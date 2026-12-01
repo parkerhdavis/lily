@@ -129,7 +129,7 @@ export default function CopyFromSpouseDialog({
 					"success",
 					`Copied from spouse: ${result.copied_documents.length} document${
 						result.copied_documents.length === 1 ? "" : "s"
-					} created`,
+					} queued for agent drafting`,
 				);
 			}
 			closeAndReset();
@@ -153,15 +153,13 @@ export default function CopyFromSpouseDialog({
 				return (
 					<>
 						<p className="text-base-content/70 mb-4">
-							Pick the folder of this client's spouse. We'll create this
-							client's .lily by promoting the spouse's chosen contact to client,
-							copying client data and contacts, and recreating documents from
-							template with swapped values.
+							Pick the folder of this client's spouse. We'll promote the chosen
+							contact to client and carry over the client data, contacts, and
+							document selection.
 						</p>
 						<div className="alert alert-info text-sm mb-4">
-							Manual edits made to the spouse's .docx files (outside the
-							variable system) won't carry over — documents are rebuilt from
-							template.
+							Each selected document starts a new agent draft. No instrument
+							from the source folder is copied or regenerated.
 						</div>
 						{error && (
 							<div className="alert alert-error text-sm mb-4">{error}</div>
@@ -246,8 +244,8 @@ export default function CopyFromSpouseDialog({
 						</dl>
 
 						<div className="alert alert-info text-sm mb-4">
-							Manual edits to the spouse's .docx files won't carry over —
-							documents are rebuilt from template.
+							Each selected document starts a new agent draft. No instrument
+							from the source folder is copied or regenerated.
 						</div>
 
 						{error && (
@@ -286,7 +284,7 @@ export default function CopyFromSpouseDialog({
 					<div className="flex flex-col items-center justify-center py-8 gap-3">
 						<span className="loading loading-spinner loading-md" />
 						<p className="text-sm text-base-content/60">
-							Copying and rebuilding documents…
+							Copying client data and queueing documents…
 						</p>
 					</div>
 				);

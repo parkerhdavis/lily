@@ -2,7 +2,7 @@
 // Prevents additional console window on Windows in release
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod agent;
+mod docx_agent;
 mod draft_spec;
 mod docx_ops;
 mod history;
@@ -13,10 +13,8 @@ mod plan;
 mod provenance;
 mod settings;
 
-use docx_ops::{
-    copy_template, get_document_html, load_template_schema, load_template_variables,
-    rename_document,
-};
+use docx_agent::{approve_docx_agent_candidate, discard_docx_agent_candidate, run_docx_agent};
+use docx_ops::{get_document_html, load_template_schema, load_template_variables, rename_document};
 use pdf_questionnaire::{
     apply_questionnaire_update, create_client_from_questionnaire, preview_pdf_questionnaire,
     preview_questionnaire_update,
@@ -26,7 +24,6 @@ use lily_file::{
     backfill_required_documents,
     copy_from_spouse_lily,
     delete_contact, delete_document, check_document_consistency, detect_document_statuses,
-    draft_required_document,
     ensure_required_document, export_client_data, export_client_archive, import_client_data,
     list_clients_in_library,
     create_lily_file, has_lily_file,
@@ -37,11 +34,6 @@ use lily_file::{
     set_workflow_stage, set_workflow_waiting_on, update_contact, update_required_document_notes,
     update_required_document_status,
 };
-use plan::{
-    approve_plan_candidate, audit_plan_document, discard_plan_candidate, render_plan_candidate,
-    render_plan_document,
-};
-use agent::{approve_agent_candidate, run_draft_agent};
 use history::{
     diff_document_versions, list_document_versions, restore_document_version, snapshot_document,
 };
@@ -126,8 +118,6 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             show_main_window,
-            copy_template,
-
             rename_document,
             get_document_html,
             load_template_schema,
@@ -140,13 +130,9 @@ fn main() {
             preview_questionnaire_update,
             apply_questionnaire_update,
             list_reference_documents,
-            render_plan_document,
-            render_plan_candidate,
-            approve_plan_candidate,
-            run_draft_agent,
-            approve_agent_candidate,
-            discard_plan_candidate,
-            audit_plan_document,
+            run_docx_agent,
+            approve_docx_agent_candidate,
+            discard_docx_agent_candidate,
             snapshot_document,
             list_document_versions,
             restore_document_version,
@@ -158,7 +144,6 @@ fn main() {
             remove_client_variable,
             set_document_variables,
             delete_document,
-            draft_required_document,
             new_version_document,
             open_file_in_os,
             add_contact,

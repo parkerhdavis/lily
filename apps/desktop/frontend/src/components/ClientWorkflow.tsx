@@ -2,10 +2,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useMemo, useRef, useState } from "react";
+import DocxCandidateDialog from "@/components/DocxCandidateDialog";
+import { useSettingsStore } from "@/stores/settingsStore";
 import { useToastStore } from "@/stores/toastStore";
 import { useWorkflowStore } from "@/stores/workflowStore";
 import type {
 	DocumentStatus,
+	DocxAgentCandidateReport,
 	LilyFile,
 	RequiredDocument,
 	SignedArtifact,
@@ -122,7 +125,12 @@ export default function ClientWorkflow({
 	const [selectedTemplates, setSelectedTemplates] = useState<Set<string>>(
 		new Set(),
 	);
+	const settings = useSettingsStore((state) => state.settings);
 	const [draftingId, setDraftingId] = useState<string | null>(null);
+	const [candidate, setCandidate] = useState<DocxAgentCandidateReport | null>(
+		null,
+	);
+	const [candidateBusy, setCandidateBusy] = useState(false);
 	const selectionDialogRef = useRef<HTMLDialogElement>(null);
 
 	const required = lilyFile.required_documents ?? [];
@@ -212,13 +220,18 @@ export default function ClientWorkflow({
 			if (!workingDir || !templatesDir) return;
 			setDraftingId(document.id);
 			try {
-				const filename = await invoke<string>("draft_required_document", {
-					workingDir,
-					documentId: document.id,
-					templatesDir,
-				});
-				await reloadLilyFile();
-				onOpenDocument(filename, document.template_rel_path);
+				const result = await invoke<DocxAgentCandidateReport>(
+					"run_docx_agent",
+					{
+						workingDir,
+						documentId: document.id,
+						templatesDir,
+						agentCommand: settings.agent_command ?? null,
+						agentModel: settings.agent_model ?? null,
+						agentRepoDir: settings.agent_repo_dir ?? null,
+					},
+				);
+				setCandidate(result);
 			} catch (err) {
 				useToastStore
 					.getState()
@@ -227,8 +240,65 @@ export default function ClientWorkflow({
 				setDraftingId(null);
 			}
 		},
-		[workingDir, templatesDir, reloadLilyFile, onOpenDocument],
+		[
+			workingDir,
+			templatesDir,
+			settings.agent_command,
+			settings.agent_model,
+			settings.agent_repo_dir,
+		],
 	);
+
+	const discardCandidate = useCallback(async () => {
+		if (!candidate) return;
+		setCandidateBusy(true);
+		try {
+			await invoke("discard_docx_agent_candidate", {
+				candidatePath: candidate.candidate_path,
+			});
+			setCandidate(null);
+		} catch (err) {
+			useToastStore
+				.getState()
+				.addToast("error", `Failed to discard candidate: ${String(err)}`);
+		} finally {
+			setCandidateBusy(false);
+		}
+	}, [candidate]);
+
+	const approveCandidate = useCallback(async () => {
+		if (!candidate || !workingDir) return;
+		setCandidateBusy(true);
+		try {
+			const filename = await invoke<string>("approve_docx_agent_candidate", {
+				workingDir,
+				documentId: candidate.document_id,
+				candidatePath: candidate.candidate_path,
+				approvedBy: settings.attorney_name ?? null,
+			});
+			const requirement = required.find(
+				(document) => document.id === candidate.document_id,
+			);
+			await reloadLilyFile();
+			setCandidate(null);
+			if (requirement) {
+				onOpenDocument(filename, requirement.template_rel_path);
+			}
+		} catch (err) {
+			useToastStore
+				.getState()
+				.addToast("error", `Failed to approve candidate: ${String(err)}`);
+		} finally {
+			setCandidateBusy(false);
+		}
+	}, [
+		candidate,
+		workingDir,
+		settings.attorney_name,
+		required,
+		reloadLilyFile,
+		onOpenDocument,
+	]);
 
 	const engagement = required.find(
 		(document) => document.template_rel_path === ENGAGEMENT_LETTER,
@@ -287,7 +357,7 @@ export default function ClientWorkflow({
 			return {
 				label: "Draft next document",
 				description:
-					"Draft the selected documents from the client data and plan library.",
+					"An agent edits a copied template and reviews every page before a candidate reaches the attorney.",
 				action: () => void draftRequired(nextDraft),
 				disabled: !templatesDir,
 			};
@@ -468,18 +538,32 @@ export default function ClientWorkflow({
 											</button>
 										) : null}
 										{document.document_filename ? (
-											<button
-												type="button"
-												className="btn btn-ghost btn-xs"
-												onClick={() =>
-													onOpenDocument(
-														document.document_filename!,
-														document.template_rel_path,
-													)
-												}
-											>
-												Open
-											</button>
+											<>
+												<button
+													type="button"
+													className="btn btn-ghost btn-xs"
+													onClick={() =>
+														onOpenDocument(
+															document.document_filename!,
+															document.template_rel_path,
+														)
+													}
+												>
+													Open
+												</button>
+												<button
+													type="button"
+													className="btn btn-ghost btn-xs"
+													onClick={() => void draftRequired(document)}
+													disabled={!templatesDir || draftingId === document.id}
+												>
+													{draftingId === document.id ? (
+														<span className="loading loading-spinner loading-xs" />
+													) : (
+														"Revise"
+													)}
+												</button>
+											</>
 										) : document.status === "complete" ||
 											document.status === "executed" ? null : (
 											<button
@@ -512,6 +596,13 @@ export default function ClientWorkflow({
 					</div>
 				)}
 			</div>
+
+			<DocxCandidateDialog
+				candidate={candidate}
+				busy={candidateBusy}
+				onDiscard={discardCandidate}
+				onApprove={approveCandidate}
+			/>
 
 			<dialog ref={selectionDialogRef} className="modal">
 				<div className="modal-box max-w-2xl">

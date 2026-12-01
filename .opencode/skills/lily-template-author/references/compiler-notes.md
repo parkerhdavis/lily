@@ -1,6 +1,6 @@
 # Compiler Notes
 
-These notes explain what `scripts/lily_compile.py` does with a template and what the reviewer should check. They are reference material for the `lily-template-author` skill.
+These notes explain the legacy `scripts/lily_compile.py` plan compiler for old fixtures and migration reference. They are not guidance for current template or drafting work; the `lily-template-author` skill documents the agent-first DOCX path.
 
 ## Conditional Mapping
 

@@ -1729,6 +1729,7 @@ pub fn add_required_document(
 /// Draft a proposed required document from its template, preserving the
 /// document's client key so the renderer uses that client's identity and
 /// role set. Returns the new document filename.
+#[allow(dead_code)]
 #[tauri::command]
 pub fn draft_required_document(
     working_dir: String,
@@ -2340,8 +2341,8 @@ fn build_swapped_lily(source: &LilyFile, spouse: &Contact, new_spouse_id: &str) 
     new_lily.questionnaire_version = source.questionnaire_version;
     new_lily.questionnaire_notes = source.questionnaire_notes.clone();
 
-    // Required documents: new IDs, reset status. Keep document_filename so
-    // recreated docs (same filenames) stay linked.
+    // Required documents: new IDs and reset status. Keep the old filename
+    // briefly so the caller can derive the proposed filename for the new client.
     for req in &source.required_documents {
         new_lily.required_documents.push(RequiredDocument {
             id: Uuid::new_v4().to_string(),
@@ -2362,12 +2363,11 @@ fn build_swapped_lily(source: &LilyFile, spouse: &Contact, new_spouse_id: &str) 
 /// Result of a copy-from-spouse operation.
 #[derive(Debug, Serialize)]
 pub struct CopyFromSpouseResult {
-    /// The fully resolved target `.lily` file after the swap and document
-    /// recreation.
+    /// The fully resolved target `.lily` file after the swap and queueing.
     pub lily: LilyFile,
-    /// Filenames successfully recreated in the target directory.
+    /// Proposed filenames queued for agent drafting in the target directory.
     pub copied_documents: Vec<String>,
-    /// Filenames that could not be recreated (e.g., template missing).
+    /// Filenames that could not be queued.
     pub skipped_documents: Vec<String>,
     /// Non-fatal warnings to surface to the user.
     pub warnings: Vec<String>,
@@ -2471,78 +2471,12 @@ fn resolve_spouse_contact<'a>(
     }
 }
 
-/// Recreate a single document in the target directory from its source
-/// template through the plan engine. Returns `Ok(())` on success or
-/// `Err(message)` to record as a warning.
-fn recreate_document_from_template(
-    target_dir: &str,
-    templates_dir: &str,
-    filename: &str,
-    template_rel_path: &str,
-) -> Result<(), String> {
-    let template_full = Path::new(templates_dir).join(template_rel_path);
-    if !template_full.exists() {
-        return Err(format!(
-            "template not found at '{}'",
-            template_rel_path
-        ));
-    }
-    let template_path_str = template_full.to_string_lossy().to_string();
-    let schema = crate::docx_ops::load_template_schema(
-        templates_dir.to_string(),
-        template_rel_path.to_string(),
-    )?;
-    if schema.engine.as_deref() != Some("plan") {
-        return Err(format!(
-            "template '{}' is not plan-driven",
-            template_rel_path
-        ));
-    }
-    let plan_path = schema
-        .plan_path
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("template '{}' has no plan path", template_rel_path))?;
-    let plan_full = Path::new(templates_dir).join(plan_path);
-    if !plan_full.is_file() {
-        return Err(format!("plan not found at '{}'", plan_path));
-    }
-
-    let docx_path = crate::docx_ops::copy_template(
-        template_path_str,
-        target_dir.to_string(),
-        filename.to_string(),
-        template_rel_path.to_string(),
-        None,
-    )?;
-
-    let mut variable_names: Vec<String> = schema.variables.keys().cloned().collect();
-    variable_names.sort_by_key(|name| name.to_lowercase());
-    {
-        let mut tl = read_lily_file(target_dir)?;
-        if let Some(meta) = tl.documents.get_mut(filename) {
-            meta.variable_names = variable_names;
-        }
-        write_lily_file(target_dir, &tl)?;
-    }
-
-    let report = crate::plan::render_plan(
-        &plan_full,
-        Path::new(target_dir),
-        &template_full,
-        Path::new(&docx_path),
-        Some(Path::new(filename)),
-    )?;
-    set_document_provenance(target_dir, filename, report.provenance)?;
-    Ok(())
-}
-
 /// Create a new client `.lily` in `target_dir` by promoting a Spouse
 /// contact in `source_dir` to the client of the new file (and demoting the
 /// original client to a Spouse contact). Carries over questionnaire data,
-/// non-spouse contacts, contact bindings, and required documents; recreates
-/// each of source's documents from template with the swapped variable
-/// values. Manual edits made to source's `.docx` files are NOT preserved.
+/// non-spouse contacts, contact bindings, and the document selection. Each
+/// selected document is queued for agent drafting with its proposed filename
+/// swapped to the new client's name. Source documents are never regenerated.
 #[tauri::command]
 pub fn copy_from_spouse_lily(
     target_dir: String,
@@ -2579,9 +2513,9 @@ pub fn copy_from_spouse_lily(
     // recreation.
     let resolved = read_lily_file(&target_dir)?;
 
-    let mut warnings: Vec<String> = Vec::new();
+    let warnings: Vec<String> = Vec::new();
     let mut copied_documents: Vec<String> = Vec::new();
-    let mut skipped_documents: Vec<String> = Vec::new();
+    let skipped_documents: Vec<String> = Vec::new();
 
     // Build name-swap inputs: source filenames embed the source client's
     // name (per `buildDocumentFilename` on the frontend), and we want them
@@ -2607,59 +2541,41 @@ pub fn copy_from_spouse_lily(
         .cloned()
         .unwrap_or_default();
 
-    // Recreate each document from template with the swapped variables.
-    // Iterate in stable sorted order so warnings/output are deterministic.
-    let mut doc_entries: Vec<(&String, &DocumentMeta)> = source.documents.iter().collect();
-    doc_entries.sort_by(|a, b| a.0.cmp(b.0));
-
+    // Queue each selected document for agent drafting. No DOCX is copied or
+    // regenerated, so the new client cannot receive an unreviewed instrument.
     let target_path = Path::new(&target_dir);
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Old → new filename map so we can update required_documents.document_filename.
-    let mut renamed: HashMap<String, String> = HashMap::new();
-
-    for (filename, meta) in doc_entries {
+    let mut queued = resolved;
+    for requirement in queued.required_documents.iter_mut() {
+        let previous = requirement
+            .document_filename
+            .as_ref()
+            .or(requirement.proposed_filename.as_ref())
+            .cloned()
+            .unwrap_or_else(|| {
+                Path::new(&requirement.template_rel_path)
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("Document.docx")
+                    .to_string()
+            });
         let swapped = swap_client_name_in_filename(
-            filename,
+            &previous,
             &source_first,
             &source_last,
             &new_first,
             &new_last,
         );
         let final_name = dedupe_filename(target_path, &swapped, &mut taken);
-
-        match recreate_document_from_template(
-            &target_dir,
-            &templates_dir,
-            &final_name,
-            &meta.template_rel_path,
-        ) {
-            Ok(()) => {
-                if &final_name != filename {
-                    renamed.insert(filename.clone(), final_name.clone());
-                }
-                copied_documents.push(final_name);
-            }
-            Err(msg) => {
-                warn!(%filename, %msg, "Skipped document during copy-from-spouse");
-                warnings.push(format!("Skipped '{}' — {}", filename, msg));
-                skipped_documents.push(filename.clone());
-            }
-        }
+        requirement.document_filename = None;
+        requirement.proposed_filename = Some(final_name.clone());
+        requirement.status = DocumentStatus::NotStarted;
+        copied_documents.push(final_name);
     }
-
-    // Retarget required_documents to the renamed copies so status detection
-    // stays linked to the actual files on disk.
-    if !renamed.is_empty() {
-        let mut tl = read_lily_file(&target_dir)?;
-        for req in tl.required_documents.iter_mut() {
-            if let Some(old_name) = req.document_filename.clone() {
-                if let Some(new_name) = renamed.get(&old_name) {
-                    req.document_filename = Some(new_name.clone());
-                }
-            }
-        }
-        write_lily_file(&target_dir, &tl)?;
-    }
+    queued.documents.clear();
+    queued.draft_specs.clear();
+    write_lily_file(&target_dir, &queued)?;
+    let _ = templates_dir;
 
     let final_lily = read_lily_file(&target_dir)?;
     Ok(CopyFromSpouseResult {

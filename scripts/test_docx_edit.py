@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import docx_edit
+
+DOCUMENT_PREFIX = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>'
+DOCUMENT_SUFFIX = "<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/></w:sectPr></w:body></w:document>"
+
+
+def paragraph(text: str, para_id: str, *, align: str = "both", marks: str = "") -> str:
+	return (
+		f'<w:p w14:paraId="{para_id}"><w:pPr><w:jc w:val="{align}"/></w:pPr>'
+		f'<w:r><w:rPr>{marks}</w:rPr><w:t>{text}</w:t></w:r></w:p>'
+	)
+
+
+def make_docx(path: Path, body: str, *, header: str | None = None) -> None:
+	entries = {
+		"word/document.xml": (DOCUMENT_PREFIX + body + DOCUMENT_SUFFIX).encode(),
+		"word/styles.xml": b"<w:styles>original</w:styles>",
+		"word/numbering.xml": b"<w:numbering>original</w:numbering>",
+		"word/_rels/document.xml.rels": b"<Relationships>original</Relationships>",
+	}
+	if header is not None:
+		entries["word/header1.xml"] = (
+			'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">'
+			+ paragraph(header, "H0000001")
+			+ "</w:hdr>"
+		).encode()
+	with zipfile.ZipFile(path, "w") as archive:
+		for name, data in entries.items():
+			archive.writestr(name, data)
+
+
+class DocxEditTests(unittest.TestCase):
+	def setUp(self) -> None:
+		self.temp = tempfile.TemporaryDirectory()
+		self.directory = Path(self.temp.name)
+		self.base = self.directory / "base.docx"
+		self.output = self.directory / "candidate.docx"
+		self.script = self.directory / "edits.json"
+		self.report = self.directory / "report.json"
+
+	def tearDown(self) -> None:
+		self.temp.cleanup()
+
+	def apply(self, edits: list[dict]) -> dict:
+		self.script.write_text(json.dumps({"lily_type": "docx-edit-script", "version": 1, "edits": edits}))
+		report = docx_edit.apply_edits(self.base, self.output, self.script)
+		self.report.write_text(json.dumps(report))
+		return report
+
+	def document_xml(self, path: Path | None = None) -> str:
+		with zipfile.ZipFile(path or self.output) as archive:
+			return archive.read("word/document.xml").decode()
+
+	def test_replace_text_across_runs_preserves_all_formatting(self) -> None:
+		body = (
+			'<w:p w14:paraId="00000001"><w:pPr><w:jc w:val="center"/></w:pPr>'
+			'<w:r><w:rPr><w:b/></w:rPr><w:t>JOHN</w:t></w:r>'
+			'<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> DOE</w:t></w:r></w:p>'
+		)
+		make_docx(self.base, body, header="JOHN DOE")
+		report = self.apply([
+			{"id": "client", "op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE FLANAGAN", "expected": 2}
+		])
+		self.assertTrue(report["fidelity"]["ok"])
+		xml = self.document_xml()
+		self.assertEqual("JESSIE FLANAGAN", docx_edit.parse_paragraphs(xml)[0].text)
+		self.assertIn("<w:b/>", xml)
+		self.assertIn("<w:i/>", xml)
+		self.assertIn('<w:jc w:val="center"/>', xml)
+		with zipfile.ZipFile(self.output) as archive:
+			self.assertIn("JESSIE FLANAGAN", archive.read("word/header1.xml").decode())
+			self.assertEqual(b"<w:styles>original</w:styles>", archive.read("word/styles.xml"))
+		fidelity = docx_edit.check_fidelity(self.base, self.output, self.report)
+		self.assertTrue(fidelity["ok"], fidelity)
+
+	def test_revision_retains_unchanged_title_in_its_underlined_run(self) -> None:
+		body = (
+			'<w:p w14:paraId="00000002"><w:pPr><w:jc w:val="both"/></w:pPr>'
+			'<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">Section 1. Remaining Property. </w:t></w:r>'
+			'<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>All of the old residue goes to my spouse.</w:t></w:r></w:p>'
+		)
+		make_docx(self.base, body)
+		self.apply([
+			{
+				"id": "residue",
+				"op": "replace_text",
+				"find": "All of the old residue goes to my spouse.",
+				"replace": "All of the residue goes to my children in equal shares, per stirpes.",
+				"expected": 1,
+			}
+		])
+		xml = self.document_xml()
+		self.assertIn("Section 1. Remaining Property. ", xml)
+		self.assertIn("All of the residue goes to my children in equal shares, per stirpes.", xml)
+		self.assertIn('<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">Section 1. Remaining Property. </w:t></w:r>', xml)
+		self.assertIn('<w:sz w:val="24"/>', xml)
+
+	def test_expected_replacement_count_is_mandatory(self) -> None:
+		make_docx(self.base, paragraph("JOHN DOE", "00000003"))
+		with self.assertRaisesRegex(ValueError, "expected 2 replacement"):
+			self.apply([
+				{"op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE", "expected": 2}
+			])
+		self.assertFalse(self.output.exists())
+
+	def test_delete_and_insert_use_whole_recorded_paragraphs(self) -> None:
+		make_docx(
+			self.base,
+			paragraph("ARTICLE III", "00000010", align="center")
+			+ paragraph("Old optional clause.", "00000011")
+			+ paragraph("ARTICLE IV", "00000012", align="center"),
+		)
+		snippet = self.directory / "snippet.docx"
+		make_docx(snippet, paragraph("New approved clause.", "00000021", marks='<w:u w:val="single"/>'))
+		self.apply([
+			{
+				"id": "remove-old",
+				"op": "delete_range",
+				"start": {"anchor": "Old optional clause."},
+			},
+			{
+				"id": "insert-new",
+				"op": "insert_snippet",
+				"after": {"anchor": "ARTICLE III"},
+				"snippet": str(snippet),
+			},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual(["ARTICLE III", "New approved clause.", "ARTICLE IV"], [p.text for p in paragraphs])
+		self.assertNotIn("00000021", self.document_xml())
+		self.assertIn('<w:u w:val="single"/>', self.document_xml())
+		report = json.loads(self.report.read_text())
+		self.assertEqual(1, len(report["deleted"]))
+		self.assertEqual(1, len(report["inserted"]))
+
+	def test_repeated_application_is_deterministic(self) -> None:
+		make_docx(self.base, paragraph("JOHN DOE", "00000030"))
+		edits = [{"op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE", "expected": 1}]
+		self.apply(edits)
+		first = self.output.read_bytes()
+		second = self.directory / "second.docx"
+		docx_edit.apply_edits(self.base, second, self.script)
+		self.assertEqual(first, second.read_bytes())
+
+	def test_independent_check_rejects_formatting_tampering(self) -> None:
+		make_docx(self.base, paragraph("JOHN DOE", "00000040", align="center"))
+		report = self.apply([
+			{"op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE", "expected": 1}
+		])
+		entries = docx_edit.read_entries(self.output)
+		tampered = []
+		for info, data in entries:
+			if info.filename == "word/document.xml":
+				data = data.replace(b'w:val="center"', b'w:val="both"')
+			tampered.append((info, data))
+		result = docx_edit.check_fidelity_entries(docx_edit.read_entries(self.base), tampered, report)
+		self.assertFalse(result["ok"])
+		self.assertTrue(any("formatting changed" in error for error in result["errors"]))
+
+	def test_dotx_conversion_is_explicit_and_limited_to_its_content_type(self) -> None:
+		dotx = self.directory / "base.dotx"
+		make_docx(dotx, paragraph("JOHN DOE", "00000045"))
+		with zipfile.ZipFile(dotx, "a") as archive:
+			archive.writestr(
+				"[Content_Types].xml",
+				'<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"/></Types>',
+			)
+		self.base = dotx
+		report = self.apply([
+			{"op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE", "expected": 1}
+		])
+		self.assertTrue(report["dotx_content_type_converted"])
+		with zipfile.ZipFile(self.output) as archive:
+			content_types = archive.read("[Content_Types].xml").decode()
+			self.assertIn("document.main+xml", content_types)
+			self.assertNotIn("template.main+xml", content_types)
+		self.assertTrue(docx_edit.check_fidelity(self.base, self.output, self.report)["ok"])
+
+	def test_base_document_cannot_be_overwritten(self) -> None:
+		make_docx(self.base, paragraph("JOHN DOE", "00000046"))
+		self.output = self.base
+		with self.assertRaisesRegex(ValueError, "must not overwrite"):
+			self.apply([
+				{"op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE", "expected": 1}
+			])
+
+	def test_relationship_bearing_snippet_is_rejected(self) -> None:
+		make_docx(self.base, paragraph("Heading", "00000050"))
+		snippet = self.directory / "drawing.docx"
+		make_docx(
+			snippet,
+			'<w:p w14:paraId="00000051"><w:r><w:drawing r:embed="rId1"/></w:r></w:p>',
+		)
+		with self.assertRaisesRegex(ValueError, "relationship"):
+			self.apply([
+				{"op": "insert_snippet", "after": {"anchor": "Heading"}, "snippet": str(snippet)}
+			])
+
+
+if __name__ == "__main__":
+	unittest.main()

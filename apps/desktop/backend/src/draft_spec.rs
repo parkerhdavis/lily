@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Structured draft specifications proposed by the composer.
+#![allow(dead_code)]
+//! Legacy structured draft specifications, retained for schema compatibility.
 //!
 //! The composer does not write a document. It proposes the client values,
 //! role bindings, block and clause selections, custom clauses, waivers, and

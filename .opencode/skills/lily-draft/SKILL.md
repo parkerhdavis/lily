@@ -1,140 +1,117 @@
 ---
 name: lily-draft
-description: Draft a Lily document for a client from a document plan and review it in assist mode. Use when asked to draft or update a Will, Trust, POA, HIPAA, letter, or other Lily document, to fill a plan from a client record, or to review a plan against client data. Not for authoring or compiling templates; use lily-template-author for that.
+description: Draft or update a Lily document for a client by editing a copied DOCX and reviewing the rendered result. Use when asked to draft a Will, Trust, POA, HIPAA, letter, or other Lily document from a client record, written guidance, or approved snippets. Not for authoring the underlying templates or approved snippet library.
 ---
 
 # Lily Draft
 
-The plan is the content. The client `.lily` is the data. The skeleton is the layout. The renderer is deterministic. This skill is the assist-mode loop around them: the agent proposes a draft, shows the data gaps and the diff, and the attorney approves before anything is saved as final.
+The agent is the editor. Start with the actual template or existing DOCX, make the smallest content edits the client facts and written guidance support, and review every rendered page. Do not create a document plan or a parallel representation of the document.
+
+The deterministic editing tool owns DOCX manipulation and formatting preservation. The agent owns language, legal and factual consistency within its instructions, and visual review. The attorney approves the candidate before it replaces a client document.
 
 ## Inputs
 
-- The plan path, usually `Templates/<purpose folder>/Plans/<Template>.plan.json` in the private template repository.
-- The client directory containing the `.lily` file.
-- The existing draft to compare against, when there is one.
+- The base DOCX: a pristine template for a new draft or the existing document for a revision.
+- The client directory containing one `.lily` file.
+- Written drafting guidance and approved DOCX snippets, when supplied.
+- An output directory for the candidate and review bundle. Keep client data in the task's `.tmp/` directory.
 
-## Loop
+## Agent Loop
 
-1. **Audit.** Run `scripts/lily draft --plan <plan> --client-dir <client> --output-dir .tmp/draft/<name> --previous <existing.docx> --json`. One command writes the candidate, `review.md`, `audit.json`, `render.json`, and `diff.txt`. Read `review.md` first; it carries the data gaps, condition results, render warnings, diff, and flags.
-2. **Resolve gaps.** A missing client value is a question for the attorney, not a guess. A role with no assignment is a gap too: ask who fills it, or whether the role belongs in this document. A missing prose slot such as distribution instructions or a special bequest may be drafted only from the client's own answers and must be flagged for review. A missing clause is a gap: propose it, do not invent legal text.
-3. **Inspect the individual steps** when the bundle needs a closer look:
-   - `scripts/lily plan audit --plan <plan> --client-dir <client> --json`
-   - `scripts/lily plan render --plan <plan> --client-dir <client> --output .tmp/draft/<name>.docx --json`
-   - `scripts/lily docx diff <existing.docx> .tmp/draft/<name>.docx`
-4. **Layout review.** Render the candidate to page images with `scripts/lily layout --docx .tmp/draft/<name>.docx --output-dir .tmp/draft/<name>-pages`, then read the pages in order. Flag a heading or signature line separated from what it belongs to, a signature or notary block split across pages, a table split at a row boundary, and a page ending on a single line where the template keeps a paragraph together. Record the page number and the block or paragraph name.
-5. **Review bundle.** Return the candidate document, the audit, the diff, the layout findings, and a short flag list. Do not overwrite the client's document or mark the draft final.
+1. **Inspect.** Read the client with `scripts/lily client show <client-dir>` and the base with `scripts/lily template inspect <base.docx>` and `scripts/lily docx text <base.docx>`. Read every guidance document.
+2. **Write `edits.json`.** Use only the three operations below. Do not edit OOXML, unzip and repack the document by hand, or use a DOCX library to regenerate it.
+3. **Apply.** Run `scripts/lily docx edit --base <base.docx> --edits <out>/edits.json --output <out>/candidate.docx --report <out>/edit-report.json`.
+4. **Compare.** Run `scripts/lily docx diff <base.docx> <out>/candidate.docx`. Its exit 1 means a text difference exists, not that drafting failed. Confirm every difference is intended.
+5. **Review the pages.** Run `scripts/lily layout --docx <out>/candidate.docx --output-dir <out>/pages` and read every page image in order. Check headings, capitalization, underlining, tabs, spacing, blank pages, orphaned headings, signature blocks, and notary blocks. Compare the base's rendered pages when useful.
+6. **Iterate.** Revise the edit script and repeat until the content and layout are right. Use a fresh page directory after each revision. Do not overwrite the base or the client record.
+7. **Verify.** Run `scripts/lily docx fidelity --base <base.docx> --candidate <out>/candidate.docx --report <out>/edit-report.json` and resolve every failure through the edit script.
+8. **Record the review.** Write `flags.json`, `summary.md`, and `review.json` as described below. Record the final candidate's SHA-256 and every final page in `reviewed_pages`.
 
-## Layout Review
-
-The renderer preserves the template's layout, but it does not decide page breaks. After the candidate renders, produce page images with `scripts/lily layout` and read them. The findings belong in the review bundle with page numbers and block names.
-
-The plan carries `keep_with_next`, `page_break_before`, and `keep_together` on a block. After a layout review, set them on the block that needs the hint; the renderer emits `w:keepNext`, `w:pageBreakBefore`, and `w:keepLines`. Do not edit the template to force a break.
-
-## App Assist Mode
-
-When the Lily app invokes the agent, it passes the client directory, plan, document, and output directory in the prompt and sets `LILY_AGENT_OUT`, `LILY_AGENT_CLIENT`, `LILY_AGENT_PLAN`, `LILY_AGENT_DOCX`, and `LILY_AGENT_REPO`. In that mode the agent writes three files instead of editing the client:
-
-- `$LILY_AGENT_OUT/draft-spec.json`: the structured draft specification described below.
-- `$LILY_AGENT_OUT/flags.json`: a JSON array of objects with `severity` (`info`, `warning`, or `gap`), `message`, and an optional `path`.
-- `$LILY_AGENT_OUT/summary.md`: a short explanation of every proposed change and flag.
-
-The app validates the specification, renders it as a candidate, shows the diff and flags, and the attorney approves before the client or the document changes. In this mode, never edit the client's `.lily`, the plan, or the document. The app still accepts an older `proposal.lily` (a copy of the client `.lily` with only `variables` and `contact_bindings` changed) from a previous agent, but `draft-spec.json` is the current output.
-
-Before finishing, validate the specification yourself and fix every error:
-
-```bash
-scripts/lily plan validate-spec --plan <plan.json> --client-dir <client-dir>   --spec "$LILY_AGENT_OUT/draft-spec.json" --json
-```
-
-## Draft Specification
-
-The specification names the plan it was written against and carries every choice the candidate needs. Fields marked optional may be omitted.
+## Edit Script
 
 ```json
 {
-  "lily_type": "draft-spec",
+  "lily_type": "docx-edit-script",
   "version": 1,
-  "plan_id": "gpoa-template",
-  "plan_version": 1,
-  "variables": { "Client County": "Arapahoe" },
-  "contact_bindings": {},
-  "remove_bindings": ["Guardian"],
-  "parameters": { "Distribution Age": "30" },
-  "blocks": { "include": ["pour-over-residue"], "exclude": [] },
-  "clauses": { "include": ["family-married"], "exclude": ["family-single"] },
-  "custom_clauses": [
+  "edits": [
     {
-      "id": "library-bequest",
-      "title": "Special Bequest",
-      "text": "I give my library to {Tangible Property Recipient}.",
-      "placement": { "after_block": "block-042" },
-      "source": "Client answer: give the library to my daughter.",
-      "explanation": "The plan has no library bequest.",
-      "conflicts_with": []
-    }
-  ],
-  "waivers": ["Successor Trustee"],
-  "explanation": [
+      "id": "client-name",
+      "op": "replace_text",
+      "find": "JOHN DOE",
+      "replace": "JESSIE FLANAGAN",
+      "expected": "all"
+    },
     {
-      "change": "Selected the married-settlors clause.",
-      "reason": "The client record says the settlors are married.",
-      "citations": [{ "field": "Has Spouse", "value": "true" }]
+      "id": "remove-inapplicable-clause",
+      "op": "delete_range",
+      "start": { "anchor": "Unique starting paragraph text" },
+      "end": { "anchor": "Unique ending paragraph text" }
+    },
+    {
+      "id": "insert-approved-clause",
+      "op": "insert_snippet",
+      "after": { "anchor": "Unique preceding paragraph text" },
+      "snippet": "/absolute/path/to/approved-snippet.docx"
     }
   ]
 }
 ```
 
-`variables` are written over the client's current values, and `contact_bindings` are merged in rather than replacing the map. `remove_bindings` names roles the composer wants cleared. `parameters` are extra values merged into the client variables for the candidate render, so a custom clause can use one by name. A `{Name}` in a custom clause must be a declared plan slot or a parameter.
+`replace_text` works across split Word runs and changes only text nodes. Unchanged words retain their source runs. `expected` is an exact count or `"all"`; zero matches and unexpected counts fail. Optional `within` restricts a replacement to a paragraph and `parts` restricts the DOCX parts searched.
 
-Place a custom clause after the body paragraph it continues, not after a heading. The candidate inherits the anchor paragraph's direct formatting, so the anchor is also the clause's visual style.
+`delete_range` removes whole body paragraphs, including both anchors. Omit `end` to remove one paragraph. `insert_snippet` inserts whole paragraphs from an approved DOCX after a unique anchor. Optional `snippet_start` and `snippet_end` select part of the snippet. Relationship-bearing drawings, hyperlinks, notes, fields, and section-property snippets are rejected rather than merged incorrectly.
 
-The validator rejects an unknown block, clause, excerpt, or anchor; an included block or clause whose condition is false; a missing required slot or role without a waiver; a signature block or clause in the exclude list; a conflicting clause pair; an unresolved term or cross-reference; a duplicate custom clause; and a custom clause without text, a source, a unique ID, or a resolvable placeholder. It warns when an exclusion drops a condition that is currently true, when a waiver names nothing missing, and when a custom clause has no explanation.
+## Review Outputs
+
+`flags.json` is an array of objects with `severity` (`error`, `warning`, `gap`, or `info`), `message`, and optional `path`. Use `gap` for a missing client fact or instruction. Use `error` for a defect that prevents use of the candidate.
+
+`summary.md` explains the substantive edits, page-layout findings, flags, and limitations.
+
+`review.json` binds the review to the exact candidate:
+
+```json
+{
+  "lily_type": "docx-agent-review",
+  "version": 1,
+  "candidate_sha256": "SHA-256 of candidate.docx",
+  "content_reviewed": true,
+  "formatting_reviewed": true,
+  "reviewed_pages": ["page-1.png", "page-2.png"]
+}
+```
+
+The app independently reapplies `edits.json` and requires a byte-identical candidate. A different final document, a stale review hash, or an incomplete page list fails the draft.
+
+## One-Command App Flow
+
+When Lily supplies the base, client, guidance, and output directory, the complete loop is:
+
+```bash
+scripts/lily docx draft-agent \
+  --base <base.docx> \
+  --client-dir <client-dir> \
+  --guidance <guidance.md> \
+  --output-dir <output-dir>
+```
+
+The command runs the agent, independently reapplies the edits, verifies the candidate and review hash, reruns the fidelity gate, and renders the verified pages. It reports `approvable: false` when the review is incomplete or an `error` or `gap` remains.
 
 ## Rules
 
-- Never edit OOXML. The plan, the client data, and the approved clauses are the only inputs.
-- Never invent legal text. Use approved clauses. If the plan cannot express the intent, record a gap or propose a custom clause with its source and explanation, and let the attorney approve it.
-- Never fill a missing required value with a guess. A missing required slot or role is either filled from the client's answers or named in `waivers`.
-- Never flip a condition to fit a narrative. Conditions follow the client facts; an included block or clause must have a true condition.
-- Keep client data local. Draft outputs go under `.tmp/draft/` in the task's worktree, or `~/.opencode/.tmp/<task>/` when there is no worktree.
-- The attorney's approval is the gate. Assist mode means propose, show, and wait.
+- Never invent legal text or a missing client fact. Use written guidance and approved snippets; record a gap when they do not cover the need.
+- Never guess a condition from a desired narrative. Contradictory or legacy data belongs in the flags.
+- Make minimal edits. Standard template content stays unless the instructions require a change.
+- Preserve formatting through the tool. Never repair formatting by editing XML directly.
+- Review the actual pages, not only extracted text or an HTML preview.
+- Keep client data local and out of commits.
+- Do not overwrite the base, edit the client `.lily`, or approve the candidate yourself. Attorney approval is the final gate.
 
 ## Review Checklist
 
-- Every required slot has a value, and every optional empty value is deliberate.
-- Every condition evaluates to a known result; no unknown fact silently falls to false.
-- No unresolved cross-references or raw placeholders.
-- The diff contains only intended data fills, condition flips, clause selections, custom clauses, or flagged prose.
-- Every selected block and clause exists, its condition is true, and every required slot and role is filled or explicitly waived.
-- Every custom clause has a source, an explanation, a unique ID, and an anchor that is present and active.
-- The clause versions are approved and pinned.
-- The rendered document keeps the template's formatting. Spot-check the signature, notary, and any inserted paragraph.
-
-## Commands
-
-```bash
-# One-command review bundle
-scripts/lily draft --plan <plan.json> --client-dir <client-dir> \
-  --output-dir .tmp/draft/<name> --previous <existing.docx> --json
-
-# Layout pages
-scripts/lily layout --docx .tmp/draft/<name>.docx \
-  --output-dir .tmp/draft/<name>-pages
-
-# Individual steps
-scripts/lily plan audit --plan <plan.json> --client-dir <client-dir> --json
-scripts/lily plan validate-spec --plan <plan.json> --client-dir <client-dir> \
-  --spec <spec.json> --json
-scripts/lily plan render --plan <plan.json> --client-dir <client-dir> \
-  --spec <spec.json> --output .tmp/draft/<name>.docx --json
-scripts/lily docx text .tmp/draft/<name>.docx
-scripts/lily docx diff <existing.docx> .tmp/draft/<name>.docx
-```
-
-The `plan render` command resolves the plan's `layout` path relative to the plan file when `--skeleton` is omitted. Pass `--skeleton` explicitly when the plan lives away from its template.
-
-## Where This Connects
-
-- Template authoring and compilation: the `lily-template-author` skill.
-- The plan schema, clause model, and excerpt model: the Lily design note in the software wiki.
-- The app's agent mode reads `draft-spec.json`, `flags.json`, and `summary.md`, validates the specification, and shows the candidate, diff, and flags for approval.
+- Every replacement count and paragraph selector is intentional and verified.
+- The diff contains only the intended client fills, removals, insertions, and revisions.
+- No sample names, stale placeholders, conflicting clauses, or unsupported legal text remain.
+- The fidelity gate passes with no unexplained package or formatting changes.
+- Every page has been inspected, with special attention to signature and notary blocks.
+- The review hash matches the final candidate and `reviewed_pages` covers every final page.
+- Every `error` and `gap` is resolved before the candidate is presented as approvable.

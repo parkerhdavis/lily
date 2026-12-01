@@ -5,8 +5,8 @@ Agent-facing command line over Lily's client, template, and document primitives.
 
 The tool layer is deliberately thin. It reads `.lily` client files and template
 libraries, inspects a `.docx` without the UI, extracts normalized document text,
-diffs two documents, and renders plans. The plan, clause, render, and audit
-commands carry the document engine.
+applies minimal formatting-preserving edits, and verifies the result. Legacy
+plan, clause, render, and audit commands remain available for the old engine.
 
 Usage:
 	scripts/lily client show <client-dir>
@@ -14,6 +14,8 @@ Usage:
 	scripts/lily template schema <templates-dir> <relative-path>
 	scripts/lily docx text <document.docx>
 	scripts/lily docx diff <left.docx> <right.docx>
+	scripts/lily docx edit --base <base.docx> --edits <edits.json> --output <candidate.docx> --report <report.json>
+	scripts/lily docx fidelity --base <base.docx> --candidate <candidate.docx> --report <report.json>
 	scripts/lily doctor [--strict]
 
 Every command prints JSON unless the command is explicitly a text diff. Errors
@@ -37,6 +39,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from docx_utils import extract_document_text, render_snapshot
+import docx_edit
 import lily_compile
 import docx_structure
 
@@ -386,6 +389,178 @@ def command_docx_diff(args) -> None:
 		print(diff, end="")
 	if diff:
 		raise SystemExit(1)
+
+
+def command_docx_edit(args) -> None:
+	base = Path(args.base).expanduser().resolve()
+	edits = Path(args.edits).expanduser().resolve()
+	output = Path(args.output).expanduser().resolve()
+	report_path = Path(args.report).expanduser().resolve()
+	for path in (base, edits):
+		if not path.is_file():
+			fail(f"File not found: {path}")
+	try:
+		report = docx_edit.apply_edits(base, output, edits)
+		report_path.parent.mkdir(parents=True, exist_ok=True)
+		report_path.write_text(json.dumps(report, indent=2) + "\n")
+	except (ValueError, KeyError, json.JSONDecodeError, zipfile.BadZipFile) as error:
+		fail(str(error))
+	print(json.dumps({"output": str(output), "report": str(report_path), "fidelity": report["fidelity"]}, indent=2))
+
+
+def command_docx_fidelity(args) -> None:
+	base = Path(args.base).expanduser().resolve()
+	candidate = Path(args.candidate).expanduser().resolve()
+	report_path = Path(args.report).expanduser().resolve()
+	for path in (base, candidate, report_path):
+		if not path.is_file():
+			fail(f"File not found: {path}")
+	result = docx_edit.check_fidelity(base, candidate, report_path)
+	print(json.dumps(result, indent=2))
+	if not result["ok"]:
+		raise SystemExit(1)
+
+
+def command_docx_draft_agent(args) -> None:
+	base = Path(args.base).expanduser().resolve()
+	client_dir = Path(args.client_dir).expanduser().resolve()
+	output_dir = Path(args.output_dir).expanduser().resolve()
+	guidance = [Path(value).expanduser().resolve() for value in (args.guidance or [])]
+	for path in (base, client_dir, *guidance):
+		if not path.exists():
+			fail(f"Path not found: {path}")
+	client_path, _ = find_client_lily(client_dir)
+	base_hash = docx_edit.sha256(base.read_bytes())
+	client_hash = docx_edit.sha256(client_path.read_bytes())
+	output_dir.mkdir(parents=True, exist_ok=True)
+	candidate = output_dir / "candidate.docx"
+	edit_report = output_dir / "edit-report.json"
+	edits_path = output_dir / "edits.json"
+	flags_path = output_dir / "flags.json"
+	summary_path = output_dir / "summary.md"
+	review_path = output_dir / "review.json"
+	for path in (candidate, edit_report, edits_path, flags_path, summary_path, review_path):
+		if path.exists():
+			path.unlink()
+
+	prompt_path = SCRIPT_DIR / "prompts" / "docx-drafting-agent.md"
+	lines = [
+		"",
+		"# This Draft",
+		"",
+		f"- Base DOCX: {base}",
+		f"- Client directory: {client_dir}",
+		f"- Output directory: {output_dir}",
+		f"- Lily repository: {REPO_ROOT}",
+		"- Written guidance:",
+	]
+	lines.extend(f"  - {path}" for path in guidance) if guidance else lines.append("  - none")
+	lines.extend(
+		[
+			"",
+			"Replace the literal command placeholders BASE.docx and OUTPUT with the paths above.",
+			f"Write only within {output_dir}; do not alter the base, client, template library, or repository.",
+		]
+	)
+	prompt = prompt_path.read_text().rstrip() + "\n" + "\n".join(lines) + "\n"
+	(output_dir / "agent-prompt.md").write_text(prompt)
+	command = [
+		args.agent_command,
+		"run",
+		"--format",
+		"json",
+		"--auto",
+		"--title",
+		"Lily DOCX drafting agent",
+	]
+	if args.agent_model:
+		command.extend(["--model", args.agent_model])
+	command.append(prompt)
+	environment = os.environ.copy()
+	environment.update(
+		{
+			"LILY_AGENT_OUT": str(output_dir),
+			"LILY_AGENT_BASE": str(base),
+			"LILY_AGENT_CLIENT": str(client_dir),
+			"LILY_AGENT_REPO": str(REPO_ROOT),
+		}
+	)
+	try:
+		result = subprocess.run(
+			command,
+			cwd=str(REPO_ROOT),
+			env=environment,
+			capture_output=True,
+			text=True,
+			timeout=args.timeout,
+		)
+	except FileNotFoundError:
+		fail(f"Drafting agent command not found: {args.agent_command}")
+	except subprocess.TimeoutExpired:
+		fail(f"Drafting agent timed out after {args.timeout} seconds")
+	(output_dir / "agent-stdout.log").write_text(result.stdout)
+	(output_dir / "agent-stderr.log").write_text(result.stderr)
+	if result.returncode != 0:
+		detail = result.stderr.strip() or result.stdout.strip()
+		fail(f"Drafting agent exited with {result.returncode}" + (f":\n{detail}" if detail else ""))
+	if docx_edit.sha256(base.read_bytes()) != base_hash:
+		fail("The drafting agent modified the base document")
+	if docx_edit.sha256(client_path.read_bytes()) != client_hash:
+		fail("The drafting agent modified the client record")
+	for path in (edits_path, candidate, edit_report, flags_path, summary_path, review_path):
+		if not path.is_file():
+			fail(f"Drafting agent did not produce {path.name}")
+
+	verified = output_dir / "verified-candidate.docx"
+	verified_report_path = output_dir / "verified-edit-report.json"
+	try:
+		verified_report = docx_edit.apply_edits(base, verified, edits_path)
+		verified_report_path.write_text(json.dumps(verified_report, indent=2) + "\n")
+	except (ValueError, KeyError, json.JSONDecodeError, zipfile.BadZipFile) as error:
+		fail(f"The final edit script did not verify: {error}")
+	candidate_hash = docx_edit.sha256(candidate.read_bytes())
+	if candidate_hash != verified_report["candidate_sha256"]:
+		fail("The reviewed candidate is not byte-identical to an independent application of its edit script")
+	try:
+		review = read_json(review_path)
+		flags = read_json(flags_path)
+	except json.JSONDecodeError as error:
+		fail(f"Agent review output is not valid JSON: {error}")
+	if review.get("lily_type") != "docx-agent-review" or review.get("version") != 1:
+		fail("review.json must be docx-agent-review version 1")
+	if review.get("candidate_sha256") != candidate_hash:
+		fail("The agent reviewed a different candidate hash")
+	if not isinstance(flags, list) or not all(isinstance(flag, dict) for flag in flags):
+		fail("flags.json must be an array of objects")
+	layout = render_pdf_pages(verified, output_dir / "verified-pages", args.dpi)
+	expected_pages = [Path(image).name for image in layout["images"]]
+	if review.get("reviewed_pages") != expected_pages:
+		fail("The agent's reviewed_pages does not cover every final page in order")
+	fidelity = docx_edit.check_fidelity(base, verified, verified_report_path)
+	if not fidelity["ok"]:
+		fail("The verified candidate failed formatting fidelity: " + "; ".join(fidelity["errors"]))
+	approvable = (
+		review.get("content_reviewed") is True
+		and review.get("formatting_reviewed") is True
+		and not any(flag.get("severity") in {"error", "gap"} for flag in flags)
+	)
+	result = {
+		"candidate": str(verified),
+		"edit_report": str(verified_report_path),
+		"review": str(review_path),
+		"flags": flags,
+		"summary": summary_path.read_text(),
+		"layout": layout,
+		"candidate_sha256": candidate_hash,
+		"approvable": approvable,
+		"agent": {
+			"command": args.agent_command,
+			"model": args.agent_model,
+			"prompt_sha256": docx_edit.sha256(prompt),
+		},
+	}
+	(output_dir / "draft-result.json").write_text(json.dumps(result, indent=2) + "\n")
+	print(json.dumps(result, indent=2))
 
 
 def resolve_render_binary() -> Path:
@@ -1683,6 +1858,40 @@ def build_parser() -> argparse.ArgumentParser:
 	docx_diff.add_argument("right")
 	docx_diff.add_argument("--json", action="store_true", help="Print JSON instead of a unified diff")
 	docx_diff.set_defaults(func=command_docx_diff)
+
+	docx_edit_command = docx_sub.add_parser(
+		"edit", help="Apply minimal text and paragraph edits to a copied DOCX"
+	)
+	docx_edit_command.add_argument("--base", required=True, help="Original template or document")
+	docx_edit_command.add_argument("--edits", required=True, help="docx-edit-script JSON")
+	docx_edit_command.add_argument("--output", required=True, help="Candidate .docx path")
+	docx_edit_command.add_argument("--report", required=True, help="Edit and fidelity report JSON")
+	docx_edit_command.set_defaults(func=command_docx_edit)
+
+	docx_fidelity = docx_sub.add_parser(
+		"fidelity", help="Verify that a candidate preserves the base document's formatting"
+	)
+	docx_fidelity.add_argument("--base", required=True, help="Original template or document")
+	docx_fidelity.add_argument("--candidate", required=True, help="Edited candidate .docx")
+	docx_fidelity.add_argument("--report", required=True, help="Report produced by docx edit")
+	docx_fidelity.set_defaults(func=command_docx_fidelity)
+
+	docx_draft_agent = docx_sub.add_parser(
+		"draft-agent", help="Draft and visually review a copied DOCX with an agent"
+	)
+	docx_draft_agent.add_argument("--base", required=True, help="Template or existing DOCX to copy")
+	docx_draft_agent.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
+	docx_draft_agent.add_argument("--output-dir", required=True, help="Candidate and review bundle directory")
+	docx_draft_agent.add_argument(
+		"--guidance", action="append", help="Written drafting guidance; repeat for multiple files"
+	)
+	docx_draft_agent.add_argument(
+		"--agent-command", default=os.environ.get("LILY_AGENT_COMMAND", "opencode")
+	)
+	docx_draft_agent.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
+	docx_draft_agent.add_argument("--timeout", type=int, default=1800)
+	docx_draft_agent.add_argument("--dpi", type=int, default=110)
+	docx_draft_agent.set_defaults(func=command_docx_draft_agent)
 
 	plan = subparsers.add_parser("plan", help="Validate and render document plans")
 	plan_sub = plan.add_subparsers(dest="plan_command", required=True)

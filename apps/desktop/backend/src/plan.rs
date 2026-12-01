@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Deterministic document plan renderer.
+#![allow(dead_code)]
+//! Legacy deterministic document plan renderer, retained for the CLI and tests.
 //!
 //! A plan is a JSON document of ordered blocks, inline content nodes, clauses,
 //! slots, and defined terms. This module resolves the plan against a client
