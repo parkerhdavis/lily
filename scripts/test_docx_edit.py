@@ -199,6 +199,32 @@ class DocxEditTests(unittest.TestCase):
 		self.assertEqual(1, len(report["deleted"]))
 		self.assertEqual(1, len(report["inserted"]))
 
+	def test_delete_can_select_an_empty_paragraph_before_a_unique_anchor(self) -> None:
+		make_docx(
+			self.base,
+			paragraph("First", "00000022")
+			+ paragraph("", "00000023")
+			+ paragraph("Following", "00000024"),
+		)
+		self.apply([
+			{
+				"id": "remove-layout-space",
+				"op": "delete_range",
+				"start": {"empty_before": "Following"},
+			},
+		])
+		paragraphs = docx_edit.parse_paragraphs(self.document_xml())
+		self.assertEqual(["First", "Following"], [p.text for p in paragraphs])
+		report = json.loads(self.report.read_text())
+		self.assertEqual([""], [entry["text"] for entry in report["deleted"]])
+
+	def test_empty_paragraph_selector_rejects_a_nonempty_predecessor(self) -> None:
+		make_docx(self.base, paragraph("First", "00000025") + paragraph("Following", "00000026"))
+		with self.assertRaisesRegex(ValueError, "requires an empty body paragraph"):
+			self.apply([
+				{"op": "delete_range", "start": {"empty_before": "Following"}},
+			])
+
 	def test_repeated_application_is_deterministic(self) -> None:
 		make_docx(self.base, paragraph("JOHN DOE", "00000030"))
 		edits = [{"op": "replace_text", "find": "JOHN DOE", "replace": "JESSIE", "expected": 1}]

@@ -34,7 +34,7 @@ Return only a JSON object, never Markdown or commentary. A drafting response has
 
 Allowed edit operations:
 - replace_text: find exact visible text and replace it. expected is an exact count in the original DOCX or "all". Optional within limits replacement to a paragraph, and parts limits the DOCX parts searched. Use this for names, facts, and paragraph revisions.
-- delete_range: start and optional end are objects with a unique anchor or para_id. It removes whole body paragraphs including both anchors.
+- delete_range: start and optional end are objects with a unique anchor or para_id. It removes whole body paragraphs including both anchors. For layout cleanup, empty_before with a unique following anchor selects one immediately preceding empty body paragraph.
 - insert_snippet: after is a unique body-paragraph selector and snippet is the absolute path of an approved DOCX supplied in the prompt. Optional snippet_start and snippet_end select part of it.
 
 Do not include XML in replacement text. Every find string must be copied verbatim from the supplied template, never invented from the client record. Use exact replacement counts from the original template. Replace client placeholders in headers and footers as well as the body. When clearing a sample signing date, witness name, notary name, or commission expiration, replace it with an empty string. Do not insert underscore runs; the template already contains its signing blanks and tab stops. Flag malformed or missing source material rather than improvising a correction.

@@ -238,10 +238,18 @@ def find_selector(paragraphs: list[Paragraph], selector: dict, label: str) -> Pa
 	candidates = [paragraph for paragraph in paragraphs if paragraph.direct_body]
 	if para_id := selector.get("para_id"):
 		matches = [p for p in candidates if p.para_id == str(para_id).upper()]
+	elif anchor := selector.get("empty_before"):
+		following = [p for p in candidates if anchor in p.text]
+		if len(following) != 1:
+			raise ValueError(f"{label} matched {len(following)} following body paragraphs; use a unique anchor")
+		index = candidates.index(following[0])
+		if index == 0 or candidates[index - 1].text.strip():
+			raise ValueError(f"{label} requires an empty body paragraph immediately before the anchor")
+		return candidates[index - 1]
 	elif anchor := selector.get("anchor"):
 		matches = [p for p in candidates if anchor in p.text]
 	else:
-		raise ValueError(f"{label} needs para_id or anchor")
+		raise ValueError(f"{label} needs para_id, anchor, or empty_before")
 	if len(matches) != 1:
 		raise ValueError(f"{label} matched {len(matches)} body paragraphs; use a unique anchor")
 	return matches[0]

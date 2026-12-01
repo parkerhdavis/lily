@@ -36,7 +36,7 @@ Write `edits.json` in the output directory:
 
 `replace_text` changes only Word text nodes and preserves the surrounding run and paragraph formatting. It can cross split runs. Set `expected` to the exact occurrence count in the original DOCX or `"all"`; a zero-match or unexpected count fails rather than passing silently. The editor applies longer replacements before shorter nested replacements. Use `within` when a replacement must be limited to one paragraph and `parts` to limit the DOCX parts it touches.
 
-`delete_range` removes whole body paragraphs, including both anchors. Omit `end` to remove one paragraph. `insert_snippet` inserts whole paragraphs from an approved DOCX after a unique body paragraph. `snippet_start` and `snippet_end` can select part of a snippet with the same selector shape. The tool rejects snippets carrying relationships, fields, drawings, notes, or section properties.
+`delete_range` removes whole body paragraphs, including both anchors. Omit `end` to remove one paragraph. For layout cleanup, `empty_before` with a unique following anchor selects one immediately preceding empty body paragraph. `insert_snippet` inserts whole paragraphs from an approved DOCX after a unique body paragraph. `snippet_start` and `snippet_end` can select part of a snippet with the same selector shape. The tool rejects snippets carrying relationships, fields, drawings, notes, or section properties.
 
 # Draft and Review Loop
 
