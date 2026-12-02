@@ -25,6 +25,7 @@ use crate::engagement;
 use crate::lily_file::LilyFile;
 use crate::pdf_questionnaire::{build_client_lily, preview_pdf_questionnaire};
 use crate::provenance::sha256_hex;
+use crate::sync::SyncPolicy;
 
 const DEFAULT_MODEL: &str = "deepseek-v4.1-flash:1017#low";
 const DRAFT_TIMEOUT: &str = "1800";
@@ -57,6 +58,14 @@ pub struct DraftPlan {
 pub struct DraftRequest {
 	pub template_rel_path: String,
 	pub filename: String,
+}
+
+/// The settings a drafting run needs from the app.
+#[derive(Debug, Clone, Default)]
+struct DraftSettings {
+	api_key: Option<String>,
+	agent_repo_dir: Option<String>,
+	agent_model: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -305,11 +314,15 @@ fn questionnaire_validation(folder: &Path) -> Option<String> {
 	None
 }
 
-/// Evaluate the file gate: a ready engagement, a validated questionnaire, and
-/// settled questionnaire answers.
-fn draft_gate(folder: &Path) -> DraftGate {
+/// Evaluate the file gate: settled Dropbox files, a ready engagement, a
+/// validated questionnaire, and settled questionnaire answers.
+fn draft_gate(folder: &Path, sync: &SyncPolicy) -> DraftGate {
 	let mut reasons = Vec::new();
 	let mut signing_date = String::new();
+	let sync_check = sync.check(folder);
+	if !sync_check.ready {
+		reasons.push(sync_check.message);
+	}
 	match engagement::load_engagement(folder) {
 		Ok(record) => {
 			let readiness = engagement::readiness(record.as_ref());
@@ -343,8 +356,12 @@ fn draft_gate(folder: &Path) -> DraftGate {
 }
 
 /// Build the structured plan from the client record the questionnaire produced.
-fn build_draft_plan(folder: &Path, lily: &LilyFile) -> Result<DraftPlan, String> {
-	let gate = draft_gate(folder);
+fn build_draft_plan(
+	folder: &Path,
+	lily: &LilyFile,
+	sync: &SyncPolicy,
+) -> Result<DraftPlan, String> {
+	let gate = draft_gate(folder, sync);
 	let drafts = folder.join(DRAFTS_DIR);
 	let mut planned = Vec::new();
 	for requirement in &lily.required_documents {
@@ -400,7 +417,7 @@ pub fn plan_client_documents(
 	}
 	let preview = preview_pdf_questionnaire(questionnaire.to_string_lossy().to_string())?;
 	let lily = build_client_lily(&preview, QUESTIONNAIRE_PDF);
-	build_draft_plan(&folder, &lily)
+	build_draft_plan(&folder, &lily, &SyncPolicy::from_env())
 }
 
 fn drafts_directory(folder: &Path) -> Result<PathBuf, String> {
@@ -425,23 +442,47 @@ pub fn draft_client_documents(
 		working_dir,
 		templates_dir,
 		documents,
-		api_key,
-		agent_repo_dir,
-		agent_model,
+		DraftSettings {
+			api_key,
+			agent_repo_dir,
+			agent_model,
+		},
 		|progress| {
 			let _ = app.emit("draft-progress", progress);
 		},
 	)
 }
 
-/// The drafting loop, with progress reported through the caller.
+/// The drafting loop, with the configured Dropbox policy and the caller's
+/// progress reporting.
 fn run_drafts<F>(
 	working_dir: String,
 	templates_dir: String,
 	documents: Vec<DraftRequest>,
-	api_key: Option<String>,
-	agent_repo_dir: Option<String>,
-	agent_model: Option<String>,
+	settings: DraftSettings,
+	announce: F,
+) -> Result<Vec<DraftOutcome>, String>
+where
+	F: FnMut(DraftProgress),
+{
+	run_drafts_with(
+		working_dir,
+		templates_dir,
+		documents,
+		settings,
+		&SyncPolicy::from_env(),
+		announce,
+	)
+}
+
+/// The drafting loop, with the Dropbox policy and progress injection the
+/// caller supplies.
+fn run_drafts_with<F>(
+	working_dir: String,
+	templates_dir: String,
+	documents: Vec<DraftRequest>,
+	settings: DraftSettings,
+	sync: &SyncPolicy,
 	mut announce: F,
 ) -> Result<Vec<DraftOutcome>, String>
 where
@@ -456,7 +497,7 @@ where
 	}
 	// The runner is independently invokable, so it re-checks the gate rather
 	// than trusting the screen that called it.
-	let gate = draft_gate(&folder);
+	let gate = draft_gate(&folder, sync);
 	if !gate.ready {
 		return Err(format!("Drafting is held at the file gate.\n{}", gate.gate));
 	}
@@ -467,7 +508,7 @@ where
 	if !templates.is_dir() {
 		return Err(format!("Template library not found: {}", templates_dir));
 	}
-	let repository = repository(agent_repo_dir)?;
+	let repository = repository(settings.agent_repo_dir.clone())?;
 	let drafts = drafts_directory(&folder)?;
 	let job_root = repository
 		.join(".tmp")
@@ -547,14 +588,19 @@ where
 			.arg("ollama")
 			.arg("--agent-model")
 			.arg(
-				agent_model
+				settings
+					.agent_model
 					.as_deref()
 					.filter(|value| !value.trim().is_empty())
 					.unwrap_or(DEFAULT_MODEL),
 			)
 			.arg("--timeout")
 			.arg(DRAFT_TIMEOUT);
-		if let Some(key) = api_key.as_deref().filter(|value| !value.trim().is_empty()) {
+		if let Some(key) = settings
+			.api_key
+			.as_deref()
+			.filter(|value| !value.trim().is_empty())
+		{
 			command.env("OLLAMA_API_KEY", key);
 		}
 		let output = command.output();
@@ -831,6 +877,17 @@ mod tests {
 		fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
 	}
 
+	/// A policy whose root is nowhere near a test folder, so no Dropbox call is
+	/// made unless a test supplies its own.
+	fn no_dropbox() -> SyncPolicy {
+		SyncPolicy::new("/lily-no-dropbox-root", "lily-no-dropbox-cli")
+	}
+
+	/// A policy that reports Dropbox's answer for a folder without a process.
+	fn dropbox_policy(root: &Path, status: &str, folder: &Path) -> SyncPolicy {
+		SyncPolicy::holding(root, status, folder)
+	}
+
 	#[test]
 	fn review_names_keep_the_draft_name_and_mark_the_copy() {
 		assert_eq!(
@@ -870,16 +927,38 @@ mod tests {
 		fs::create_dir_all(&client).unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(plan.gate.contains("Engagement.json"), "{}", plan.gate);
 
 		ready_engagement(&client, "2026-12-02");
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 		assert_eq!("2026-12-02", plan.signing_date);
 		assert!(plan.gate.is_empty());
 		assert!(!plan.documents[0].review_filed);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn planning_holds_a_dropbox_backed_folder_until_it_is_up_to_date() {
+		let root = temp_root("plan-dropbox");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		validated_questionnaire(&client);
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		let syncing = dropbox_policy(&root, "syncing", &client);
+		let plan = build_draft_plan(&client, &lily, &syncing).unwrap();
+		assert!(!plan.ready);
+		assert!(plan.gate.contains("Dropbox reports \"syncing\""), "{}", plan.gate);
+		assert!(plan.gate.contains("up to date"), "{}", plan.gate);
+
+		let ready = dropbox_policy(&root, "up to date", &client);
+		let plan = build_draft_plan(&client, &lily, &ready).unwrap();
+		assert!(plan.ready, "{}", plan.gate);
 		let _ = fs::remove_dir_all(&root);
 	}
 
@@ -898,7 +977,7 @@ mod tests {
 		write_receipt(&client, true);
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(plan.gate.contains("household.trust_name"), "{}", plan.gate);
 
@@ -910,7 +989,7 @@ mod tests {
 		)
 		.unwrap();
 		write_receipt(&client, true);
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 		let _ = fs::remove_dir_all(&root);
 	}
@@ -925,13 +1004,13 @@ mod tests {
 		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(plan.gate.contains(QUESTIONNAIRE_VALIDATION), "{}", plan.gate);
 		assert!(plan.gate.contains("rebuild"), "{}", plan.gate);
 
 		write_receipt(&client, true);
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 		let _ = fs::remove_dir_all(&root);
 	}
@@ -950,7 +1029,7 @@ mod tests {
 		.unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(plan.gate.contains("did not validate"), "{}", plan.gate);
 		assert!(plan.gate.contains("expected \"Alice\""), "{}", plan.gate);
@@ -967,7 +1046,7 @@ mod tests {
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
 		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[],"values":{"a":1}}"#).unwrap();
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(
 			plan.gate.contains("Questionnaire Answers.json changed"),
@@ -987,7 +1066,7 @@ mod tests {
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
 		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 rebuilt").unwrap();
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(
 			plan.gate.contains("Questionnaire.pdf changed"),
@@ -1006,7 +1085,7 @@ mod tests {
 		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 legacy").unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 		assert!(plan.gate.is_empty());
 		let _ = fs::remove_dir_all(&root);
@@ -1022,7 +1101,7 @@ mod tests {
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
 		// Neither answers nor a receipt is the legacy shape, so it is ready.
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 
 		fs::write(
@@ -1030,7 +1109,7 @@ mod tests {
 			r#"{"ok":true,"page_count":13,"mismatches":[],"answers_sha256":null,"questionnaire_sha256":null}"#,
 		)
 		.unwrap();
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(
 			plan.gate.contains("Questionnaire Answers.json is missing"),
@@ -1040,7 +1119,7 @@ mod tests {
 		assert!(plan.gate.contains("rebuild"), "{}", plan.gate);
 
 		fs::remove_file(client.join(QUESTIONNAIRE_VALIDATION)).unwrap();
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 		let _ = fs::remove_dir_all(&root);
 	}
@@ -1060,7 +1139,7 @@ mod tests {
 		.unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		let plan = build_draft_plan(&client, &lily).unwrap();
+		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready);
 		assert!(plan.documents[0].review_filed);
 		let _ = fs::remove_dir_all(&root);
@@ -1094,16 +1173,18 @@ out.mkdir(parents=True, exist_ok=True)
 		);
 
 		let progress = std::cell::RefCell::new(Vec::new());
-		let outcomes = run_drafts(
+		let outcomes = run_drafts_with(
 			client.to_string_lossy().to_string(),
 			templates.to_string_lossy().to_string(),
 			vec![DraftRequest {
 				template_rel_path: "Will Template.docx".to_string(),
 				filename: "Will - Client.docx".to_string(),
 			}],
-			None,
-			Some(repository.to_string_lossy().to_string()),
-			None,
+			DraftSettings {
+				agent_repo_dir: Some(repository.to_string_lossy().to_string()),
+				..Default::default()
+			},
+			&no_dropbox(),
 			|update| progress.borrow_mut().push(update.state),
 		)
 		.unwrap();
@@ -1153,16 +1234,18 @@ out.mkdir(parents=True, exist_ok=True)
 		ready_engagement(&client, "2026-12-02");
 		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
 
-		let outcomes = run_drafts(
+		let outcomes = run_drafts_with(
 			client.to_string_lossy().to_string(),
 			templates.to_string_lossy().to_string(),
 			vec![DraftRequest {
 				template_rel_path: "Missing Template.docx".to_string(),
 				filename: "Will - Client.docx".to_string(),
 			}],
-			None,
-			Some(repository.to_string_lossy().to_string()),
-			None,
+			DraftSettings {
+				agent_repo_dir: Some(repository.to_string_lossy().to_string()),
+				..Default::default()
+			},
+			&no_dropbox(),
 			|_| {},
 		)
 		.unwrap();
@@ -1204,16 +1287,18 @@ out.mkdir(parents=True, exist_ok=True)
 		)
 		.unwrap();
 
-		let outcomes = run_drafts(
+		let outcomes = run_drafts_with(
 			client.to_string_lossy().to_string(),
 			templates.to_string_lossy().to_string(),
 			vec![DraftRequest {
 				template_rel_path: "Will Template.docx".to_string(),
 				filename: "Will - Client.docx".to_string(),
 			}],
-			None,
-			Some(repository.to_string_lossy().to_string()),
-			None,
+			DraftSettings {
+				agent_repo_dir: Some(repository.to_string_lossy().to_string()),
+				..Default::default()
+			},
+			&no_dropbox(),
 			|_| {},
 		)
 		.unwrap();
@@ -1240,22 +1325,59 @@ out.mkdir(parents=True, exist_ok=True)
 		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
 		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
 
-		let error = run_drafts(
+		let error = run_drafts_with(
 			client.to_string_lossy().to_string(),
 			templates.to_string_lossy().to_string(),
 			vec![DraftRequest {
 				template_rel_path: "Will Template.docx".to_string(),
 				filename: "Will - Client.docx".to_string(),
 			}],
-			None,
-			Some(repository.to_string_lossy().to_string()),
-			None,
+			DraftSettings {
+				agent_repo_dir: Some(repository.to_string_lossy().to_string()),
+				..Default::default()
+			},
+			&no_dropbox(),
 			|_| {},
 		)
 		.unwrap_err();
 
 		assert!(error.contains("file gate"), "{}", error);
 		assert!(!client.join(DRAFTS_DIR).join(REVIEW_NOTES).exists());
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn the_runner_refuses_a_dropbox_folder_that_is_not_up_to_date() {
+		let root = temp_root("runner-dropbox");
+		let client = root.join("client");
+		let templates = root.join("templates");
+		let repository = root.join("repo");
+		fs::create_dir_all(&client).unwrap();
+		fs::create_dir_all(&templates).unwrap();
+		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
+		let syncing = dropbox_policy(&root, "syncing", &client);
+
+		let error = run_drafts_with(
+			client.to_string_lossy().to_string(),
+			templates.to_string_lossy().to_string(),
+			vec![DraftRequest {
+				template_rel_path: "Will Template.docx".to_string(),
+				filename: "Will - Client.docx".to_string(),
+			}],
+			DraftSettings {
+				agent_repo_dir: Some(repository.to_string_lossy().to_string()),
+				..Default::default()
+			},
+			&syncing,
+			|_| {},
+		)
+		.unwrap_err();
+
+		assert!(error.contains("file gate"), "{}", error);
+		assert!(error.contains("Dropbox reports \"syncing\""), "{}", error);
+		assert!(!client.join(DRAFTS_DIR).exists());
 		let _ = fs::remove_dir_all(&root);
 	}
 
@@ -1272,16 +1394,18 @@ out.mkdir(parents=True, exist_ok=True)
 		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
 		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
 
-		let error = run_drafts(
+		let error = run_drafts_with(
 			client.to_string_lossy().to_string(),
 			templates.to_string_lossy().to_string(),
 			vec![DraftRequest {
 				template_rel_path: "Will Template.docx".to_string(),
 				filename: "Will - Client.docx".to_string(),
 			}],
-			None,
-			Some(repository.to_string_lossy().to_string()),
-			None,
+			DraftSettings {
+				agent_repo_dir: Some(repository.to_string_lossy().to_string()),
+				..Default::default()
+			},
+			&no_dropbox(),
 			|_| {},
 		)
 		.unwrap_err();

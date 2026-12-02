@@ -16,6 +16,7 @@ mod plan;
 mod provenance;
 mod questionnaire;
 mod settings;
+mod sync;
 mod tidy;
 
 use actions::{draft_client_documents, plan_client_documents};

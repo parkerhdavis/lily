@@ -11,6 +11,7 @@ plan, clause, render, and audit commands remain available for the old engine.
 Usage:
 	scripts/lily client show <client-dir>
 	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir>
+	scripts/lily client draft --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily template inspect <template.docx>
 	scripts/lily template schema <templates-dir> <relative-path>
 	scripts/lily docx text <document.docx>
@@ -274,6 +275,20 @@ def command_client_advance(args) -> None:
 	import client_workflow
 
 	result = client_workflow.advance(
+		Path(args.client_dir).expanduser(),
+		Path(args.templates_dir).expanduser(),
+		agent_model=args.agent_model,
+		timeout=args.timeout,
+	)
+	print(json.dumps(result, indent=2))
+	if result.get("status") not in {"ready_to_draft", "complete"}:
+		raise SystemExit(1)
+
+
+def command_client_draft(args) -> None:
+	import client_workflow
+
+	result = client_workflow.draft(
 		Path(args.client_dir).expanduser(),
 		Path(args.templates_dir).expanduser(),
 		agent_model=args.agent_model,
@@ -1961,13 +1976,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 	client_advance = client_sub.add_parser(
 		"advance",
-		help="Run the folder's whole workflow as far as its files allow",
+		help="Prepare a client folder and plan its documents without drafting",
 	)
 	client_advance.add_argument("--client-dir", required=True, help="The client folder")
 	client_advance.add_argument("--templates-dir", required=True, help="The template library")
 	client_advance.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	client_advance.add_argument("--timeout", type=int, default=1800)
 	client_advance.set_defaults(func=command_client_advance)
+
+	client_draft = client_sub.add_parser(
+		"draft",
+		help="Prepare a client folder, then deliberately draft its ready documents",
+	)
+	client_draft.add_argument("--client-dir", required=True, help="The client folder")
+	client_draft.add_argument("--templates-dir", required=True, help="The template library")
+	client_draft.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
+	client_draft.add_argument("--timeout", type=int, default=1800)
+	client_draft.set_defaults(func=command_client_draft)
 
 	template = subparsers.add_parser("template", help="Inspect templates and template schemas")
 	template_sub = template.add_subparsers(dest="template_command", required=True)

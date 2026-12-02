@@ -7,7 +7,7 @@
 //! the command line share behavior, including the answers file the attorney
 //! edits before a rebuild.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
@@ -15,6 +15,7 @@ use serde_json::Value;
 use tauri::command;
 
 use crate::docx_agent::repository;
+use crate::sync::SyncPolicy;
 
 const ANSWERS_FILE: &str = "Questionnaire Answers.json";
 
@@ -79,7 +80,11 @@ fn run_questionnaire_cli(
     agent_repo_dir: Option<String>,
     agent_model: Option<String>,
     api_key: Option<String>,
+    sync: &SyncPolicy,
 ) -> Result<ConversionOutcome, String> {
+    if let Some(message) = sync.blocking_message(Path::new(working_dir)) {
+        return Err(message);
+    }
     let repository = repository(agent_repo_dir)?;
     let mut command = Command::new(repository.join("scripts/lily"));
     command
@@ -135,6 +140,7 @@ pub fn convert_client_questionnaire(
         agent_repo_dir,
         agent_model,
         api_key,
+        &SyncPolicy::from_env(),
     )
 }
 
@@ -152,6 +158,7 @@ pub fn rebuild_client_questionnaire(
         agent_repo_dir,
         None,
         None,
+        &SyncPolicy::from_env(),
     )
 }
 
@@ -206,5 +213,49 @@ mod tests {
         assert!(outcome.review.is_empty());
         assert!(outcome.mismatches.is_empty());
         assert_eq!(0, outcome.page_count);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropbox_folder_that_is_not_up_to_date_never_runs_the_converter() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "lily-questionnaire-sync-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let client = root.join("client");
+        let repository = root.join("repo");
+        fs::create_dir_all(&client).unwrap();
+        fs::create_dir_all(repository.join("scripts")).unwrap();
+        let marker = root.join("converter-ran");
+        let cli_script = repository.join("scripts/lily");
+        fs::write(
+            &cli_script,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nprintf '{{\"status\":\"converted\",\"ok\":true}}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cli_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let policy = SyncPolicy::holding(&root, "syncing", &client);
+
+        let error = run_questionnaire_cli(
+            "convert",
+            client.to_string_lossy().as_ref(),
+            root.to_string_lossy().as_ref(),
+            Some(repository.to_string_lossy().to_string()),
+            None,
+            None,
+            &policy,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("Dropbox reports \"syncing\""), "{}", error);
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

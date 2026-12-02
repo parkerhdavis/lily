@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import ActionNav from "@/components/ActionNav";
 import SectionHeading from "@/components/ui/SectionHeading";
 import { useActionStore } from "@/stores/actionStore";
@@ -64,7 +64,6 @@ export default function DraftAction() {
 	const [progress, setProgress] = useState<Record<string, DraftProgress>>({});
 	const [outcomes, setOutcomes] = useState<DraftOutcome[] | null>(null);
 	const [apiKey, setApiKey] = useState(settings.ollama_api_key ?? "");
-	const autoStarted = useRef<string | null>(null);
 
 	// Settings load asynchronously, so seed the field once they arrive.
 	useEffect(() => {
@@ -224,24 +223,8 @@ export default function DraftAction() {
 		],
 	);
 
-	// A ready folder drafts every document that has not been filed yet. The key
-	// remembers what this screen already started, so a reload cannot start it
-	// twice and a failed row waits for a person.
-	useEffect(() => {
-		if (!folder || running) return;
-		if (!plan) return;
-		if (planFolder !== folder) return;
-		if (!plan.ready) return;
-		const ready = plan.documents.filter(
-			(document) => document.draft_ready && !document.review_filed,
-		);
-		if (ready.length === 0) return;
-		const key = `${folder}|${plan.signing_date}`;
-		if (autoStarted.current === key) return;
-		autoStarted.current = key;
-		void runDocuments(ready);
-	}, [folder, plan, planFolder, running, runDocuments]);
-
+	// A ready folder waits for the attorney: the plan lists every document, and
+	// only the Draft button starts a run.
 	const run = () => {
 		if (!plan) return;
 		const documents = plan.documents.filter(
@@ -300,9 +283,8 @@ export default function DraftAction() {
 				<header className="flex flex-col gap-2">
 					<h1 className="text-2xl font-semibold">Draft documents</h1>
 					<p className="text-sm text-base-content/70">
-						Lily drafts each document the questionnaire calls for from its
-						template, reviews every page, and files a review copy in the drafts
-						stage.
+						Lily drafts each selected document from its template, reviews every
+						page, and files a review copy in the drafts stage.
 					</p>
 				</header>
 

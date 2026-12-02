@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 import client_workflow
+import dropbox_sync
 import lily_cli
 import ollama_agent
 import questionnaire_agent
@@ -168,6 +169,7 @@ class AdvanceTests(unittest.TestCase):
 		for name in ("Will Template.docx", "GPOA Template.docx", "HIPAA Template.docx"):
 			(self.templates / name).write_bytes(b"template")
 		self.run_root = self.root / "run"
+		self.outside_root = self.root / "No Dropbox"
 
 	def tearDown(self) -> None:
 		self.temporary.cleanup()
@@ -189,7 +191,27 @@ class AdvanceTests(unittest.TestCase):
 			)
 		)
 
-	def draft(self, requirements: list, **kwargs) -> dict:
+	def fake_dropbox(
+		self,
+		output: str = "",
+		*,
+		name: str = "fake-dropbox",
+		returncode: int = 0,
+		stderr: str = "",
+	) -> Path:
+		script = self.root / name
+		body = "#!/bin/sh\n"
+		if output:
+			body += f"printf '%s\\n' {json.dumps(output)}\n"
+		if stderr:
+			body += f"printf '%s\\n' {json.dumps(stderr)} >&2\n"
+		body += f"exit {returncode}\n"
+		script.write_text(body)
+		script.chmod(0o755)
+		return script
+
+	def _run_workflow(self, requirements: list, *, start_drafting: bool, **kwargs) -> dict:
+		kwargs.setdefault("sync_root", self.outside_root)
 		commands = kwargs.pop("commands", [])
 		runner = kwargs.pop("runner", draft_runner(commands))
 		patches = [
@@ -206,9 +228,16 @@ class AdvanceTests(unittest.TestCase):
 		with contextlib.ExitStack() as stack:
 			for item in patches:
 				stack.enter_context(item)
-			return client_workflow.advance(
+			run = client_workflow.draft if start_drafting else client_workflow.advance
+			return run(
 				self.client, self.templates, run_root=self.run_root, **kwargs
 			)
+
+	def advance(self, requirements: list, **kwargs) -> dict:
+		return self._run_workflow(requirements, start_drafting=False, **kwargs)
+
+	def draft(self, requirements: list, **kwargs) -> dict:
+		return self._run_workflow(requirements, start_drafting=True, **kwargs)
 
 	def test_a_folder_without_answers_converts_the_old_form(self) -> None:
 		self.ready_engagement()
@@ -229,7 +258,7 @@ class AdvanceTests(unittest.TestCase):
 			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([])),
 		):
 			result = client_workflow.advance(
-				self.client, self.templates, run_root=self.run_root, agent_model="test-model"
+				self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, agent_model="test-model"
 			)
 
 		self.assertEqual("complete", result["status"])
@@ -259,15 +288,19 @@ class AdvanceTests(unittest.TestCase):
 			patch.object(client_workflow, "run_draft_command", side_effect=draft_runner(commands)),
 		):
 			result = client_workflow.advance(
-				self.client, self.templates, run_root=self.run_root, converter=converter
+				self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, converter=converter
 			)
 
 		self.assertEqual(before, answers.read_bytes())
 		self.assertEqual(["build", "validate", "report"], [call[0] for call in converter.calls])
-		self.assertEqual("drafted", result["status"])
+		self.assertEqual("ready_to_draft", result["status"])
+		self.assertTrue(result["ok"])
+		self.assertEqual("ready", result["stage"])
 		self.assertTrue((self.client / "Questionnaire.pdf").is_file())
 		self.assertTrue((self.client / questionnaire_agent.VALIDATION_FILE).is_file())
-		self.assertEqual(1, len(commands))
+		self.assertEqual([], commands)
+		self.assertEqual(["ready"], [row["status"] for row in result["documents"]])
+		self.assertFalse((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").exists())
 
 	def test_a_validation_failure_stops_before_the_engagement(self) -> None:
 		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
@@ -289,7 +322,7 @@ class AdvanceTests(unittest.TestCase):
 			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([WILL])),
 		):
 			result = client_workflow.advance(
-				self.client, self.templates, run_root=self.run_root, converter=converter
+				self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, converter=converter
 			)
 
 		self.assertEqual("needs_review", result["status"])
@@ -320,7 +353,7 @@ class AdvanceTests(unittest.TestCase):
 			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([WILL])),
 		):
 			result = client_workflow.advance(
-				self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+				self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, converter=FakeConverter()
 			)
 
 		self.assertEqual("needs_review", result["status"])
@@ -339,7 +372,7 @@ class AdvanceTests(unittest.TestCase):
 			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([WILL])),
 		):
 			result = client_workflow.advance(
-				self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+				self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, converter=FakeConverter()
 			)
 
 		self.assertEqual("needs_review", result["status"])
@@ -428,7 +461,41 @@ class AdvanceTests(unittest.TestCase):
 		self.assertIn("Status: Drafted", notes)
 		self.assertIn("1 drafted, 1 failed", notes)
 
-	def test_repeat_advance_is_idempotent(self) -> None:
+	def test_advance_prepares_the_plan_and_never_drafts(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		drafts = self.client / "2 - Drafts"
+		drafts.mkdir()
+		filed = drafts / "HIPAA - Alice Example (review).docx"
+		filed.write_bytes(b"filed earlier")
+		commands: list = []
+
+		with patch.object(
+			client_workflow,
+			"run_draft_command",
+			side_effect=AssertionError("advance must never draft"),
+		):
+			result = self.advance(
+				[WILL, GPOA, HIPAA], commands=commands, converter=FakeConverter()
+			)
+
+		self.assertEqual("ready_to_draft", result["status"])
+		self.assertTrue(result["ok"])
+		self.assertEqual("ready", result["stage"])
+		self.assertIn("client draft", result["message"])
+		rows = {row["id"]: row for row in result["documents"]}
+		self.assertEqual("ready", rows["doc-will"]["status"])
+		self.assertEqual("ready", rows["doc-gpoa"]["status"])
+		self.assertEqual("filed", rows["doc-hipaa"]["status"])
+		self.assertFalse((drafts / "Will - Alice Example (review).docx").exists())
+		self.assertFalse((drafts / "GPOA Template (review).docx").exists())
+		self.assertFalse((drafts / client_workflow.REVIEW_NOTES).exists())
+		self.assertEqual(b"filed earlier", filed.read_bytes())
+		self.assertEqual([], commands)
+		for stage in client_workflow.STAGE_DIRS:
+			self.assertTrue((self.client / stage).is_dir(), stage)
+
+	def test_repeat_draft_is_idempotent(self) -> None:
 		self.ready_engagement()
 		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
 		first = self.draft([WILL, GPOA], converter=FakeConverter())
@@ -452,6 +519,194 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual(notes_before, Path(first["review_notes"]).read_bytes())
 		self.assertTrue(all(row["status"] == "filed" for row in second["documents"]))
 
+	def test_a_later_draft_retries_a_failed_row_without_touching_a_filed_one(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		first_commands: list = []
+		first = self.draft(
+			[WILL, GPOA],
+			commands=first_commands,
+			runner=draft_runner(first_commands, fail_stems={"Will Template"}),
+			converter=FakeConverter(),
+		)
+		self.assertEqual("failed", first["status"])
+		filed = self.client / "2 - Drafts" / "GPOA Template (review).docx"
+		self.assertTrue(filed.is_file())
+		filed_before = filed.read_bytes()
+
+		second_commands: list = []
+		second = self.draft(
+			[WILL, GPOA],
+			commands=second_commands,
+			runner=draft_runner(second_commands),
+			converter=FakeConverter(),
+		)
+		self.assertEqual("drafted", second["status"])
+		self.assertEqual(
+			["Will Template.docx"],
+			[Path(command[command.index("--base") + 1]).name for command in second_commands],
+		)
+		self.assertEqual(filed_before, filed.read_bytes())
+		rows = {row["id"]: row for row in second["documents"]}
+		self.assertEqual("drafted", rows["doc-will"]["status"])
+		self.assertEqual("filed", rows["doc-gpoa"]["status"])
+
+	def test_a_folder_outside_dropbox_never_runs_the_cli(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+
+		with patch.object(
+			client_workflow.dropbox_sync,
+			"_run_filestatus",
+			side_effect=AssertionError("a folder outside Dropbox must not run the CLI"),
+		):
+			check = dropbox_sync.check(self.client, root=self.root / "Elsewhere")
+			self.assertFalse(check["applies"])
+			self.assertTrue(check["ready"])
+			result = self.advance([], converter=FakeConverter())
+
+		self.assertEqual("complete", result["status"])
+		self.assertTrue(result["ok"])
+
+	def test_up_to_date_is_the_only_release_and_the_run_continues(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		cli = self.fake_dropbox("/client: Up-to-Date")
+
+		check = dropbox_sync.check(self.client, root=self.root, cli=str(cli))
+		self.assertTrue(check["applies"])
+		self.assertTrue(check["ready"], check["message"])
+		self.assertEqual("Up-to-Date", check["status"])
+
+		result = self.advance(
+			[WILL], sync_root=self.root, sync_cli=str(cli), converter=FakeConverter()
+		)
+		self.assertEqual("ready_to_draft", result["status"])
+		self.assertTrue(result["ok"])
+		self.assertEqual("ready", result["documents"][0]["status"])
+
+	def test_every_non_ready_answer_holds_before_any_client_mutation(self) -> None:
+		self.ready_engagement()
+		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers.write_text(json.dumps(ANSWERS) + "\n")
+		answers_before = answers.read_bytes()
+		cases = [
+			("syncing", "/client: syncing", "syncing"),
+			("uploading", "/client: uploading", "uploading"),
+			("downloading", "/client: downloading", "downloading"),
+			("connecting", "/client: connecting", "connecting"),
+			("paused", "/client: paused", "paused"),
+			("error", "/client: error", "error"),
+			("missing in Dropbox", "/client: File doesn't exist", "File doesn't exist"),
+		]
+		for label, output, expected in cases:
+			with self.subTest(label=label):
+				cli = self.fake_dropbox(output, name=f"fake-dropbox-{label.replace(' ', '-')}")
+				result = self.advance(
+					[WILL],
+					sync_root=self.root,
+					sync_cli=str(cli),
+					converter=FakeConverter(),
+				)
+				self.assertEqual("needs_review", result["status"])
+				self.assertFalse(result["ok"])
+				self.assertEqual("sync", result["stage"])
+				self.assertIn(expected, result["message"])
+				self.assertIn("up to date", result["message"])
+				self.assertEqual(answers_before, answers.read_bytes())
+				for stage in ("0 - Information", "2 - Drafts", "3 - Signed"):
+					self.assertFalse((self.client / stage).exists(), stage)
+				self.assertEqual(
+					["Engagement.json"],
+					[path.name for path in (self.client / "1 - Engagement").iterdir()],
+				)
+				self.assertFalse((self.client / questionnaire_agent.OUTPUT_PDF).exists())
+
+	def test_a_failed_or_unreadable_or_missing_cli_holds_the_folder(self) -> None:
+		self.ready_engagement()
+		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers.write_text(json.dumps(ANSWERS) + "\n")
+		answers_before = answers.read_bytes()
+
+		failed = self.fake_dropbox(
+			name="fake-dropbox-failed",
+			returncode=1,
+			stderr="Dropbox is not running",
+		)
+		unreadable = self.fake_dropbox(
+			"not a filestatus answer", name="fake-dropbox-unreadable"
+		)
+		missing = self.root / "no-such-dropbox"
+
+		cases = [
+			("failed", failed, "Dropbox is not running"),
+			("unreadable", unreadable, "no readable status"),
+			("missing", missing, "could not be run"),
+		]
+		for label, cli, expected in cases:
+			with self.subTest(label=label):
+				result = self.advance(
+					[WILL],
+					sync_root=self.root,
+					sync_cli=str(cli),
+					converter=FakeConverter(),
+				)
+				self.assertEqual("needs_review", result["status"])
+				self.assertEqual("sync", result["stage"])
+				self.assertIn(expected, result["message"])
+				self.assertEqual(answers_before, answers.read_bytes())
+				for stage in ("0 - Information", "2 - Drafts", "3 - Signed"):
+					self.assertFalse((self.client / stage).exists(), stage)
+				self.assertEqual(
+					["Engagement.json"],
+					[path.name for path in (self.client / "1 - Engagement").iterdir()],
+				)
+
+		missing_folder = self.root / "Not Created"
+		check = dropbox_sync.check(
+			missing_folder, root=self.root, cli=str(self.fake_dropbox(": up to date"))
+		)
+		self.assertFalse(check["ready"])
+		self.assertIn("does not exist", check["message"])
+
+	def test_draft_is_required_and_rechecks_dropbox_before_drafting(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		ready_cli = self.fake_dropbox("/client: up to date", name="fake-dropbox-ready")
+		commands: list = []
+
+		prepared = self.advance(
+			[WILL], sync_root=self.root, sync_cli=str(ready_cli), converter=FakeConverter()
+		)
+		self.assertEqual("ready_to_draft", prepared["status"])
+		self.assertEqual([], commands)
+		self.assertFalse((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").exists())
+
+		syncing_cli = self.fake_dropbox("/client: syncing", name="fake-dropbox-syncing")
+		held = self.draft(
+			[WILL],
+			sync_root=self.root,
+			sync_cli=str(syncing_cli),
+			commands=commands,
+			converter=FakeConverter(),
+		)
+		self.assertEqual("needs_review", held["status"])
+		self.assertEqual("sync", held["stage"])
+		self.assertIn("syncing", held["message"])
+		self.assertEqual([], commands)
+		self.assertFalse((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").exists())
+
+		drafted = self.draft(
+			[WILL],
+			sync_root=self.root,
+			sync_cli=str(ready_cli),
+			commands=commands,
+			converter=FakeConverter(),
+		)
+		self.assertEqual("drafted", drafted["status"])
+		self.assertEqual(1, len(commands))
+		self.assertTrue((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").is_file())
+
 	def test_old_stage_names_are_renamed_in_place(self) -> None:
 		(self.client / "0 - Source Files").mkdir()
 		(self.client / "0 - Source Files" / "Old Notes.md").write_text("client material")
@@ -459,7 +714,7 @@ class AdvanceTests(unittest.TestCase):
 		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
 
 		result = client_workflow.advance(
-			self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+			self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, converter=FakeConverter()
 		)
 
 		self.assertEqual("needs_review", result["status"])
@@ -475,7 +730,9 @@ class AdvanceTests(unittest.TestCase):
 		(self.client / "1 - Drafts").mkdir()
 		(self.client / "2 - Drafts").mkdir()
 
-		result = client_workflow.advance(self.client, self.templates, run_root=self.run_root)
+		result = client_workflow.advance(
+			self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root
+		)
 
 		self.assertEqual("needs_review", result["status"])
 		self.assertFalse(result["ok"])
@@ -499,7 +756,7 @@ class AdvanceTests(unittest.TestCase):
 
 		with patch.object(client_workflow, "import_questionnaire_record", side_effect=fail_import):
 			result = client_workflow.advance(
-				self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+				self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, converter=FakeConverter()
 			)
 
 		self.assertEqual("failed", result["status"])
@@ -527,6 +784,57 @@ class ClientAdvanceCliTests(unittest.TestCase):
 		self.assertNotEqual(0, context.exception.code)
 		self.assertEqual("needs_review", json.loads(stdout.getvalue())["status"])
 		advance.assert_called_once()
+
+	def test_ready_to_draft_is_a_successful_advance(self) -> None:
+		parsed = lily_cli.build_parser().parse_args(
+			["client", "advance", "--client-dir", "c", "--templates-dir", "t"]
+		)
+		result = {"status": "ready_to_draft", "ok": True, "message": "ready"}
+		stdout = io.StringIO()
+		with (
+			patch.object(client_workflow, "advance", return_value=result),
+			contextlib.redirect_stdout(stdout),
+		):
+			lily_cli.command_client_advance(parsed)
+		self.assertEqual("ready_to_draft", json.loads(stdout.getvalue())["status"])
+
+
+class ClientDraftCliTests(unittest.TestCase):
+	def parse(self):
+		return lily_cli.build_parser().parse_args(
+			["client", "draft", "--client-dir", "c", "--templates-dir", "t"]
+		)
+
+	def test_the_parser_targets_the_deliberate_draft_command(self) -> None:
+		parsed = self.parse()
+		self.assertIs(lily_cli.command_client_draft, parsed.func)
+		self.assertIsNone(parsed.agent_model)
+		self.assertEqual(1800, parsed.timeout)
+
+	def test_the_command_prints_json_and_exits_nonzero_for_a_hold(self) -> None:
+		parsed = self.parse()
+		result = {"status": "needs_review", "ok": False, "message": "Dropbox is syncing"}
+		stdout = io.StringIO()
+		with (
+			patch.object(client_workflow, "draft", return_value=result) as draft,
+			contextlib.redirect_stdout(stdout),
+		):
+			with self.assertRaises(SystemExit) as context:
+				lily_cli.command_client_draft(parsed)
+		self.assertNotEqual(0, context.exception.code)
+		self.assertEqual("needs_review", json.loads(stdout.getvalue())["status"])
+		draft.assert_called_once()
+
+	def test_drafted_is_a_successful_draft(self) -> None:
+		parsed = self.parse()
+		result = {"status": "drafted", "ok": True, "message": "Drafted 1 document."}
+		stdout = io.StringIO()
+		with (
+			patch.object(client_workflow, "draft", return_value=result),
+			contextlib.redirect_stdout(stdout),
+		):
+			lily_cli.command_client_draft(parsed)
+		self.assertEqual("drafted", json.loads(stdout.getvalue())["status"])
 
 
 class QuestionnaireRecordImportTests(unittest.TestCase):
@@ -571,6 +879,34 @@ class HelperTests(unittest.TestCase):
 		self.assertTrue(kept.endswith("final line"))
 		self.assertLessEqual(len(kept), 100)
 		self.assertEqual("no newline", client_workflow.last_lines("no newline", 100))
+
+
+class DropboxSyncHelperTests(unittest.TestCase):
+	def test_a_filestatus_line_yields_its_status(self) -> None:
+		self.assertEqual("up to date", dropbox_sync.parse_filestatus("/client: up to date\n"))
+		self.assertEqual(
+			"syncing", dropbox_sync.parse_filestatus("/client with: colon: syncing\n")
+		)
+		self.assertEqual("up to date", dropbox_sync.parse_filestatus("up to date"))
+		self.assertIsNone(dropbox_sync.parse_filestatus(""))
+		self.assertIsNone(dropbox_sync.parse_filestatus("Dropbox is not running\n"))
+
+	def test_only_up_to_date_counts_as_ready(self) -> None:
+		for status in ("up to date", "Up To Date", "up-to-date", "UP_TO_DATE"):
+			self.assertTrue(dropbox_sync.is_up_to_date(status), status)
+		for status in ("syncing", "uploading", "downloading", "connecting", "paused", "error", "File doesn't exist"):
+			self.assertFalse(dropbox_sync.is_up_to_date(status), status)
+
+	def test_inside_root_requires_a_folder_at_or_below_the_root(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary) / "Estate Planning Files"
+			child = root / "Flanagan"
+			child.mkdir(parents=True)
+			self.assertTrue(dropbox_sync.is_inside_root(child, root))
+			self.assertTrue(dropbox_sync.is_inside_root(root, root))
+			self.assertFalse(
+				dropbox_sync.is_inside_root(root.parent / "Old" / "Flanagan", root)
+			)
 
 
 if __name__ == "__main__":
