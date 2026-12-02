@@ -211,14 +211,22 @@ fn file_sha256(path: &Path) -> Result<String, String> {
 ///
 /// The receipt is the converter's validation result made durable: it hashes
 /// the built PDF and the answers it validated, so a folder can never draft from
-/// answers the validator has not seen. A folder holding `Questionnaire.pdf`
-/// but no answers file is a legacy folder and keeps the engagement-only gate.
+/// answers the validator has not seen. A folder holding `Questionnaire.pdf` and
+/// neither answers nor a receipt is a legacy folder and keeps the engagement-only
+/// gate; a receipt without its answers holds drafting rather than passing as
+/// legacy.
 fn questionnaire_validation(folder: &Path) -> Option<String> {
 	let answers = folder.join(QUESTIONNAIRE_ANSWERS);
+	let receipt_path = folder.join(QUESTIONNAIRE_VALIDATION);
 	if !answers.is_file() {
+		if receipt_path.is_file() {
+			return Some(format!(
+				"{} is present but Questionnaire Answers.json is missing; rebuild the questionnaire so its receipt has answers to validate",
+				QUESTIONNAIRE_VALIDATION
+			));
+		}
 		return None;
 	}
-	let receipt_path = folder.join(QUESTIONNAIRE_VALIDATION);
 	if !receipt_path.is_file() {
 		return Some(format!(
 			"No {} beside the questionnaire answers; rebuild the questionnaire so it validates before drafting",
@@ -1001,6 +1009,39 @@ mod tests {
 		let plan = build_draft_plan(&client, &lily).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 		assert!(plan.gate.is_empty());
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_receipt_without_answers_holds_instead_of_passing_as_legacy() {
+		let root = temp_root("receipt-no-answers");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		// Neither answers nor a receipt is the legacy shape, so it is ready.
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(plan.ready, "{}", plan.gate);
+
+		fs::write(
+			client.join(QUESTIONNAIRE_VALIDATION),
+			r#"{"ok":true,"page_count":13,"mismatches":[],"answers_sha256":null,"questionnaire_sha256":null}"#,
+		)
+		.unwrap();
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(!plan.ready);
+		assert!(
+			plan.gate.contains("Questionnaire Answers.json is missing"),
+			"{}",
+			plan.gate
+		);
+		assert!(plan.gate.contains("rebuild"), "{}", plan.gate);
+
+		fs::remove_file(client.join(QUESTIONNAIRE_VALIDATION)).unwrap();
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(plan.ready, "{}", plan.gate);
 		let _ = fs::remove_dir_all(&root);
 	}
 

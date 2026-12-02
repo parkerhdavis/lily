@@ -750,6 +750,26 @@ class ValidationReceiptTests(unittest.TestCase):
 		(self.client / questionnaire_agent.OUTPUT_PDF).write_bytes(b"%PDF-1.4")
 		self.assertIsNone(validation_receipt_problem(self.client))
 
+	def test_a_receipt_without_answers_holds_instead_of_passing_as_legacy(self) -> None:
+		pdf = self.client / questionnaire_agent.OUTPUT_PDF
+		pdf.write_bytes(b"%PDF-1.4")
+		self.assertIsNone(validation_receipt_problem(self.client))
+
+		write_validation_receipt(
+			self.client,
+			ok=True,
+			status="converted",
+			message="Built and validated.",
+			page_count=13,
+			questionnaire=pdf,
+		)
+		problem = validation_receipt_problem(self.client)
+		self.assertIn("Questionnaire Answers.json is missing", problem)
+		self.assertIn("rebuild", problem)
+
+		(self.client / questionnaire_agent.VALIDATION_FILE).unlink()
+		self.assertIsNone(validation_receipt_problem(self.client))
+
 	def test_missing_invalid_and_stale_receipts_each_explain_themselves(self) -> None:
 		answers = self.write_answers()
 		pdf = self.client / questionnaire_agent.OUTPUT_PDF

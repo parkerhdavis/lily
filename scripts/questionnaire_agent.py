@@ -996,14 +996,21 @@ def _write_receipt(client_dir: Path, **fields) -> bool:
 def validation_receipt_problem(client_dir: Path | str) -> str | None:
 	"""Why the folder's questionnaire does not release drafting, or ``None``.
 
-	A folder with ``Questionnaire.pdf`` but no answers file is a legacy folder:
-	it keeps the engagement-only gate, so nothing is asked of its receipt.
+	A folder with ``Questionnaire.pdf`` and neither answers nor a receipt is a
+	legacy folder: it keeps the engagement-only gate. A receipt without the
+	answers it hashes cannot release anything, so it holds as a missing-answers
+	folder rather than passing as legacy.
 	"""
 	client = _resolved(client_dir)
 	answers = client / ANSWERS_FILE
-	if not answers.is_file():
-		return None
 	receipt_path = client / VALIDATION_FILE
+	if not answers.is_file():
+		if receipt_path.is_file():
+			return (
+				f"{VALIDATION_FILE} is present but Questionnaire Answers.json is missing; "
+				"rebuild the questionnaire so its receipt has answers to validate"
+			)
+		return None
 	if not receipt_path.is_file():
 		return (
 			f"No {VALIDATION_FILE} beside the questionnaire answers; rebuild the "

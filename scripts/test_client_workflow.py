@@ -529,6 +529,41 @@ class ClientAdvanceCliTests(unittest.TestCase):
 		advance.assert_called_once()
 
 
+class QuestionnaireRecordImportTests(unittest.TestCase):
+	def test_the_importer_creates_the_output_directory_before_writing(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary)
+			client = root / "Client"
+			client.mkdir()
+			questionnaire = client / "Questionnaire.pdf"
+			questionnaire.write_bytes(b"%PDF-1.4 questionnaire")
+			binary = root / "bin" / "lily-render"
+			binary.parent.mkdir()
+			binary.write_bytes(b"#!/bin/sh\n")
+			output_dir = root / "run" / "record"
+			record = {"lily_type": "client", "required_documents": []}
+			with (
+				patch.object(lily_cli, "resolve_render_binary", return_value=binary),
+				patch.object(
+					lily_cli.subprocess,
+					"run",
+					return_value=subprocess.CompletedProcess(
+						[str(binary)], 0, json.dumps(record), ""
+					),
+				) as run,
+			):
+				path = lily_cli.import_questionnaire_record(client, output_dir)
+
+			self.assertTrue(output_dir.is_dir())
+			self.assertEqual(output_dir / "client-record.lily", path)
+			self.assertTrue(path.is_file())
+			self.assertEqual(record, json.loads(path.read_text(encoding="utf-8")))
+			self.assertEqual(
+				[str(binary), "--questionnaire", str(questionnaire)],
+				run.call_args.args[0],
+			)
+
+
 class HelperTests(unittest.TestCase):
 	def test_long_failure_text_keeps_its_tail(self) -> None:
 		text = "x" * 2000 + "\nfinal line"

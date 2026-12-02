@@ -487,6 +487,7 @@ def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
 	if not isinstance(record, dict) or record.get("lily_type") != "client":
 		fail(f"lily-render printed an unusable client record for {questionnaire}")
 	path = output_dir / "client-record.lily"
+	path.parent.mkdir(parents=True, exist_ok=True)
 	path.write_text(json.dumps(record, indent=2) + "\n")
 	return path
 
