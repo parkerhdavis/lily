@@ -215,7 +215,7 @@ class SubmissionValidationTests(unittest.TestCase):
 				"quote": "An unsigned blank check is enclosed for the client to complete.",
 			}
 		]
-		with self.assertRaisesRegex(ValueError, "completed or cancelled check"):
+		with self.assertRaisesRegex(ValueError, "completed or canceled check"):
 			engagement_agent.validate_submission(submission, self.evidence)
 
 	def test_signing_date_needs_scheduling_evidence_not_the_letter_date(self):

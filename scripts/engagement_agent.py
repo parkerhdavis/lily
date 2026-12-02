@@ -62,7 +62,7 @@ SYSTEM_PROMPT = """You are Lily's engagement clerk. You read only the files supp
 
 A signed engagement letter needs either a visible signature on a page image or an explicit written statement that the client signed it. An unsigned letter, a fee demand, or a signature block with no name in it does not prove a signature.
 
-Payment received needs payment evidence: a completed check (a scan of the check the client wrote, front or back), a cancelled check, a receipt, a bank or card record, or an explicit statement that funds were received. A blank check, a fee demand, and the engagement letter's fee terms are not payment, and neither is its request that payment be sent.
+Payment received needs payment evidence: a completed check (a scan of the check the client wrote, front or back), a canceled check, a receipt, a bank or card record, or an explicit statement that funds were received. A blank check, a fee demand, and the engagement letter's fee terms are not payment, and neither is its request that payment be sent.
 
 The signing date comes from scheduling or logistics evidence: a calendar entry, an appointment confirmation, a scheduling email, or an office note that records when the signing happened or is set. Never use the engagement letter's send date or the date printed in its signature block.
 
@@ -114,7 +114,7 @@ SUBMIT_TOOL = {
                     "type": "boolean",
                     "description": (
                         "True only when payment evidence is present, such as a completed "
-                        "check scan, a cancelled check, a receipt, or a bank record, not a "
+                        "check scan, a canceled check, a receipt, or a bank record, not a "
                         "blank check or the letter's fee terms."
                     ),
                 },
@@ -449,7 +449,7 @@ def validate_submission(arguments: dict, evidence_paths: set[str]) -> dict:
     if payment and not any(entry["kind"] == "payment" for entry in entries["payment_received"]):
         problems.append(
             "payment_received is true, so sources.payment_received needs payment evidence: "
-            "a completed or cancelled check, a receipt, a bank or card record, or an "
+            "a completed or canceled check, a receipt, a bank or card record, or an "
             "explicit receipt statement; a blank check and the engagement letter's fee "
             "terms are not payment"
         )
