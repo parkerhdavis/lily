@@ -2,23 +2,29 @@
 //! The file-level actions the app performs: draft from a questionnaire.
 //!
 //! A client folder is the record. Nothing here stores client state: the
-//! questionnaire in the folder supplies the facts, the template library
-//! supplies the documents, and the finished review copies are written into the
-//! folder's drafts directory.
+//! questionnaire in the folder supplies the facts, the engagement record says
+//! whether drafting may start, the template library supplies the documents,
+//! and the finished review copies are written into the folder's drafts stage.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+use crate::client_folders::{
+	DRAFTS_DIR, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_PDF, REVIEW_NOTES, REVIEW_SUFFIX,
+	SIGNING_DATE_GUIDANCE,
+};
 use crate::docx_agent::repository;
+use crate::engagement;
+use crate::lily_file::LilyFile;
 use crate::pdf_questionnaire::{build_client_lily, preview_pdf_questionnaire};
 
-const DRAFTS_DIRECTORY: &str = "1 - Drafts";
-const REVIEW_SUFFIX: &str = " (review)";
 const DEFAULT_MODEL: &str = "deepseek-v4.1-flash:1017#low";
 const DRAFT_TIMEOUT: &str = "1800";
 
@@ -30,6 +36,20 @@ pub struct PlannedDocument {
 	pub filename: String,
 	pub client_key: Option<String>,
 	pub draft_ready: bool,
+	/// Whether the review copy is already in the drafts stage.
+	pub review_filed: bool,
+}
+
+/// The documents a folder calls for, and the file gate that holds them.
+#[derive(Debug, Serialize)]
+pub struct DraftPlan {
+	pub documents: Vec<PlannedDocument>,
+	pub ready: bool,
+	pub signing_date: String,
+	/// A readable account of every reason drafting is held, empty when ready.
+	pub gate: String,
+	/// The prior run's review notes, when the drafts stage holds them.
+	pub review_notes: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +72,22 @@ pub struct DraftOutcome {
 	pub filename: String,
 	pub output: Option<String>,
 	pub ok: bool,
+	pub skipped: bool,
 	pub message: String,
+}
+
+/// The reasons drafting is held, derived from the folder's own files.
+#[derive(Debug, Clone, Default)]
+struct DraftGate {
+	ready: bool,
+	signing_date: String,
+	gate: String,
+}
+
+struct DraftRecord {
+	template_rel_path: String,
+	outcome: DraftOutcome,
+	job: Option<PathBuf>,
 }
 
 /// The label shown for a template in the draft list.
@@ -87,55 +122,179 @@ fn last_lines(text: &str, limit: usize) -> String {
 	trimmed[boundary..].trim().to_string()
 }
 
+fn human_date(iso: &str) -> Option<String> {
+	let date = chrono::NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
+	let month = match date.month() {
+		1 => "January",
+		2 => "February",
+		3 => "March",
+		4 => "April",
+		5 => "May",
+		6 => "June",
+		7 => "July",
+		8 => "August",
+		9 => "September",
+		10 => "October",
+		11 => "November",
+		_ => "December",
+	};
+	Some(format!("{} {}, {}", month, date.day(), date.year()))
+}
+
+/// The guidance file a job hands the drafting agent, so every document dates
+/// the client's signature the same way.
+fn signing_date_guidance_text(iso: &str) -> String {
+	match human_date(iso) {
+		Some(written) => format!(
+			"# Signing Date\n\n- ISO: {iso}\n- Written: {written}\n\nUse this date wherever a document dates the client's signature.\n"
+		),
+		None => String::new(),
+	}
+}
+
+/// Whether one questionnaire review item has been settled by the attorney.
+fn review_item_resolved(item: &Value) -> bool {
+	item.get("resolved")
+		.and_then(Value::as_bool)
+		.unwrap_or(false)
+		|| item
+			.get("status")
+			.and_then(Value::as_str)
+			.map(|status| status.eq_ignore_ascii_case("resolved"))
+			.unwrap_or(false)
+}
+
+/// The questionnaire answers' unresolved review items, if the answers exist.
+fn questionnaire_reviews(folder: &Path) -> Result<Vec<String>, String> {
+	let path = folder.join(QUESTIONNAIRE_ANSWERS);
+	if !path.is_file() {
+		return Ok(Vec::new());
+	}
+	let text = fs::read_to_string(&path)
+		.map_err(|error| format!("Failed to read {}: {}", path.display(), error))?;
+	let answers: Value = serde_json::from_str(&text)
+		.map_err(|error| format!("{} is not readable: {}", path.display(), error))?;
+	let mut notes = Vec::new();
+	for item in answers
+		.get("review")
+		.and_then(Value::as_array)
+		.map(Vec::as_slice)
+		.unwrap_or_default()
+	{
+		if review_item_resolved(item) {
+			continue;
+		}
+		let note = item
+			.get("note")
+			.and_then(Value::as_str)
+			.or_else(|| item.get("message").and_then(Value::as_str))
+			.or_else(|| item.as_str())
+			.map(str::to_string)
+			.unwrap_or_else(|| item.to_string());
+		notes.push(match item.get("field").and_then(Value::as_str) {
+			Some(field) => format!("{}: {}", field, note),
+			None => note,
+		});
+	}
+	Ok(notes)
+}
+
+/// Evaluate the file gate: a ready engagement and settled questionnaire answers.
+fn draft_gate(folder: &Path) -> DraftGate {
+	let mut reasons = Vec::new();
+	let mut signing_date = String::new();
+	match engagement::load_engagement(folder) {
+		Ok(record) => {
+			let readiness = engagement::readiness(record.as_ref());
+			if let Some(date) = readiness.signing_date.clone() {
+				signing_date = date;
+			}
+			reasons.extend(readiness.reasons);
+		}
+		Err(error) => reasons.push(error),
+	}
+	match questionnaire_reviews(folder) {
+		Ok(reviews) if !reviews.is_empty() => {
+			reasons.push(format!(
+				"Questionnaire answers still have {} unresolved review item{}: {}",
+				reviews.len(),
+				if reviews.len() == 1 { "" } else { "s" },
+				reviews.join("; ")
+			));
+		}
+		Ok(_) => {}
+		Err(error) => reasons.push(error),
+	}
+	DraftGate {
+		ready: reasons.is_empty(),
+		signing_date,
+		gate: reasons.join("\n"),
+	}
+}
+
+/// Build the structured plan from the client record the questionnaire produced.
+fn build_draft_plan(folder: &Path, lily: &LilyFile) -> Result<DraftPlan, String> {
+	let gate = draft_gate(folder);
+	let drafts = folder.join(DRAFTS_DIR);
+	let mut planned = Vec::new();
+	for requirement in &lily.required_documents {
+		let filename = requirement.proposed_filename.clone().unwrap_or_else(|| {
+			let stem = Path::new(&requirement.template_rel_path)
+				.file_stem()
+				.and_then(|value| value.to_str())
+				.unwrap_or("Document");
+			format!("{stem}.docx")
+		});
+		let review_filed = drafts.join(review_filename(&filename)).is_file();
+		planned.push(PlannedDocument {
+			id: requirement.id.clone(),
+			label: document_label(&requirement.template_rel_path),
+			template_rel_path: requirement.template_rel_path.clone(),
+			filename,
+			client_key: requirement.client_key.clone(),
+			draft_ready: requirement.draft_ready,
+			review_filed,
+		});
+	}
+	let review_notes = {
+		let path = drafts.join(REVIEW_NOTES);
+		path.is_file()
+			.then(|| path.to_string_lossy().to_string())
+	};
+	Ok(DraftPlan {
+		documents: planned,
+		ready: gate.ready,
+		signing_date: gate.signing_date,
+		gate: gate.gate,
+		review_notes,
+	})
+}
+
 /// List the documents a folder's questionnaire calls for, in drafting order.
 #[tauri::command]
 pub fn plan_client_documents(
-    working_dir: String,
-    templates_dir: String,
-) -> Result<Vec<PlannedDocument>, String> {
+	working_dir: String,
+	templates_dir: String,
+) -> Result<DraftPlan, String> {
 	let folder = PathBuf::from(&working_dir);
 	if !folder.is_dir() {
 		return Err(format!("Client folder not found: {}", working_dir));
 	}
-	let questionnaire = folder.join("Questionnaire.pdf");
+	let questionnaire = folder.join(QUESTIONNAIRE_PDF);
 	if !questionnaire.is_file() {
-		return Err(format!(
-			"No Questionnaire.pdf in {}",
-			folder.display()
-		));
+		return Err(format!("No {} in {}", QUESTIONNAIRE_PDF, folder.display()));
 	}
 	let templates = PathBuf::from(&templates_dir);
 	if !templates.is_dir() {
 		return Err(format!("Template library not found: {}", templates_dir));
 	}
 	let preview = preview_pdf_questionnaire(questionnaire.to_string_lossy().to_string())?;
-	let lily = build_client_lily(&preview, "Questionnaire.pdf");
-	let mut planned = Vec::new();
-	for requirement in lily.required_documents {
-		let filename = requirement
-			.proposed_filename
-			.clone()
-			.unwrap_or_else(|| {
-				let stem = Path::new(&requirement.template_rel_path)
-					.file_stem()
-					.and_then(|value| value.to_str())
-					.unwrap_or("Document");
-				format!("{stem}.docx")
-			});
-		planned.push(PlannedDocument {
-			id: requirement.id,
-			label: document_label(&requirement.template_rel_path),
-			template_rel_path: requirement.template_rel_path,
-			filename,
-			client_key: requirement.client_key,
-			draft_ready: requirement.draft_ready,
-		});
-	}
-	Ok(planned)
+	let lily = build_client_lily(&preview, QUESTIONNAIRE_PDF);
+	build_draft_plan(&folder, &lily)
 }
 
 fn drafts_directory(folder: &Path) -> Result<PathBuf, String> {
-	let drafts = folder.join(DRAFTS_DIRECTORY);
+	let drafts = folder.join(DRAFTS_DIR);
 	fs::create_dir_all(&drafts)
 		.map_err(|error| format!("Failed to create {}: {}", drafts.display(), error))?;
 	Ok(drafts)
@@ -182,13 +341,22 @@ where
 	if !folder.is_dir() {
 		return Err(format!("Client folder not found: {}", working_dir));
 	}
-	if !folder.join("Questionnaire.pdf").is_file() {
-		return Err(format!("No Questionnaire.pdf in {}", folder.display()));
+	if !folder.join(QUESTIONNAIRE_PDF).is_file() {
+		return Err(format!("No {} in {}", QUESTIONNAIRE_PDF, folder.display()));
+	}
+	// The runner is independently invokable, so it re-checks the gate rather
+	// than trusting the screen that called it.
+	let gate = draft_gate(&folder);
+	if !gate.ready {
+		return Err(format!("Drafting is held at the file gate.\n{}", gate.gate));
 	}
 	if documents.is_empty() {
 		return Err("Select at least one document to draft".to_string());
 	}
 	let templates = PathBuf::from(&templates_dir);
+	if !templates.is_dir() {
+		return Err(format!("Template library not found: {}", templates_dir));
+	}
 	let repository = repository(agent_repo_dir)?;
 	let drafts = drafts_directory(&folder)?;
 	let job_root = repository
@@ -197,9 +365,15 @@ where
 		.join(Uuid::new_v4().to_string());
 	fs::create_dir_all(&job_root)
 		.map_err(|error| format!("Failed to create {}: {}", job_root.display(), error))?;
+	let signing_guidance = job_root.join(SIGNING_DATE_GUIDANCE);
+	fs::write(
+		&signing_guidance,
+		signing_date_guidance_text(&gate.signing_date),
+	)
+	.map_err(|error| format!("Failed to write {}: {}", signing_guidance.display(), error))?;
 
 	let total = documents.len();
-	let mut outcomes = Vec::new();
+	let mut records = Vec::new();
 	for (index, document) in documents.into_iter().enumerate() {
 		let base = templates.join(&document.template_rel_path);
 		let position = index + 1;
@@ -212,14 +386,36 @@ where
 				message: message.to_string(),
 			});
 		};
+		let destination = drafts.join(review_filename(&document.filename));
+		if destination.is_file() {
+			let message = destination.to_string_lossy().to_string();
+			report("skipped", &format!("Already filed: {}", message));
+			records.push(DraftRecord {
+				template_rel_path: document.template_rel_path,
+				outcome: DraftOutcome {
+					filename: document.filename,
+					output: Some(message.clone()),
+					ok: true,
+					skipped: true,
+					message,
+				},
+				job: None,
+			});
+			continue;
+		}
 		if !base.is_file() {
 			let message = format!("Template not found: {}", base.display());
 			report("failed", &message);
-			outcomes.push(DraftOutcome {
-				filename: document.filename,
-				output: None,
-				ok: false,
-				message,
+			records.push(DraftRecord {
+				template_rel_path: document.template_rel_path,
+				outcome: DraftOutcome {
+					filename: document.filename,
+					output: None,
+					ok: false,
+					skipped: false,
+					message,
+				},
+				job: None,
 			});
 			continue;
 		}
@@ -235,6 +431,8 @@ where
 			.arg(&folder)
 			.arg("--output-dir")
 			.arg(&job)
+			.arg("--guidance")
+			.arg(&signing_guidance)
 			.arg("--agent-backend")
 			.arg("ollama")
 			.arg("--agent-model")
@@ -267,7 +465,6 @@ where
 			}
 			Ok(_) => {
 				let review_copy = job.join("review-copy.docx");
-				let destination = drafts.join(review_filename(&document.filename));
 				fs::copy(&review_copy, &destination)
 					.map_err(|error| format!("Failed to file the review copy: {}", error))
 					.map(|_| destination)
@@ -277,30 +474,226 @@ where
 			Ok(destination) => {
 				let message = destination.to_string_lossy().to_string();
 				report("done", &message);
-				outcomes.push(DraftOutcome {
-					filename: document.filename,
-					output: Some(message.clone()),
-					ok: true,
-					message,
+				records.push(DraftRecord {
+					template_rel_path: document.template_rel_path,
+					outcome: DraftOutcome {
+						filename: document.filename,
+						output: Some(message.clone()),
+						ok: true,
+						skipped: false,
+						message,
+					},
+					job: Some(job),
 				});
 			}
 			Err(message) => {
 				report("failed", &message);
-				outcomes.push(DraftOutcome {
-					filename: document.filename,
-					output: None,
-					ok: false,
-					message,
+				records.push(DraftRecord {
+					template_rel_path: document.template_rel_path,
+					outcome: DraftOutcome {
+						filename: document.filename,
+						output: None,
+						ok: false,
+						skipped: false,
+						message,
+					},
+					job: Some(job),
 				});
 			}
 		}
 	}
-	Ok(outcomes)
+	if records.iter().any(|record| !record.outcome.skipped) {
+		write_review_notes(&drafts, &folder, &gate.signing_date, &records)?;
+	}
+	Ok(records.into_iter().map(|record| record.outcome).collect())
+}
+
+fn bundle_summary(job: &Path) -> Option<String> {
+	let text = fs::read_to_string(job.join("summary.md")).ok()?;
+	let trimmed = text.trim();
+	(!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// The agent's flags, counted by severity, with one readable line each.
+fn bundle_flags(job: &Path) -> (Vec<(String, String)>, [usize; 4]) {
+	let mut flags = Vec::new();
+	let mut counts = [0usize; 4];
+	let Ok(text) = fs::read_to_string(job.join("flags.json")) else {
+		return (flags, counts);
+	};
+	let Ok(items) = serde_json::from_str::<Vec<Value>>(&text) else {
+		return (flags, counts);
+	};
+	for item in items {
+		let severity = item
+			.get("severity")
+			.and_then(Value::as_str)
+			.unwrap_or("info")
+			.to_string();
+		let message = item
+			.get("message")
+			.and_then(Value::as_str)
+			.unwrap_or("")
+			.to_string();
+		let slot = match severity.as_str() {
+			"error" => 0,
+			"gap" => 1,
+			"warning" => 2,
+			_ => 3,
+		};
+		counts[slot] += 1;
+		flags.push((severity, message));
+	}
+	(flags, counts)
+}
+
+fn readable_flags(job: &Path) -> Vec<String> {
+	let (flags, counts) = bundle_flags(job);
+	let mut lines = vec![format!(
+		"- Agent flags: {} total ({} errors, {} gaps, {} warnings, {} info)",
+		flags.len(),
+		counts[0],
+		counts[1],
+		counts[2],
+		counts[3]
+	)];
+	for (severity, message) in flags {
+		lines.push(format!("  - {}: {}", severity, message));
+	}
+	lines
+}
+
+/// Write the run's own notes beside the drafts, covering every selected row.
+fn write_review_notes(
+	drafts: &Path,
+	folder: &Path,
+	signing_date: &str,
+	records: &[DraftRecord],
+) -> Result<PathBuf, String> {
+	let completed = records
+		.iter()
+		.filter(|record| record.outcome.ok && !record.outcome.skipped)
+		.count();
+	let failed = records
+		.iter()
+		.filter(|record| !record.outcome.ok)
+		.count();
+	let skipped = records
+		.iter()
+		.filter(|record| record.outcome.skipped)
+		.count();
+	let mut lines = vec![
+		"# Review Notes".to_string(),
+		String::new(),
+		format!("- Client folder: {}", folder.display()),
+		format!(
+			"- Signing date: {}",
+			human_date(signing_date)
+				.map(|written| format!("{} ({})", written, signing_date))
+				.unwrap_or_else(|| signing_date.to_string())
+		),
+		format!(
+			"- This run: {} completed, {} failed, {} already filed",
+			completed, failed, skipped
+		),
+		String::new(),
+	];
+	for record in records {
+		let outcome = &record.outcome;
+		lines.push(format!("## {}", outcome.filename));
+		lines.push(String::new());
+		if outcome.skipped {
+			lines.push("- Status: Already filed".to_string());
+			if let Some(output) = outcome.output.as_deref() {
+				lines.push(format!("- Review copy: {}", output));
+			}
+		} else if outcome.ok {
+			lines.push("- Status: Drafted".to_string());
+			if let Some(output) = outcome.output.as_deref() {
+				lines.push(format!("- Review copy: {}", output));
+			}
+		} else {
+			lines.push("- Status: Failed".to_string());
+		}
+		lines.push(format!("- Template: {}", record.template_rel_path));
+		if let Some(job) = record.job.as_deref() {
+			lines.push(format!("- Job bundle: {}", job.display()));
+			match bundle_summary(job) {
+				Some(summary) => {
+					lines.push("- Agent summary:".to_string());
+					lines.push(String::new());
+					lines.push(summary);
+				}
+				None => lines.push("- Agent summary: none written".to_string()),
+			}
+			lines.extend(readable_flags(job));
+		}
+		if !outcome.ok {
+			lines.push("- Message:".to_string());
+			lines.push(String::new());
+			lines.push(outcome.message.clone());
+		}
+		lines.push(String::new());
+	}
+	let path = drafts.join(REVIEW_NOTES);
+	fs::write(&path, lines.join("\n"))
+		.map_err(|error| format!("Failed to write {}: {}", path.display(), error))?;
+	Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::lily_file::{DocumentStatus, RequiredDocument};
+	#[cfg(unix)]
+	use std::os::unix::fs::PermissionsExt;
+
+	fn temp_root(label: &str) -> PathBuf {
+		let root =
+			std::env::temp_dir().join(format!("lily-draft-action-{}-{}", label, Uuid::new_v4()));
+		fs::create_dir_all(&root).unwrap();
+		root
+	}
+
+	fn ready_engagement(folder: &Path, signing_date: &str) {
+		let engagement = folder.join("1 - Engagement");
+		fs::create_dir_all(&engagement).unwrap();
+		fs::write(
+			engagement.join("Engagement.json"),
+			format!(
+				r#"{{"schema_version":1,"signed_engagement":true,"payment_received":true,"signing_date":"{}","sources":{{}},"review":[],"source_files":[]}}"#,
+				signing_date
+			),
+		)
+		.unwrap();
+	}
+
+	fn lily_with_documents(documents: Vec<(&str, &str)>) -> LilyFile {
+		let mut lily = LilyFile::default();
+		lily.required_documents = documents
+			.into_iter()
+			.map(|(template, filename)| RequiredDocument {
+				id: format!("doc-{}", filename),
+				template_rel_path: template.to_string(),
+				status: DocumentStatus::NotStarted,
+				document_filename: None,
+				proposed_filename: Some(filename.to_string()),
+				notes: String::new(),
+				signed_artifacts: Vec::new(),
+				client_key: None,
+				draft_ready: true,
+			})
+			.collect();
+		lily
+	}
+
+	#[cfg(unix)]
+	fn write_fake_cli(repository: &Path, body: &str) {
+		fs::create_dir_all(repository.join("scripts")).unwrap();
+		let cli = repository.join("scripts/lily");
+		fs::write(&cli, body).unwrap();
+		fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+	}
 
 	#[test]
 	fn review_names_keep_the_draft_name_and_mark_the_copy() {
@@ -326,27 +719,108 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn the_signing_date_guidance_carries_both_forms_of_the_date() {
+		let text = signing_date_guidance_text("2026-12-02");
+		assert!(text.contains("2026-12-02"));
+		assert!(text.contains("December 2, 2026"));
+		assert!(signing_date_guidance_text("not-a-date").is_empty());
+	}
+
+	#[test]
+	fn planning_holds_documents_until_engagement_is_ready() {
+		let root = temp_root("plan-gate");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(!plan.ready);
+		assert!(plan.gate.contains("Engagement.json"), "{}", plan.gate);
+
+		ready_engagement(&client, "2026-12-02");
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(plan.ready, "{}", plan.gate);
+		assert_eq!("2026-12-02", plan.signing_date);
+		assert!(plan.gate.is_empty());
+		assert!(!plan.documents[0].review_filed);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn unresolved_questionnaire_reviews_hold_documents_that_are_otherwise_ready() {
+		let root = temp_root("questionnaire-gate");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		fs::write(
+			client.join(QUESTIONNAIRE_ANSWERS),
+			r#"{"review":[{"field":"household.trust_name","note":"Confirm whether the plan includes a trust."}]}"#,
+		)
+		.unwrap();
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(!plan.ready);
+		assert!(plan.gate.contains("household.trust_name"), "{}", plan.gate);
+
+		fs::write(
+			client.join(QUESTIONNAIRE_ANSWERS),
+			r#"{"review":[{"field":"household.trust_name","note":"Settled with the client.","resolved":true}]}"#,
+		)
+		.unwrap();
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(plan.ready, "{}", plan.gate);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_filed_review_copy_is_reported_in_the_plan() {
+		let root = temp_root("filed");
+		let client = root.join("client");
+		fs::create_dir_all(client.join(DRAFTS_DIR)).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		fs::write(
+			client
+				.join(DRAFTS_DIR)
+				.join("Will - Client (review).docx"),
+			b"filed",
+		)
+		.unwrap();
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(plan.ready);
+		assert!(plan.documents[0].review_filed);
+		let _ = fs::remove_dir_all(&root);
+	}
+
 	#[cfg(unix)]
 	#[test]
-	fn a_drafted_document_is_filed_as_a_review_copy() {
-		use std::os::unix::fs::PermissionsExt;
-
-		let root = std::env::temp_dir().join(format!("lily-draft-action-{}", Uuid::new_v4()));
+	fn a_drafted_document_is_filed_as_a_review_copy_with_notes_and_guidance() {
+		let root = temp_root("draft");
 		let client = root.join("client");
 		let templates = root.join("templates");
 		let repository = root.join("repo");
 		fs::create_dir_all(&client).unwrap();
 		fs::create_dir_all(&templates).unwrap();
-		fs::create_dir_all(repository.join("scripts")).unwrap();
 		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
 		fs::write(templates.join("Will Template.docx"), b"template").unwrap();
-		let cli = repository.join("scripts/lily");
-		fs::write(
-			&cli,
-			"#!/usr/bin/env python3\nimport pathlib, sys\nout = pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1])\nout.mkdir(parents=True, exist_ok=True)\n(out / 'review-copy.docx').write_bytes(b'review')\n",
-		)
-		.unwrap();
-		fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		write_fake_cli(
+			&repository,
+			r#"#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+out = pathlib.Path(args[args.index('--output-dir') + 1])
+guidance = pathlib.Path(args[args.index('--guidance') + 1])
+out.mkdir(parents=True, exist_ok=True)
+(out / 'review-copy.docx').write_bytes(b'review')
+(out / 'summary.md').write_text('The will is complete.\n')
+(out / 'flags.json').write_text(json.dumps([{"severity":"warning","message":"Confirm the guardian."}]))
+(out / 'guidance.txt').write_bytes(guidance.read_bytes())
+"#,
+		);
 
 		let progress = std::cell::RefCell::new(Vec::new());
 		let outcomes = run_drafts(
@@ -363,12 +837,154 @@ mod tests {
 		)
 		.unwrap();
 
-		assert!(outcomes[0].ok);
+		assert!(outcomes[0].ok && !outcomes[0].skipped);
 		let filed = client
-			.join(DRAFTS_DIRECTORY)
+			.join(DRAFTS_DIR)
 			.join("Will - Client (review).docx");
 		assert_eq!(b"review", fs::read(&filed).unwrap().as_slice());
 		assert_eq!(vec!["running", "done"], progress.into_inner());
+
+		let notes = fs::read_to_string(client.join(DRAFTS_DIR).join(REVIEW_NOTES)).unwrap();
+		assert!(notes.contains("Will - Client"), "{}", notes);
+		assert!(notes.contains("Status: Drafted"), "{}", notes);
+		assert!(notes.contains("December 2, 2026"), "{}", notes);
+		assert!(notes.contains("The will is complete."), "{}", notes);
+		assert!(notes.contains("Confirm the guardian."), "{}", notes);
+		assert!(notes.contains(&filed.to_string_lossy().to_string()), "{}", notes);
+
+		let guidance = fs::read_to_string(
+			repository
+				.join(".tmp/app-drafts")
+				.read_dir()
+				.unwrap()
+				.next()
+				.unwrap()
+				.unwrap()
+				.path()
+				.join("Signing Date.md"),
+		)
+		.unwrap();
+		assert!(guidance.contains("2026-12-02"));
+		assert!(guidance.contains("December 2, 2026"));
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn failed_rows_reach_the_review_notes() {
+		let root = temp_root("failed");
+		let client = root.join("client");
+		let templates = root.join("templates");
+		let repository = root.join("repo");
+		fs::create_dir_all(&client).unwrap();
+		fs::create_dir_all(&templates).unwrap();
+		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		ready_engagement(&client, "2026-12-02");
+		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
+
+		let outcomes = run_drafts(
+			client.to_string_lossy().to_string(),
+			templates.to_string_lossy().to_string(),
+			vec![DraftRequest {
+				template_rel_path: "Missing Template.docx".to_string(),
+				filename: "Will - Client.docx".to_string(),
+			}],
+			None,
+			Some(repository.to_string_lossy().to_string()),
+			None,
+			|_| {},
+		)
+		.unwrap();
+
+		assert!(!outcomes[0].ok);
+		let notes = fs::read_to_string(client.join(DRAFTS_DIR).join(REVIEW_NOTES)).unwrap();
+		assert!(notes.contains("Status: Failed"), "{}", notes);
+		assert!(notes.contains("Template not found"), "{}", notes);
+		assert!(notes.contains("Missing Template.docx"), "{}", notes);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_already_filed_review_copy_is_not_drafted_again() {
+		let root = temp_root("already-filed");
+		let client = root.join("client");
+		let templates = root.join("templates");
+		let repository = root.join("repo");
+		fs::create_dir_all(client.join(DRAFTS_DIR)).unwrap();
+		fs::create_dir_all(&templates).unwrap();
+		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(templates.join("Will Template.docx"), b"template").unwrap();
+		fs::write(
+			client
+				.join(DRAFTS_DIR)
+				.join("Will - Client (review).docx"),
+			b"filed",
+		)
+		.unwrap();
+		ready_engagement(&client, "2026-12-02");
+		write_fake_cli(
+			&repository,
+			"#!/usr/bin/env python3\nimport pathlib, sys\npathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1], 'review-copy.docx').write_bytes(b'regenerated')\n",
+		);
+		fs::write(
+			client.join(DRAFTS_DIR).join(REVIEW_NOTES),
+			b"Previous run notes\n",
+		)
+		.unwrap();
+
+		let outcomes = run_drafts(
+			client.to_string_lossy().to_string(),
+			templates.to_string_lossy().to_string(),
+			vec![DraftRequest {
+				template_rel_path: "Will Template.docx".to_string(),
+				filename: "Will - Client.docx".to_string(),
+			}],
+			None,
+			Some(repository.to_string_lossy().to_string()),
+			None,
+			|_| {},
+		)
+		.unwrap();
+
+		assert!(outcomes[0].ok && outcomes[0].skipped);
+		let filed = client
+			.join(DRAFTS_DIR)
+			.join("Will - Client (review).docx");
+		assert_eq!(b"filed", fs::read(&filed).unwrap().as_slice());
+		let notes = fs::read_to_string(client.join(DRAFTS_DIR).join(REVIEW_NOTES)).unwrap();
+		assert_eq!("Previous run notes\n", notes);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn the_runner_refuses_a_gated_folder_even_when_called_directly() {
+		let root = temp_root("runner-gate");
+		let client = root.join("client");
+		let templates = root.join("templates");
+		let repository = root.join("repo");
+		fs::create_dir_all(&client).unwrap();
+		fs::create_dir_all(&templates).unwrap();
+		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
+
+		let error = run_drafts(
+			client.to_string_lossy().to_string(),
+			templates.to_string_lossy().to_string(),
+			vec![DraftRequest {
+				template_rel_path: "Will Template.docx".to_string(),
+				filename: "Will - Client.docx".to_string(),
+			}],
+			None,
+			Some(repository.to_string_lossy().to_string()),
+			None,
+			|_| {},
+		)
+		.unwrap_err();
+
+		assert!(error.contains("file gate"), "{}", error);
+		assert!(!client.join(DRAFTS_DIR).join(REVIEW_NOTES).exists());
 		let _ = fs::remove_dir_all(&root);
 	}
 

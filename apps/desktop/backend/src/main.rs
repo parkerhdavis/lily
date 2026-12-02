@@ -3,9 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod client_folders;
 mod docx_agent;
 mod draft_spec;
 mod docx_ops;
+mod engagement;
 mod history;
 mod lily_file;
 mod migrations;
@@ -41,6 +43,7 @@ use lily_file::{
 use history::{
     diff_document_versions, list_document_versions, restore_document_version, snapshot_document,
 };
+use engagement::detect_client_engagement;
 use questionnaire::{
     convert_client_questionnaire, questionnaire_has_answers, rebuild_client_questionnaire,
 };
@@ -141,6 +144,7 @@ fn main() {
             run_docx_agent,
             plan_client_documents,
             draft_client_documents,
+            detect_client_engagement,
             plan_folder_tidy,
             apply_folder_tidy,
             convert_client_questionnaire,

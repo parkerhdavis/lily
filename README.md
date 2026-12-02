@@ -15,26 +15,39 @@ Lily turns a client's Estate Planning Questionnaire into drafts. An agent edits 
 
 ## Workflow
 
-The app is three actions over a client folder. The folder holds the record; Lily keeps no client state of its own.
+The app is three actions over a client folder. The folder holds the record; Lily keeps no client state of its own, and the drafting action reads the engagement stage before it starts because a folder without a signed engagement or recorded payment is not ready to draft.
 
 ### Organize a Folder
 - The client folder is chosen once, in the header, and every action works on it
-- Lily proposes the moves and renames that put the folder in the standard shape: the source and drafts folders, loose material gathered into the source folder, category names settled on one spelling, and a draft's `(review)` marker matched to whether the file carries tracked changes
+- Lily proposes the moves and renames that put the folder in the standard shape: four stage folders, loose material gathered into `0 - Information`, category names settled on one spelling, and a draft's `(review)` marker matched to whether the file carries tracked changes
+- An older folder's stage names are migrated in place: `0 - Source Files` becomes `0 - Information`, `1 - Drafts` becomes `2 - Drafts`, and `2 - Executed Docs` becomes `3 - Signed`
+- The root keeps the working record: `Questionnaire.pdf`, `Conversion Report.md`, `Questionnaire Answers.json`, and any workflow-level review notes
 - Nothing changes until the proposal is applied, and a move whose destination exists is skipped
 
 ### Build a Questionnaire
-- Lily reads the old fillable questionnaire in the folder and builds the current Estate Planning Questionnaire from it
-- The conversion report lists the values the new form could not place and the questions the attorney has to settle
-- A scanned or plain-text form has to be read page by page; the app reports that instead of guessing values
+- The folder is the record. Lily reads the old questionnaire from the files already in it and builds the current Estate Planning Questionnaire at the root
+- A fillable form is read field by field; a scanned, handwritten, or plain-text form is transcribed page by page, and the reading reports what it could not settle instead of guessing
+- The conversion report lists the values the new form could not place and the questions the attorney has to settle, and the answers file carries the review items that hold drafting until they are resolved
+
+### Record the Engagement
+- `1 - Engagement` holds the material that proves the engagement: the signed letter, the payment evidence, and the scheduling or logistics record that fixes the signing date
+- `Read engagement files` reads every supported file in that folder, including PDF pages, DOCX files through headless LibreOffice, plain text and markdown, and image scans
+- Lily writes `Engagement.json` as the durable record and `Engagement Review.md` as its readable view. A signature must be visible or explicitly evidenced, payment needs a check, receipt, or similar record rather than the letter's fee terms, and the signing date comes from scheduling evidence rather than the letter's send or signature date
+- Missing, ambiguous, or conflicting evidence leaves a review item and keeps drafting held. When the evidence files are unchanged, a repeat reading preserves the attorney's edits to the record and only regenerates the review view
 
 ### Draft Documents
-- Lily lists the documents the questionnaire calls for, ready ones selected, and each can be dropped before running
-- Every run drafts from the template, reviews each rendered page, and files a review copy in `1 - Drafts`
+- Lily lists the documents the questionnaire calls for and holds them until the engagement record is ready and the questionnaire has no unresolved review items
+- Once the folder is ready, Lily starts every document that does not already have a review copy, and a document already filed in `2 - Drafts` is never drafted again
+- The signing date is written into the job as guidance beside the template's own instructions, so every document dates the client's signature the same way
+- Every run drafts from the template, reviews each rendered page, and files a review copy in `2 - Drafts`
+- Each run writes `2 - Drafts/Review Notes.md` with every document it selected, the review copy's path, and the agent's summary and flags, including the rows that failed
 
 ### What a Client Folder Holds
-- `Questionnaire.pdf` and `Conversion Report.md` at the root
-- `0 - Source Files/` for the material the questionnaire came from
-- `1 - Drafts/` for the drafts and their review copies
+- `Questionnaire.pdf`, `Conversion Report.md`, and `Questionnaire Answers.json` at the root
+- `0 - Information/` for the material the questionnaire came from
+- `1 - Engagement/` for the engagement evidence, its record, and its review
+- `2 - Drafts/` for the drafts, their review copies, and the run's review notes
+- `3 - Signed/` for the executed documents
 
 ## Development
 
