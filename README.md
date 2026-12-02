@@ -17,20 +17,19 @@ Lily turns a client's Estate Planning Questionnaire into drafts. An agent edits 
 
 The app is three actions over a client folder. The folder holds the record; Lily keeps no client state of its own.
 
-### Draft Documents
-- Choose a client folder that holds its `Questionnaire.pdf`
-- Lily lists the documents the questionnaire calls for, ready ones selected, and each can be dropped before running
-- Every run drafts from the template, reviews each rendered page, and files a review copy in `1 - Drafts`
+### Organize a Folder
+- The client folder is chosen once, in the header, and every action works on it
+- Lily proposes the moves and renames that put the folder in the standard shape: the source and drafts folders, loose material gathered into the source folder, category names settled on one spelling, and a draft's `(review)` marker matched to whether the file carries tracked changes
+- Nothing changes until the proposal is applied, and a move whose destination exists is skipped
 
 ### Build a Questionnaire
-- Choose a folder that holds an old fillable questionnaire
-- Lily builds the current Estate Planning Questionnaire from it and writes a conversion report with the values it could not place and the questions the attorney has to settle
+- Lily reads the old fillable questionnaire in the folder and builds the current Estate Planning Questionnaire from it
+- The conversion report lists the values the new form could not place and the questions the attorney has to settle
 - A scanned or plain-text form has to be read page by page; the app reports that instead of guessing values
 
-### Tidy a Folder
-- Choose a client folder
-- Lily proposes the moves and renames that put it in the standard shape: the source and drafts folders, loose material gathered into the source folder, category names settled on one spelling, and a draft's `(review)` marker matched to whether the file carries tracked changes
-- Nothing changes until the proposal is applied, and a move whose destination exists is skipped
+### Draft Documents
+- Lily lists the documents the questionnaire calls for, ready ones selected, and each can be dropped before running
+- Every run drafts from the template, reviews each rendered page, and files a review copy in `1 - Drafts`
 
 ### What a Client Folder Holds
 - `Questionnaire.pdf` and `Conversion Report.md` at the root
