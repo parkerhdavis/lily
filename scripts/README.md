@@ -9,8 +9,12 @@
 scripts/lily client show "/path/to/client/Client.lily"
 scripts/lily client show "/path/to/client-folder"
 
-# Run the folder's whole file-first workflow as far as its files allow
+# Prepare the folder's file-first workflow and plan its documents (never drafts)
 scripts/lily client advance --client-dir "/path/to/client" \
+  --templates-dir "/path/to/Templates"
+
+# Deliberately draft the ready documents after repeating the checks
+scripts/lily client draft --client-dir "/path/to/client" \
   --templates-dir "/path/to/Templates"
 
 # Every paragraph and SDT, including headers, footers, tables, and text boxes
@@ -110,11 +114,13 @@ Scanned and Word transcription needs poppler (`pdftoppm`, and `pdftotext` when t
 
 ## Client Workflow
 
-`client advance` runs the folder's whole file-first workflow once, in the order the desktop actions run it. It creates the four stage folders and renames an old stage name in place, rebuilding the questionnaire when answers exist or converting the old form when they do not, reading the engagement stage, importing `Questionnaire.pdf` through `lily-render`, and drafting every ready document whose review copy is not already in `2 - Drafts`. Two stage names that both exist stop the run with a readable `needs_review` rather than a guessed merge, and no loose file is moved and nothing is deleted.
+`client advance` prepares the folder's file-first workflow once, in the order the desktop actions run it, and never drafts. It creates the four stage folders and renames an old stage name in place, rebuilding the questionnaire when answers exist or converting the old form when they do not, reading the engagement stage, and importing `Questionnaire.pdf` through `lily-render` to produce the document plan. Two stage names that both exist stop the run with a readable `needs_review` rather than a guessed merge, and no loose file is moved and nothing is deleted.
 
-Each selected document runs through `docx draft-agent` in a fresh job under `.tmp/client-advance/<uuid>/`, with the engagement's signing date written into a `Signing Date.md` guidance file in both ISO and written form, and only the finished `review-copy.docx` is filed. A document that fails is recorded and the run continues to the next one, and `2 - Drafts/Review Notes.md` covers the documents the run drafted and the ones that failed, with the review copy's path, the job bundle, `summary.md`, and `flags.json`. A run that drafted nothing leaves the previous notes in place.
+`client draft` is the deliberate drafting command. It repeats the same preparation, rechecks Dropbox and the file gate, then drafts every ready document whose review copy is not already in `2 - Drafts`. Each selected document runs through `docx draft-agent` in a fresh job under `.tmp/client-advance/<uuid>/`, with the engagement's signing date written into a `Signing Date.md` guidance file in both ISO and written form, and only the finished `review-copy.docx` is filed. A document that fails is recorded and the run continues to the next one, and `2 - Drafts/Review Notes.md` covers the documents the run drafted and the ones that failed, with the review copy's path, the job bundle, `summary.md`, and `flags.json`. A run that drafted nothing leaves the previous notes in place, and repeating the command never regenerates a filed review copy.
 
-The run prints one JSON result: `status` (`drafted`, `complete`, `needs_review`, or `failed`), `ok`, a readable `stage` and `message`, the questionnaire and engagement outcomes, one row per document the record calls for, and the review notes path. `needs_review` is a normal file-gate outcome naming what holds the folder — a stage-name conflict, a failed validation or unresolved review item, an engagement record that is not ready, or a stale validation receipt. The command exits non-zero for `needs_review` and `failed` and still prints the JSON.
+Both commands check the client folder's Dropbox state before writing anything, including the stage folders. The canonical root is `/home/parker/Carelaw/carelaw-dropbox/Team Care Law Dropbox/CLC and EAB DATA/JDR/Estate Planning Files`, overridden with `LILY_DROPBOX_ROOT`. Inside it, only a `dropbox filestatus` answer that parses as `up to date` releases the folder; `syncing`, `uploading`, `downloading`, `connecting`, `paused`, an error, a missing CLI, a missing folder, a failed command, or unreadable output returns `needs_review` at the `sync` stage before any client file changes. `client draft` checks again after preparation and before the first drafting job. A folder outside the root makes no Dropbox call.
+
+`client advance` prints one JSON result whose `status` is `ready_to_draft` (the document plan is waiting), `complete` (everything is already filed or no documents are required), `needs_review`, or `failed`. `client draft` prints the same shape with `drafted`, `complete`, `needs_review`, or `failed`. `needs_review` is a normal file-gate outcome naming what holds the folder: a stage-name conflict, a failed validation or unresolved review item, an engagement record that is not ready, a stale validation receipt, or Dropbox not reporting the folder up to date. `advance` exits non-zero for `needs_review` and `failed`; `draft` exits non-zero for `needs_review` and `failed`. Both still print the JSON.
 
 ## Release
 
@@ -127,7 +133,8 @@ The run prints one JSON result: `status` (`drafted`, `complete`, `needs_review`,
 - `LILY_RENDER_BIN` overrides the `lily-render` path. The default is `target/debug/lily-render` at the repository root. `docx draft-agent` uses it to import the client questionnaire, and `plan render`, `draft`, `review`, and `doctor --strict` use it to render plans.
 - `LILY_TEMPLATES` overrides the template library path. The default is `~/Carelaw/carelaw-lily/Templates`.
 - `LILY_BUN` overrides the Bun binary the questionnaire converter runs through. `LILY_LIBREOFFICE` overrides LibreOffice for a DOCX questionnaire.
-- `LILY_ADVANCE_WORK_DIR` overrides where `client advance` keeps its run bundles; the default is `.tmp/client-advance` at the repository root.
+- `LILY_ADVANCE_WORK_DIR` overrides where `client advance` and `client draft` keep their run bundles; the default is `.tmp/client-advance` at the repository root.
+- `LILY_DROPBOX_ROOT` overrides the Dropbox root whose client folders are gated on `dropbox filestatus` reporting `up to date`; the default is `/home/parker/Carelaw/carelaw-dropbox/Team Care Law Dropbox/CLC and EAB DATA/JDR/Estate Planning Files`. `LILY_DROPBOX_CLI` overrides the `dropbox` command, for a different install location or a test stand-in.
 - `OLLAMA_API_KEY` supplies the Ollama Cloud key for the drafting run and for questionnaire transcription. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
 - `review` also needs `pdftotext` for page text statistics; `layout` and `review` need LibreOffice and `pdftoppm`. `questionnaire convert` needs `pdftoppm` for every transcribed form, `pdftotext` when the PDF carries text, and LibreOffice for a DOCX.
 - `review-agent` runs `opencode` by default, or `LILY_AGENT_COMMAND`, and writes `agent-flags.json` and `agent-summary.md` into the bundle.

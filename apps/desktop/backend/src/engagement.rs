@@ -16,6 +16,7 @@ use tauri::command;
 
 use crate::client_folders::{ENGAGEMENT_DIR, ENGAGEMENT_RECORD};
 use crate::docx_agent::repository;
+use crate::sync::SyncPolicy;
 
 /// The reading script's default budget for one model turn.
 const ENGAGEMENT_TIMEOUT: &str = "1800";
@@ -209,9 +210,28 @@ pub fn detect_client_engagement(
     agent_model: Option<String>,
     api_key: Option<String>,
 ) -> Result<EngagementDetection, String> {
+    detect_client_engagement_with(
+        working_dir,
+        agent_repo_dir,
+        agent_model,
+        api_key,
+        &SyncPolicy::from_env(),
+    )
+}
+
+fn detect_client_engagement_with(
+    working_dir: String,
+    agent_repo_dir: Option<String>,
+    agent_model: Option<String>,
+    api_key: Option<String>,
+    sync: &SyncPolicy,
+) -> Result<EngagementDetection, String> {
     let folder = PathBuf::from(&working_dir);
     if !folder.is_dir() {
         return Err(format!("Client folder not found: {}", working_dir));
+    }
+    if let Some(message) = sync.blocking_message(&folder) {
+        return Err(message);
     }
     let engagement = folder.join(ENGAGEMENT_DIR);
     if !engagement.is_dir() {
@@ -425,6 +445,41 @@ print(json.dumps({"status": "read", "ready": True}))
         assert!(detection.ready);
         assert_eq!("2026-12-02", detection.signing_date);
         assert!(detection.message.contains("ready"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropbox_folder_that_is_not_up_to_date_is_never_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("lily-engagement-sync-{}", Uuid::new_v4()));
+        let client = root.join("client");
+        let repository = root.join("repo");
+        fs::create_dir_all(client.join(ENGAGEMENT_DIR)).unwrap();
+        fs::create_dir_all(repository.join("scripts")).unwrap();
+        let marker = root.join("engagement-ran");
+        let script = repository.join("scripts/engagement_agent.py");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let policy = SyncPolicy::holding(&root, "syncing", &client);
+
+        let error = detect_client_engagement_with(
+            client.to_string_lossy().to_string(),
+            Some(repository.to_string_lossy().to_string()),
+            None,
+            None,
+            &policy,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("Dropbox reports \"syncing\""), "{}", error);
+        assert!(!marker.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

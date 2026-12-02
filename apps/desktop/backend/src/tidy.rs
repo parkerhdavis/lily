@@ -17,6 +17,7 @@ use crate::client_folders::{
     is_root_file, is_stage_name, DRAFTS_DIR, ENGAGEMENT_DIR, INFORMATION_DIR, LEGACY_DRAFTS_DIR,
     LEGACY_EXECUTED_DIR, LEGACY_SOURCE_DIR, REVIEW_SUFFIX, SIGNED_DIR, STAGE_DIRS,
 };
+use crate::sync::SyncPolicy;
 
 const SOURCE_STAGING_DIR: &str = "SOURCE";
 
@@ -335,9 +336,21 @@ pub fn apply_folder_tidy(
     working_dir: String,
     operations: Vec<TidyOperation>,
 ) -> Result<Vec<TidyResult>, String> {
+    apply_folder_tidy_with(working_dir, operations, &SyncPolicy::from_env())
+}
+
+/// Perform the approved operations once the Dropbox gate releases the folder.
+fn apply_folder_tidy_with(
+    working_dir: String,
+    operations: Vec<TidyOperation>,
+    sync: &SyncPolicy,
+) -> Result<Vec<TidyResult>, String> {
     let folder = PathBuf::from(&working_dir);
     if !folder.is_dir() {
         return Err(format!("Client folder not found: {}", working_dir));
+    }
+    if let Some(message) = sync.blocking_message(&folder) {
+        return Err(message);
     }
     let mut results = Vec::new();
     for item in operations {
@@ -718,6 +731,24 @@ mod tests {
         assert!(results.iter().all(|result| result.ok), "{:?}", results);
         assert!(folder.join(INFORMATION_DIR).join("scan.pdf").is_file());
         assert!(!folder.join(SOURCE_STAGING_DIR).exists());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_dropbox_folder_that_is_not_up_to_date_is_not_changed() {
+        let folder = temp_folder("dropbox");
+        fs::write(folder.join("loose.txt"), b"note").unwrap();
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        assert!(operations
+            .iter()
+            .any(|operation| { operation.kind == "move" && operation.from.ends_with("loose.txt") }));
+
+        let policy = SyncPolicy::holding(folder.parent().unwrap(), "syncing", &folder);
+
+        let error = apply_folder_tidy_with(display(&folder), operations, &policy).unwrap_err();
+        assert!(error.contains("Dropbox reports \"syncing\""), "{}", error);
+        assert!(folder.join("loose.txt").is_file());
+        assert!(!folder.join(INFORMATION_DIR).exists());
         let _ = fs::remove_dir_all(&folder);
     }
 }

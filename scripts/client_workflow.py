@@ -2,17 +2,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Advance a client folder as far as its own files allow, without the app.
 
-``advance`` is the file-first run the desktop actions perform, end to end: it
-puts the folder in its four-stage shape, validates the attorney's questionnaire
-answers, reads the engagement stage, imports the completed questionnaire, and
-drafts every document the record calls for that is not already filed. Every
-step reads and writes files in the client folder, so running it twice is safe:
-a rebuild never rewrites the answers, an unchanged engagement reading skips the
-model, and a review copy already in ``2 - Drafts`` is never drafted again.
+``advance`` is the file-first preparation the desktop actions perform: it puts
+the folder in its four-stage shape, validates the attorney's questionnaire
+answers, reads the engagement stage, and plans the documents the record calls
+for. It never drafts. ``draft`` repeats that preparation and then, only after a
+fresh Dropbox and readiness check, drafts each ready document that is not
+already filed under ``2 - Drafts``.
+
+Every step reads and writes files in the client folder, so running either
+command twice is safe: a rebuild never rewrites the answers, an unchanged
+engagement reading skips the model, and a review copy already in ``2 - Drafts``
+is never drafted again. A folder inside the firm's Dropbox is changed only
+while ``dropbox filestatus`` reports it ``up to date``; see ``dropbox_sync``.
 
 The result is one structured object whose ``status`` is ``drafted``,
-``complete``, ``needs_review``, or ``failed``, so a headless caller can branch
-on the outcome instead of parsing prose.
+``ready_to_draft``, ``complete``, ``needs_review``, or ``failed``, so a
+headless caller can branch on the outcome instead of parsing prose.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import dropbox_sync
 import engagement_agent
 import ollama_agent
 import questionnaire_agent
@@ -167,6 +173,60 @@ def _read_flags(job: Path) -> list[dict]:
 	return [item for item in value if isinstance(item, dict)]
 
 
+def _planned_row(drafts: Path, requirement: dict) -> dict | None:
+	"""One requirement's plan row, before any drafting."""
+	if not isinstance(requirement, dict):
+		return None
+	template_rel_path = str(requirement.get("template_rel_path") or "").strip()
+	if not template_rel_path:
+		return None
+	filename = proposed_filename(requirement)
+	destination = drafts / review_filename(filename)
+	row = {
+		"id": requirement.get("id"),
+		"filename": filename,
+		"template": template_rel_path,
+		"status": "ready",
+		"ok": True,
+		"skipped": False,
+		"review_copy": None,
+		"job": None,
+		"summary": None,
+		"flags": [],
+		"message": "",
+	}
+	if destination.is_file():
+		row.update(
+			status="filed",
+			skipped=True,
+			review_copy=str(destination),
+			message=f"Already filed: {destination}",
+		)
+	elif requirement.get("draft_ready") is False:
+		row.update(
+			status="not_ready",
+			skipped=True,
+			message=str(
+				requirement.get("notes")
+				or "The record marks this document as not ready to draft."
+			),
+		)
+	else:
+		row["message"] = f"Ready to draft: {filename}"
+	return row
+
+
+def plan_requirements(client: Path, requirements: list) -> list[dict]:
+	"""The document plan: what is filed, what is ready, and what is held."""
+	drafts = client / DRAFTS_DIR
+	rows = []
+	for requirement in requirements:
+		row = _planned_row(drafts, requirement)
+		if row is not None:
+			rows.append(row)
+	return rows
+
+
 def draft_requirements(
 	client: Path,
 	templates: Path,
@@ -185,53 +245,17 @@ def draft_requirements(
 	drafts.mkdir(parents=True, exist_ok=True)
 	guidance_path = run_root / SIGNING_DATE_GUIDANCE
 	guidance_path.write_text(signing_date_guidance(signing_date), encoding="utf-8")
-	rows: list[dict] = []
+	rows = plan_requirements(client, requirements)
 	position = 0
-	for requirement in requirements:
-		if not isinstance(requirement, dict):
+	for row in rows:
+		if row["status"] != "ready":
 			continue
-		template_rel_path = str(requirement.get("template_rel_path") or "").strip()
-		if not template_rel_path:
-			continue
-		filename = proposed_filename(requirement)
+		template_rel_path = row["template"]
+		filename = row["filename"]
 		destination = drafts / review_filename(filename)
-		row = {
-			"id": requirement.get("id"),
-			"filename": filename,
-			"template": template_rel_path,
-			"status": "not_ready",
-			"ok": True,
-			"skipped": True,
-			"review_copy": None,
-			"job": None,
-			"summary": None,
-			"flags": [],
-			"message": "",
-		}
-		if destination.is_file():
-			row.update(
-				status="filed",
-				skipped=True,
-				review_copy=str(destination),
-				message=f"Already filed: {destination}",
-			)
-			rows.append(row)
-			continue
-		if requirement.get("draft_ready") is False:
-			row.update(
-				status="not_ready",
-				skipped=True,
-				message=str(
-					requirement.get("notes")
-					or "The record marks this document as not ready to draft."
-				),
-			)
-			rows.append(row)
-			continue
 		base = templates / template_rel_path
 		if not base.is_file():
 			row.update(status="failed", ok=False, skipped=False, message=f"Template not found: {base}")
-			rows.append(row)
 			continue
 		position += 1
 		job = run_root / f"{position:02}"
@@ -266,7 +290,6 @@ def draft_requirements(
 				skipped=False,
 				message=f"The drafting workflow could not run: {error}",
 			)
-			rows.append(row)
 			continue
 		row["summary"] = _read_summary(job)
 		row["flags"] = _read_flags(job)
@@ -278,7 +301,6 @@ def draft_requirements(
 				skipped=False,
 				message=detail or f"The drafting workflow exited {completed.returncode}",
 			)
-			rows.append(row)
 			continue
 		review_copy = job / "review-copy.docx"
 		if not review_copy.is_file():
@@ -288,7 +310,6 @@ def draft_requirements(
 				skipped=False,
 				message=f"The drafting workflow produced no review copy: {review_copy}",
 			)
-			rows.append(row)
 			continue
 		try:
 			shutil.copyfile(review_copy, destination)
@@ -299,7 +320,6 @@ def draft_requirements(
 				skipped=False,
 				message=f"The review copy could not be filed: {error}",
 			)
-			rows.append(row)
 			continue
 		row.update(
 			status="drafted",
@@ -308,7 +328,6 @@ def draft_requirements(
 			review_copy=str(destination),
 			message=str(destination),
 		)
-		rows.append(row)
 	return rows
 
 
@@ -400,7 +419,7 @@ def _outcome(
 ) -> dict:
 	return {
 		"status": status,
-		"ok": status in {"drafted", "complete"},
+		"ok": status in {"drafted", "ready_to_draft", "complete"},
 		"stage": stage,
 		"message": message,
 		"client_dir": str(client) if client else None,
@@ -452,16 +471,95 @@ def _pending_reviews(client: Path) -> list[str]:
 		return []
 
 
-def advance(
+def _planned_outcome(
+	client: Path,
+	templates: Path,
+	rows: list[dict],
+	questionnaire: dict,
+	engagement: dict,
+	signing_date: str,
+	record_path: Path,
+	run_dir: Path,
+	base: dict,
+) -> dict:
+	"""Report a prepared folder without drafting anything."""
+	ready = [row for row in rows if row["status"] == "ready"]
+	filed = [row for row in rows if row["status"] == "filed"]
+	blocked = [row for row in rows if row["status"] == "not_ready"]
+	if ready:
+		message = f"{len(ready)} document(s) are ready to draft"
+		if filed:
+			message += f"; {len(filed)} already filed"
+		message += (
+			f'. Run `scripts/lily client draft --client-dir "{client}" '
+			f'--templates-dir "{templates}"` to draft them.'
+		)
+		return _outcome(
+			"ready_to_draft",
+			"ready",
+			message,
+			questionnaire=questionnaire,
+			engagement=engagement,
+			signing_date=signing_date,
+			documents=rows,
+			record=record_path,
+			run_dir=run_dir,
+			**base,
+		)
+	if blocked:
+		return _outcome(
+			"needs_review",
+			"drafting",
+			(
+				f"{len(blocked)} document(s) in the record are not ready to draft: "
+				+ "; ".join(f"{row['filename']} ({row['message']})" for row in blocked)
+			),
+			questionnaire=questionnaire,
+			engagement=engagement,
+			signing_date=signing_date,
+			documents=rows,
+			record=record_path,
+			run_dir=run_dir,
+			**base,
+		)
+	return _outcome(
+		"complete",
+		"complete",
+		(
+			"Every document the questionnaire calls for already has a review copy in "
+			f"{DRAFTS_DIR}."
+			if filed
+			else "The questionnaire calls for no documents to draft."
+		),
+		questionnaire=questionnaire,
+		engagement=engagement,
+		signing_date=signing_date,
+		documents=rows,
+		record=record_path,
+		run_dir=run_dir,
+		**base,
+	)
+
+
+def _advance(
 	client_dir: Path | str,
 	templates_dir: Path | str,
 	*,
+	start_drafting: bool,
 	agent_model: str | None = None,
 	timeout: int = DEFAULT_TIMEOUT,
 	run_root: Path | str | None = None,
 	converter=None,
+	sync_root: Path | str | None = None,
+	sync_cli: str | None = None,
 ) -> dict:
-	"""Run the folder's whole workflow once, in order, as far as it will go."""
+	"""Prepare the folder, then draft only when the caller asked for it.
+
+	The Dropbox check comes before anything writes into the folder, including
+	the stage folders. When drafting, it is made again after preparation, so a
+	long questionnaire or engagement reading cannot release a folder Dropbox
+	has since fallen behind on.
+	"""
 	client = _resolved(client_dir)
 	templates = _resolved(templates_dir)
 	model = (
@@ -472,6 +570,9 @@ def advance(
 	base = {"client": client, "templates": templates}
 	if not client.is_dir():
 		return _outcome("failed", "folder", f"Client folder not found: {client}", **base)
+	sync = dropbox_sync.check(client, root=sync_root, cli=sync_cli)
+	if not sync["ready"]:
+		return _outcome("needs_review", "sync", sync["message"], **base)
 	run_dir = _run_directory(run_root)
 
 	# 1. The four stages exist, and an old folder is migrated in place.
@@ -646,7 +747,34 @@ def advance(
 	if not isinstance(requirements, list):
 		requirements = []
 
-	# 5. Every ready document without a filed review copy is drafted in turn.
+	# 5. Preparation is complete. `advance` reports what is waiting; `draft`
+	# re-checks Dropbox and drafts the ready documents.
+	if not start_drafting:
+		return _planned_outcome(
+			client,
+			templates,
+			plan_requirements(client, requirements),
+			questionnaire,
+			engagement,
+			signing_date,
+			record_path,
+			run_dir,
+			base,
+		)
+	sync = dropbox_sync.check(client, root=sync_root, cli=sync_cli)
+	if not sync["ready"]:
+		return _outcome(
+			"needs_review",
+			"sync",
+			sync["message"],
+			questionnaire=questionnaire,
+			engagement=engagement,
+			signing_date=signing_date,
+			documents=plan_requirements(client, requirements),
+			record=record_path,
+			run_dir=run_dir,
+			**base,
+		)
 	rows = draft_requirements(
 		client, templates, requirements, signing_date, model, timeout, run_dir
 	)
@@ -724,4 +852,54 @@ def advance(
 		record=record_path,
 		run_dir=run_dir,
 		**base,
+	)
+
+
+def advance(
+	client_dir: Path | str,
+	templates_dir: Path | str,
+	*,
+	agent_model: str | None = None,
+	timeout: int = DEFAULT_TIMEOUT,
+	run_root: Path | str | None = None,
+	converter=None,
+	sync_root: Path | str | None = None,
+	sync_cli: str | None = None,
+) -> dict:
+	"""Prepare the folder and plan its documents without ever drafting."""
+	return _advance(
+		client_dir,
+		templates_dir,
+		start_drafting=False,
+		agent_model=agent_model,
+		timeout=timeout,
+		run_root=run_root,
+		converter=converter,
+		sync_root=sync_root,
+		sync_cli=sync_cli,
+	)
+
+
+def draft(
+	client_dir: Path | str,
+	templates_dir: Path | str,
+	*,
+	agent_model: str | None = None,
+	timeout: int = DEFAULT_TIMEOUT,
+	run_root: Path | str | None = None,
+	converter=None,
+	sync_root: Path | str | None = None,
+	sync_cli: str | None = None,
+) -> dict:
+	"""Prepare the folder, re-check Dropbox, then draft ready documents."""
+	return _advance(
+		client_dir,
+		templates_dir,
+		start_drafting=True,
+		agent_model=agent_model,
+		timeout=timeout,
+		run_root=run_root,
+		converter=converter,
+		sync_root=sync_root,
+		sync_cli=sync_cli,
 	)

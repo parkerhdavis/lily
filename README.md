@@ -38,15 +38,22 @@ The app is three actions over a client folder. The folder holds the record; Lily
 
 ### Draft Documents
 - Lily lists the documents the questionnaire calls for and holds them until the engagement record is ready, the questionnaire's validation receipt matches the current questionnaire and answers, and the answers have no unresolved review items
-- Once the folder is ready, Lily starts every document that does not already have a review copy, and a document already filed in `2 - Drafts` is never drafted again
+- Lily never starts drafting on its own. The plan shows which documents are ready, and the attorney selects the documents and presses Draft; a document already filed in `2 - Drafts` is never drafted again
 - The signing date is written into the job as guidance beside the template's own instructions, so every document dates the client's signature the same way
 - Every run drafts from the template, reviews each rendered page, and files a review copy in `2 - Drafts`
 - Each run writes `2 - Drafts/Review Notes.md` with every document it selected, the review copy's path, and the agent's summary and flags, including the rows that failed
 
+### Dropbox-Backed Client Folders
+- A client folder inside the firm's Dropbox is changed only while Dropbox reports it up to date. The root is `/home/parker/Carelaw/carelaw-dropbox/Team Care Law Dropbox/CLC and EAB DATA/JDR/Estate Planning Files`, overridden with `LILY_DROPBOX_ROOT`
+- Lily runs `dropbox filestatus` on the client folder and releases it only when the answer parses as `up to date`. `syncing`, `uploading`, `downloading`, `connecting`, `paused`, an error, a missing CLI, a missing folder, a failed command, or unreadable output holds every action that writes into the folder, and the message names what Dropbox reported
+- Organizing is held when the proposal is applied, but the proposal itself is read-only and may still be viewed. Questionnaire conversion and rebuild, engagement reading, and drafting are held before they touch the folder
+- A folder outside the root is not Dropbox-backed: Lily makes no Dropbox call and behaves exactly as before
+
 ### Run the Workflow Without the App
-- `scripts/lily client advance --client-dir <client> --templates-dir <templates>` runs the same file-first workflow headlessly: it settles the stage folders, validates the questionnaire, reads the engagement, and drafts every document that has no review copy yet
-- The run prints one JSON result whose `status` is `drafted`, `complete`, `needs_review`, or `failed`, and running it again is safe: a rebuild never rewrites the answers, an unchanged engagement reading skips the model, and a filed review copy is never drafted again
-- A gate the folder's files cannot pass is a `needs_review` result naming the file that holds it, not a crash; the command exits non-zero for it and for `failed` while still printing the JSON
+- `scripts/lily client advance --client-dir <client> --templates-dir <templates>` prepares the folder headlessly: it settles the stage folders, validates the questionnaire, reads the engagement, and plans the documents. It never drafts, and its `status` is `ready_to_draft` when documents are waiting, `complete` when everything is already filed or none are required, `needs_review` for a gate the files cannot pass, or `failed`
+- `scripts/lily client draft --client-dir <client> --templates-dir <templates>` is the deliberate drafting run. It repeats the same preparation, rechecks Dropbox and the file gate, then drafts every ready document with no review copy yet and writes the review notes. Its `status` is `drafted`, `complete`, `needs_review`, or `failed`
+- Running either command twice is safe: a rebuild never rewrites the answers, an unchanged engagement reading skips the model, and a filed review copy is never drafted again
+- A gate the folder's files cannot pass is a `needs_review` result naming the file that holds it, not a crash. `advance` exits non-zero for `needs_review` and `failed`; `draft` exits non-zero for `needs_review` and `failed`, while still printing the JSON
 
 ### What a Client Folder Holds
 - `Questionnaire.pdf`, `Conversion Report.md`, `Questionnaire Answers.json`, and `Questionnaire Validation.json` at the root
