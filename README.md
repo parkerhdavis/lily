@@ -1,12 +1,10 @@
 ![Lily Icon](./resources/icons/128x128.png)
 # Lily
 
-Legal document drafting and client info management toolkit, created custom for an estate-planning law firm.
+Legal document drafting toolkit, created custom for an estate-planning law firm.
 
-Lily reads a client's Estate Planning Questionnaire into a structured client record, then an agent edits a copy of the appropriate Word template and reviews every rendered page. Deterministic checks preserve unrelated formatting and bind the review to the exact candidate, and the attorney approves the result before it enters the client folder.
+Lily turns a client's Estate Planning Questionnaire into drafts. An agent edits a copy of the appropriate Word template, reviews every rendered page, and writes the draft as a tracked-changes copy the attorney reads against the template. Deterministic checks prove the draft keeps the template's formatting and that accepting every change reproduces the drafted text.
 
-
-![Screenshot from v0.3.0 dev build 2026-03-25](./.github/assets/lily_screenshot_home.png)
 
 ## Stack
 - **Runtime / Package Manager:** Bun
@@ -17,33 +15,27 @@ Lily reads a client's Estate Planning Questionnaire into a structured client rec
 
 ## Workflow
 
-### Client Management
-- Configure one or more **client library directories** to browse all clients from the Clients Hub
-- Or open any folder directly — Lily creates a `.lily` project file to track client data
-- **Questionnaire-based intake** walks through structured sections (organized by tabs) to gather client info upfront
-- **Contacts** can be added and assigned to roles (e.g., "Healthcare POA Agent"); their properties auto-fill across documents via `{Role.property}` syntax
+The app is three actions over a client folder. The folder holds the record; Lily keeps no client state of its own.
 
-### Document Drafting
-1. Choose a template (`.docx` / `.dotx`) to add it to the client's drafting queue
-2. The agent edits a copy of the actual template and reviews every page
-3. An independent fidelity check proves that unrelated formatting did not change
-4. Review the candidate, its changes, and the agent's flags, then approve it as the client draft
-5. Open the finished file without Lily rewriting it, or start a new agent revision from the current document
+### Draft Documents
+- Choose a client folder that holds its `Questionnaire.pdf`
+- Lily lists the documents the questionnaire calls for, ready ones selected, and each can be dropped before running
+- Every run drafts from the template, reviews each rendered page, and files a review copy in `1 - Drafts`
 
-### Client Data
-- The filled questionnaire supplies client identities, contacts, roles, and document selections
-- Joint matters carry separate identities and role assignments for each client
-- Written guidance and approved DOCX snippets supply instructions that do not belong in the client record
+### Build a Questionnaire
+- Choose a folder that holds an old fillable questionnaire
+- Lily builds the current Estate Planning Questionnaire from it and writes a conversion report with the values it could not place and the questions the attorney has to settle
+- A scanned or plain-text form has to be read page by page; the app reports that instead of guessing values
 
-### Save and Track
-- Track documents through statuses: Not Started → Drafting → Reviewing → Complete → Executed
-- Create **dated versions** of documents to preserve history (kept under Lily's local data directory, 20 per document)
-- Retain the edit script, formatting receipt, page review, and approval record for each agent-drafted document
-- The completed `.docx` is a standard Word file, ready for editing in any word processor
+### Tidy a Folder
+- Choose a client folder
+- Lily proposes the moves and renames that put it in the standard shape: the source and drafts folders, loose material gathered into the source folder, category names settled on one spelling, and a draft's `(review)` marker matched to whether the file carries tracked changes
+- Nothing changes until the proposal is applied, and a move whose destination exists is skipped
 
-![Screenshot from v0.3.0 dev build 2026-03-25](./.github/assets/lily_screenshot_hpoa.png)
-![](./.github/assets/lily_screenshot_saved.png)
-
+### What a Client Folder Holds
+- `Questionnaire.pdf` and `Conversion Report.md` at the root
+- `0 - Source Files/` for the material the questionnaire came from
+- `1 - Drafts/` for the drafts and their review copies
 
 ## Development
 
