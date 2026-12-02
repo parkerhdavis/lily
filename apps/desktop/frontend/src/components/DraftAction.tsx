@@ -36,9 +36,7 @@ const DRAFTS_DIRECTORY = "1 - Drafts";
 
 export default function DraftAction() {
 	const { settings, save } = useSettingsStore();
-	const [folder, setFolder] = useState<string | null>(
-		settings.last_working_dir ?? null,
-	);
+	const [folder, setFolder] = useState<string | null>(null);
 	const [plan, setPlan] = useState<PlannedDocument[]>([]);
 	const [selected, setSelected] = useState<Set<string>>(new Set());
 	const [loading, setLoading] = useState(false);

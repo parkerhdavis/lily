@@ -21,9 +21,7 @@ interface ConversionOutcome {
 
 export default function QuestionnaireAction() {
 	const { settings, save } = useSettingsStore();
-	const [folder, setFolder] = useState<string | null>(
-		settings.last_working_dir ?? null,
-	);
+	const [folder, setFolder] = useState<string | null>(null);
 	const [running, setRunning] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [outcome, setOutcome] = useState<ConversionOutcome | null>(null);

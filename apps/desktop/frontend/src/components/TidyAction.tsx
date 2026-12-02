@@ -27,16 +27,15 @@ function short(path: string): string {
 }
 
 export default function TidyAction() {
-	const { settings, save } = useSettingsStore();
-	const [folder, setFolder] = useState<string | null>(
-		settings.last_working_dir ?? null,
-	);
+	const { save } = useSettingsStore();
+	const [folder, setFolder] = useState<string | null>(null);
 	const [plan, setPlan] = useState<TidyOperation[]>([]);
 	const [selected, setSelected] = useState<Set<number>>(new Set());
 	const [loading, setLoading] = useState(false);
 	const [applying, setApplying] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [results, setResults] = useState<TidyResult[] | null>(null);
+	const [planned, setPlanned] = useState(false);
 
 	const loadPlan = useCallback(async (directory: string) => {
 		setLoading(true);
@@ -48,8 +47,10 @@ export default function TidyAction() {
 			});
 			setPlan(operations);
 			setSelected(new Set(operations.map((_, index) => index)));
+			setPlanned(true);
 		} catch (failure) {
 			setPlan([]);
+			setPlanned(false);
 			setError(String(failure));
 		} finally {
 			setLoading(false);
@@ -175,7 +176,7 @@ export default function TidyAction() {
 					</section>
 				)}
 
-				{folder && !loading && plan.length === 0 && !results && (
+				{folder && planned && !loading && plan.length === 0 && !results && (
 					<p className="text-sm text-base-content/60">
 						The folder is already in shape.
 					</p>
