@@ -36,6 +36,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 		agent_command: null,
 		agent_model: null,
 		agent_repo_dir: null,
+		ollama_api_key: null,
 	},
 	loaded: false,
 

@@ -74,7 +74,7 @@ fn expand_home(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn repository(agent_repo_dir: Option<String>) -> Result<PathBuf, String> {
+pub(crate) fn repository(agent_repo_dir: Option<String>) -> Result<PathBuf, String> {
     let configured = agent_repo_dir
         .as_deref()
         .filter(|value| !value.trim().is_empty())

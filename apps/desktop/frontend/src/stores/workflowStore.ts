@@ -11,7 +11,7 @@ export const useWorkflowStore = create<WorkflowState>((...a) => {
 	const [set, get] = a;
 	return {
 		// Initial state
-		step: "hub",
+		step: "draft",
 		workingDir: null,
 		templates: [],
 		lilyFile: null,

@@ -2,6 +2,7 @@
 // Prevents additional console window on Windows in release
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod docx_agent;
 mod draft_spec;
 mod docx_ops;
@@ -13,6 +14,7 @@ mod plan;
 mod provenance;
 mod settings;
 
+use actions::{draft_client_documents, plan_client_documents};
 use docx_agent::{approve_docx_agent_candidate, discard_docx_agent_candidate, run_docx_agent};
 use docx_ops::{get_document_html, load_template_schema, load_template_variables, rename_document};
 use pdf_questionnaire::{
@@ -131,6 +133,8 @@ fn main() {
             apply_questionnaire_update,
             list_reference_documents,
             run_docx_agent,
+            plan_client_documents,
+            draft_client_documents,
             approve_docx_agent_candidate,
             discard_docx_agent_candidate,
             snapshot_document,

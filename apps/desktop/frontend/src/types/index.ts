@@ -85,9 +85,11 @@ export interface AppSettings {
 	agent_command: string | null;
 	agent_model: string | null;
 	agent_repo_dir: string | null;
+	ollama_api_key: string | null;
 }
 
 export type WorkflowStep =
+	| "draft"
 	| "hub"
 	| "clients"
 	| "select-template"

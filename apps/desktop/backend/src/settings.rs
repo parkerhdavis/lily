@@ -65,6 +65,9 @@ pub struct AppSettings {
     /// Directory where the Lily repository and its CLI live, for the agent.
     #[serde(default)]
     pub agent_repo_dir: Option<String>,
+    /// Ollama Cloud credential passed to the drafting CLI as OLLAMA_API_KEY.
+    #[serde(default)]
+    pub ollama_api_key: Option<String>,
 }
 
 fn settings_path() -> Result<PathBuf, String> {
