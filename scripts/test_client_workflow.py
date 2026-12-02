@@ -1,0 +1,577 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import client_workflow
+import lily_cli
+import ollama_agent
+import questionnaire_agent
+
+ANSWERS = {
+	"client": "Alice Example",
+	"values": {"a.client.first_name": "Alice"},
+	"checks": {},
+	"review": [],
+}
+
+OK_VALIDATION = {
+	"ok": True,
+	"page_count": 13,
+	"required_client_name": True,
+	"mismatches": [],
+	"missing_fields": [],
+	"extra_values": [],
+	"empty_fields": [],
+}
+
+WILL = {
+	"id": "doc-will",
+	"template_rel_path": "Will Template.docx",
+	"proposed_filename": "Will - Alice Example.docx",
+	"draft_ready": True,
+}
+GPOA = {
+	"id": "doc-gpoa",
+	"template_rel_path": "GPOA Template.docx",
+	"draft_ready": True,
+}
+HIPAA = {
+	"id": "doc-hipaa",
+	"template_rel_path": "HIPAA Template.docx",
+	"proposed_filename": "HIPAA - Alice Example.docx",
+	"draft_ready": True,
+}
+
+
+class FakeConverter:
+	"""The questionnaire converter's build, validate, and report commands."""
+
+	def __init__(self, validation: dict | None = None) -> None:
+		self.validation = dict(validation or OK_VALIDATION)
+		self.calls: list[tuple] = []
+
+	def build(self, answers: Path, out: Path) -> dict:
+		self.calls.append(("build", str(answers)))
+		out.parent.mkdir(parents=True, exist_ok=True)
+		out.write_bytes(b"%PDF-1.4 built")
+		return {"out": str(out)}
+
+	def validate(self, answers: Path, pdf: Path) -> dict:
+		self.calls.append(("validate", str(pdf)))
+		return dict(self.validation)
+
+	def report(self, answers: Path, out: Path, pdf: Path | None = None) -> dict:
+		self.calls.append(("report", str(out)))
+		out.parent.mkdir(parents=True, exist_ok=True)
+		out.write_text("# Conversion Report\n")
+		return {"out": str(out)}
+
+
+def questionnaire_result(status: str = "converted", ok: bool = True, **extra) -> dict:
+	return {
+		"status": status,
+		"ok": ok,
+		"message": "Built and validated." if ok else "The questionnaire needs review.",
+		"page_count": 13,
+		**extra,
+	}
+
+
+def write_questionnaire(client: Path, review: list | None = None) -> Path:
+	"""Write the answers, the built PDF, and a receipt the gate accepts."""
+	answers = client / questionnaire_agent.ANSWERS_FILE
+	answers.write_text(json.dumps({**ANSWERS, "review": review or []}) + "\n")
+	pdf = client / questionnaire_agent.OUTPUT_PDF
+	pdf.write_bytes(b"%PDF-1.4 built")
+	questionnaire_agent.write_validation_receipt(
+		client,
+		ok=True,
+		status="converted",
+		message="Built and validated.",
+		page_count=13,
+		answers=answers,
+		questionnaire=pdf,
+		validator=OK_VALIDATION,
+	)
+	return answers
+
+
+def record_importer(requirements: list):
+	"""A stand-in for lily_cli.import_questionnaire_record."""
+
+	def importer(client_dir: Path, output_dir: Path) -> Path:
+		output_dir = Path(output_dir)
+		output_dir.mkdir(parents=True, exist_ok=True)
+		path = output_dir / client_workflow.RECORD_FILE
+		path.write_text(
+			json.dumps({"lily_type": "client", "required_documents": requirements})
+		)
+		return path
+
+	return importer
+
+
+def draft_runner(
+	commands: list,
+	*,
+	fail_stems: set[str] | None = None,
+	summary: str = "The document is complete.",
+	flags: list | None = None,
+):
+	"""The drafting CLI's subprocess boundary, writing a review bundle."""
+	fail_stems = fail_stems or set()
+
+	def run(command, environment, timeout):
+		commands.append(list(command))
+		base = Path(command[command.index("--base") + 1])
+		output = Path(command[command.index("--output-dir") + 1])
+		if base.stem in fail_stems:
+			return subprocess.CompletedProcess(
+				command, 1, "", "the drafting agent failed on this document"
+			)
+		output.mkdir(parents=True, exist_ok=True)
+		(output / "review-copy.docx").write_bytes(b"review")
+		(output / "summary.md").write_text(summary + "\n")
+		(output / "flags.json").write_text(
+			json.dumps(
+				flags
+				if flags is not None
+				else [{"severity": "warning", "message": "Confirm the guardian."}]
+			)
+		)
+		return subprocess.CompletedProcess(command, 0, "", "")
+
+	return run
+
+
+class AdvanceTests(unittest.TestCase):
+	def setUp(self) -> None:
+		self.temporary = tempfile.TemporaryDirectory()
+		self.root = Path(self.temporary.name)
+		self.client = self.root / "Flanagan Joint Estate Planning"
+		self.client.mkdir()
+		self.templates = self.root / "Templates"
+		project = self.templates / questionnaire_agent.QUESTIONNAIRE_PROJECT
+		(project / "scripts").mkdir(parents=True)
+		(project / "scripts" / "convert.ts").write_text("// fake converter\n")
+		(project / questionnaire_agent.CURRENT_FORM).write_bytes(b"%PDF-1.4 blank form")
+		for name in ("Will Template.docx", "GPOA Template.docx", "HIPAA Template.docx"):
+			(self.templates / name).write_bytes(b"template")
+		self.run_root = self.root / "run"
+
+	def tearDown(self) -> None:
+		self.temporary.cleanup()
+
+	def ready_engagement(self) -> None:
+		engagement = self.client / "1 - Engagement"
+		engagement.mkdir(parents=True, exist_ok=True)
+		(engagement / "Engagement.json").write_text(
+			json.dumps(
+				{
+					"schema_version": 1,
+					"signed_engagement": True,
+					"payment_received": True,
+					"signing_date": "2026-12-02",
+					"sources": {},
+					"review": [],
+					"source_files": [],
+				}
+			)
+		)
+
+	def draft(self, requirements: list, **kwargs) -> dict:
+		commands = kwargs.pop("commands", [])
+		runner = kwargs.pop("runner", draft_runner(commands))
+		patches = [
+			patch.object(
+				client_workflow,
+				"import_questionnaire_record",
+				side_effect=record_importer(requirements),
+			)
+		]
+		if runner is not None:
+			patches.append(
+				patch.object(client_workflow, "run_draft_command", side_effect=runner)
+			)
+		with contextlib.ExitStack() as stack:
+			for item in patches:
+				stack.enter_context(item)
+			return client_workflow.advance(
+				self.client, self.templates, run_root=self.run_root, **kwargs
+			)
+
+	def test_a_folder_without_answers_converts_the_old_form(self) -> None:
+		self.ready_engagement()
+		converted: list[dict] = []
+
+		def fake_convert(client_dir, templates_dir, **keywords):
+			converted.append(keywords)
+			write_questionnaire(client_dir)
+			return questionnaire_result()
+
+		with (
+			patch.object(client_workflow.questionnaire_agent, "convert", side_effect=fake_convert),
+			patch.object(
+				client_workflow.questionnaire_agent,
+				"rebuild",
+				side_effect=AssertionError("rebuild must not run when no answers exist"),
+			),
+			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([])),
+		):
+			result = client_workflow.advance(
+				self.client, self.templates, run_root=self.run_root, agent_model="test-model"
+			)
+
+		self.assertEqual("complete", result["status"])
+		self.assertTrue(result["ok"])
+		self.assertEqual(1, len(converted))
+		self.assertEqual("test-model", converted[0]["agent_model"])
+		self.assertEqual("converted", result["questionnaire"]["status"])
+		self.assertTrue((self.client / questionnaire_agent.VALIDATION_FILE).is_file())
+
+	def test_existing_answers_are_rebuilt_without_being_rewritten(self) -> None:
+		self.ready_engagement()
+		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers.write_text(json.dumps(ANSWERS) + "\n")
+		before = answers.read_bytes()
+		converter = FakeConverter()
+		commands: list = []
+
+		with (
+			patch.object(
+				client_workflow.questionnaire_agent,
+				"convert",
+				side_effect=AssertionError("convert must not run when answers exist"),
+			),
+			patch.object(
+				client_workflow, "import_questionnaire_record", side_effect=record_importer([WILL])
+			),
+			patch.object(client_workflow, "run_draft_command", side_effect=draft_runner(commands)),
+		):
+			result = client_workflow.advance(
+				self.client, self.templates, run_root=self.run_root, converter=converter
+			)
+
+		self.assertEqual(before, answers.read_bytes())
+		self.assertEqual(["build", "validate", "report"], [call[0] for call in converter.calls])
+		self.assertEqual("drafted", result["status"])
+		self.assertTrue((self.client / "Questionnaire.pdf").is_file())
+		self.assertTrue((self.client / questionnaire_agent.VALIDATION_FILE).is_file())
+		self.assertEqual(1, len(commands))
+
+	def test_a_validation_failure_stops_before_the_engagement(self) -> None:
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		converter = FakeConverter(
+			{
+				"ok": False,
+				"page_count": 12,
+				"mismatches": [
+					{"field": "a.client.first_name", "note": 'expected "Alice", read "Alicia"'}
+				],
+			}
+		)
+		with (
+			patch.object(
+				client_workflow.engagement_agent,
+				"run_engagement_agent",
+				side_effect=AssertionError("a failed validation must stop the run"),
+			),
+			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([WILL])),
+		):
+			result = client_workflow.advance(
+				self.client, self.templates, run_root=self.run_root, converter=converter
+			)
+
+		self.assertEqual("needs_review", result["status"])
+		self.assertFalse(result["ok"])
+		self.assertEqual("questionnaire", result["stage"])
+		self.assertFalse(result["questionnaire"]["ok"])
+		self.assertIn("did not validate", result["message"])
+		self.assertIsNone(result["engagement"])
+		self.assertEqual([], result["documents"])
+		self.assertEqual([], list((self.client / "2 - Drafts").iterdir()))
+
+	def test_an_unresolved_review_item_stops_before_the_engagement(self) -> None:
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(
+			json.dumps(
+				{
+					**ANSWERS,
+					"review": [{"field": "a.client.dob", "note": "The date is illegible."}],
+				}
+			)
+			+ "\n"
+		)
+		with (
+			patch.object(
+				client_workflow.engagement_agent,
+				"run_engagement_agent",
+				side_effect=AssertionError("a review item must stop the run"),
+			),
+			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([WILL])),
+		):
+			result = client_workflow.advance(
+				self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+			)
+
+		self.assertEqual("needs_review", result["status"])
+		self.assertEqual("questionnaire-review", result["stage"])
+		self.assertIn("a.client.dob: The date is illegible.", result["message"])
+		self.assertIsNone(result["engagement"])
+
+	def test_an_engagement_that_is_not_ready_stops_before_drafting(self) -> None:
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		with (
+			patch.object(
+				client_workflow,
+				"run_draft_command",
+				side_effect=AssertionError("a held engagement must not draft"),
+			),
+			patch.object(client_workflow, "import_questionnaire_record", side_effect=record_importer([WILL])),
+		):
+			result = client_workflow.advance(
+				self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+			)
+
+		self.assertEqual("needs_review", result["status"])
+		self.assertEqual("engagement", result["stage"])
+		self.assertEqual("no_evidence", result["engagement"]["status"])
+		self.assertFalse(result["engagement"]["ready"])
+		self.assertIn("engagement record is not ready", result["message"])
+		self.assertIn("payment", result["message"])
+		self.assertEqual([], result["documents"])
+
+	def test_every_ready_unfiled_document_is_drafted_and_filed(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		drafts = self.client / "2 - Drafts"
+		drafts.mkdir()
+		filed = drafts / "HIPAA - Alice Example (review).docx"
+		filed.write_bytes(b"filed earlier")
+		commands: list = []
+
+		result = self.draft([WILL, GPOA, HIPAA], commands=commands, converter=FakeConverter())
+
+		self.assertEqual("drafted", result["status"])
+		self.assertTrue(result["ok"])
+		self.assertEqual(2, len(commands))
+		bases = [Path(command[command.index("--base") + 1]).name for command in commands]
+		self.assertEqual(["Will Template.docx", "GPOA Template.docx"], bases)
+		self.assertTrue((drafts / "Will - Alice Example (review).docx").is_file())
+		self.assertTrue((drafts / "GPOA Template (review).docx").is_file())
+		self.assertEqual(b"filed earlier", filed.read_bytes())
+
+		rows = {row["id"]: row for row in result["documents"]}
+		self.assertEqual("drafted", rows["doc-will"]["status"])
+		self.assertEqual("drafted", rows["doc-gpoa"]["status"])
+		self.assertEqual("filed", rows["doc-hipaa"]["status"])
+		self.assertTrue(rows["doc-hipaa"]["skipped"])
+
+		# Every document was handed the same guidance, in both date forms.
+		guidance_paths = {
+			command[command.index("--guidance") + 1] for command in commands
+		}
+		self.assertEqual(1, len(guidance_paths))
+		guidance = Path(guidance_paths.pop()).read_text()
+		self.assertIn("ISO: 2026-12-02", guidance)
+		self.assertIn("Written: December 2, 2026", guidance)
+		for command in commands:
+			self.assertEqual(
+				ollama_agent.DEFAULT_MODEL, command[command.index("--agent-model") + 1]
+			)
+			self.assertEqual("ollama", command[command.index("--agent-backend") + 1])
+
+		notes = Path(result["review_notes"]).read_text()
+		self.assertIn("## Will - Alice Example.docx", notes)
+		self.assertIn("## GPOA Template.docx", notes)
+		self.assertIn("Status: Drafted", notes)
+		self.assertIn("The document is complete.", notes)
+		self.assertIn("Confirm the guardian.", notes)
+		self.assertIn("December 2, 2026 (2026-12-02)", notes)
+		self.assertNotIn("HIPAA", notes)
+
+	def test_a_failed_document_still_drafts_the_ones_after_it(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		commands: list = []
+
+		result = self.draft(
+			[WILL, GPOA],
+			commands=commands,
+			runner=draft_runner(commands, fail_stems={"Will Template"}),
+			converter=FakeConverter(),
+		)
+
+		self.assertEqual("failed", result["status"])
+		self.assertFalse(result["ok"])
+		self.assertEqual(2, len(commands))
+		rows = {row["id"]: row for row in result["documents"]}
+		self.assertEqual("failed", rows["doc-will"]["status"])
+		self.assertIn("the drafting agent failed", rows["doc-will"]["message"])
+		self.assertEqual("drafted", rows["doc-gpoa"]["status"])
+		self.assertTrue(
+			(self.client / "2 - Drafts" / "GPOA Template (review).docx").is_file()
+		)
+
+		notes = Path(result["review_notes"]).read_text()
+		self.assertIn("Status: Failed", notes)
+		self.assertIn("the drafting agent failed on this document", notes)
+		self.assertIn("Status: Drafted", notes)
+		self.assertIn("1 drafted, 1 failed", notes)
+
+	def test_repeat_advance_is_idempotent(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		first = self.draft([WILL, GPOA], converter=FakeConverter())
+		self.assertEqual("drafted", first["status"])
+		answers_before = (self.client / questionnaire_agent.ANSWERS_FILE).read_bytes()
+		notes_before = Path(first["review_notes"]).read_bytes()
+
+		with patch.object(
+			client_workflow,
+			"run_draft_command",
+			side_effect=AssertionError("a filed document must not be drafted again"),
+		):
+			second = self.draft([WILL, GPOA], runner=None, converter=FakeConverter())
+
+		self.assertEqual("complete", second["status"])
+		self.assertTrue(second["ok"])
+		self.assertEqual(
+			answers_before,
+			(self.client / questionnaire_agent.ANSWERS_FILE).read_bytes(),
+		)
+		self.assertEqual(notes_before, Path(first["review_notes"]).read_bytes())
+		self.assertTrue(all(row["status"] == "filed" for row in second["documents"]))
+
+	def test_old_stage_names_are_renamed_in_place(self) -> None:
+		(self.client / "0 - Source Files").mkdir()
+		(self.client / "0 - Source Files" / "Old Notes.md").write_text("client material")
+		(self.client / "1 - Drafts").mkdir()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+
+		result = client_workflow.advance(
+			self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+		)
+
+		self.assertEqual("needs_review", result["status"])
+		self.assertEqual("engagement", result["stage"])
+		self.assertFalse((self.client / "0 - Source Files").exists())
+		self.assertTrue((self.client / "0 - Information" / "Old Notes.md").is_file())
+		self.assertFalse((self.client / "1 - Drafts").exists())
+		self.assertTrue((self.client / "2 - Drafts").is_dir())
+		self.assertTrue((self.client / "1 - Engagement").is_dir())
+		self.assertTrue((self.client / "3 - Signed").is_dir())
+
+	def test_conflicting_stage_names_stop_with_a_readable_gate(self) -> None:
+		(self.client / "1 - Drafts").mkdir()
+		(self.client / "2 - Drafts").mkdir()
+
+		result = client_workflow.advance(self.client, self.templates, run_root=self.run_root)
+
+		self.assertEqual("needs_review", result["status"])
+		self.assertFalse(result["ok"])
+		self.assertEqual("stages", result["stage"])
+		self.assertIn("1 - Drafts", result["message"])
+		self.assertIn("2 - Drafts", result["message"])
+		self.assertIn("Merge them by hand", result["message"])
+		self.assertTrue((self.client / "1 - Drafts").is_dir())
+		self.assertFalse((self.client / "0 - Information").exists())
+
+	def test_a_record_that_cannot_be_imported_is_a_structured_failure(self) -> None:
+		self.ready_engagement()
+		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+
+		def fail_import(client_dir: Path, output_dir: Path) -> Path:
+			print(
+				json.dumps({"error": "No Questionnaire.pdf in the client folder"}),
+				file=sys.stderr,
+			)
+			raise SystemExit(1)
+
+		with patch.object(client_workflow, "import_questionnaire_record", side_effect=fail_import):
+			result = client_workflow.advance(
+				self.client, self.templates, run_root=self.run_root, converter=FakeConverter()
+			)
+
+		self.assertEqual("failed", result["status"])
+		self.assertEqual("record", result["stage"])
+		self.assertIn("No Questionnaire.pdf in the client folder", result["message"])
+
+
+class ClientAdvanceCliTests(unittest.TestCase):
+	def test_the_parser_and_command_print_json_and_exit_nonzero_for_needs_review(self) -> None:
+		parsed = lily_cli.build_parser().parse_args(
+			["client", "advance", "--client-dir", "c", "--templates-dir", "t"]
+		)
+		self.assertIs(lily_cli.command_client_advance, parsed.func)
+		self.assertIsNone(parsed.agent_model)
+		self.assertEqual(1800, parsed.timeout)
+
+		result = {"status": "needs_review", "ok": False, "message": "held at the gate"}
+		stdout = io.StringIO()
+		with (
+			patch.object(client_workflow, "advance", return_value=result) as advance,
+			contextlib.redirect_stdout(stdout),
+		):
+			with self.assertRaises(SystemExit) as context:
+				lily_cli.command_client_advance(parsed)
+		self.assertNotEqual(0, context.exception.code)
+		self.assertEqual("needs_review", json.loads(stdout.getvalue())["status"])
+		advance.assert_called_once()
+
+
+class QuestionnaireRecordImportTests(unittest.TestCase):
+	def test_the_importer_creates_the_output_directory_before_writing(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary)
+			client = root / "Client"
+			client.mkdir()
+			questionnaire = client / "Questionnaire.pdf"
+			questionnaire.write_bytes(b"%PDF-1.4 questionnaire")
+			binary = root / "bin" / "lily-render"
+			binary.parent.mkdir()
+			binary.write_bytes(b"#!/bin/sh\n")
+			output_dir = root / "run" / "record"
+			record = {"lily_type": "client", "required_documents": []}
+			with (
+				patch.object(lily_cli, "resolve_render_binary", return_value=binary),
+				patch.object(
+					lily_cli.subprocess,
+					"run",
+					return_value=subprocess.CompletedProcess(
+						[str(binary)], 0, json.dumps(record), ""
+					),
+				) as run,
+			):
+				path = lily_cli.import_questionnaire_record(client, output_dir)
+
+			self.assertTrue(output_dir.is_dir())
+			self.assertEqual(output_dir / "client-record.lily", path)
+			self.assertTrue(path.is_file())
+			self.assertEqual(record, json.loads(path.read_text(encoding="utf-8")))
+			self.assertEqual(
+				[str(binary), "--questionnaire", str(questionnaire)],
+				run.call_args.args[0],
+			)
+
+
+class HelperTests(unittest.TestCase):
+	def test_long_failure_text_keeps_its_tail(self) -> None:
+		text = "x" * 2000 + "\nfinal line"
+		kept = client_workflow.last_lines(text, 100)
+		self.assertTrue(kept.endswith("final line"))
+		self.assertLessEqual(len(kept), 100)
+		self.assertEqual("no newline", client_workflow.last_lines("no newline", 100))
+
+
+if __name__ == "__main__":
+	unittest.main()

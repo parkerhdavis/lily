@@ -10,6 +10,7 @@ plan, clause, render, and audit commands remain available for the old engine.
 
 Usage:
 	scripts/lily client show <client-dir>
+	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily template inspect <template.docx>
 	scripts/lily template schema <templates-dir> <relative-path>
 	scripts/lily docx text <document.docx>
@@ -269,6 +270,20 @@ def command_client_show(args) -> None:
 	print(json.dumps(payload, indent=2))
 
 
+def command_client_advance(args) -> None:
+	import client_workflow
+
+	result = client_workflow.advance(
+		Path(args.client_dir).expanduser(),
+		Path(args.templates_dir).expanduser(),
+		agent_model=args.agent_model,
+		timeout=args.timeout,
+	)
+	print(json.dumps(result, indent=2))
+	if result.get("status") not in {"drafted", "complete"}:
+		raise SystemExit(1)
+
+
 def command_template_inspect(args) -> None:
 	docx_path = Path(args.template).expanduser().resolve()
 	if not docx_path.is_file():
@@ -472,6 +487,7 @@ def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
 	if not isinstance(record, dict) or record.get("lily_type") != "client":
 		fail(f"lily-render printed an unusable client record for {questionnaire}")
 	path = output_dir / "client-record.lily"
+	path.parent.mkdir(parents=True, exist_ok=True)
 	path.write_text(json.dumps(record, indent=2) + "\n")
 	return path
 
@@ -1904,6 +1920,32 @@ def command_doctor(args) -> None:
 		raise SystemExit(1)
 
 
+def command_questionnaire_convert(args) -> None:
+	import questionnaire_agent
+
+	result = questionnaire_agent.convert(
+		Path(args.client_dir),
+		Path(args.templates_dir),
+		agent_model=args.agent_model,
+		timeout=args.timeout,
+	)
+	print(json.dumps(result, indent=2))
+	if result.get("status") != "converted" or not result.get("ok"):
+		raise SystemExit(1)
+
+
+def command_questionnaire_rebuild(args) -> None:
+	import questionnaire_agent
+
+	result = questionnaire_agent.rebuild(
+		Path(args.client_dir),
+		Path(args.templates_dir),
+	)
+	print(json.dumps(result, indent=2))
+	if result.get("status") != "converted" or not result.get("ok"):
+		raise SystemExit(1)
+
+
 def build_parser() -> argparse.ArgumentParser:
 	parser = argparse.ArgumentParser(
 		prog="lily",
@@ -1916,6 +1958,16 @@ def build_parser() -> argparse.ArgumentParser:
 	client_show = client_sub.add_parser("show", help="Print the .lily client and a derived summary")
 	client_show.add_argument("client_dir")
 	client_show.set_defaults(func=command_client_show)
+
+	client_advance = client_sub.add_parser(
+		"advance",
+		help="Run the folder's whole workflow as far as its files allow",
+	)
+	client_advance.add_argument("--client-dir", required=True, help="The client folder")
+	client_advance.add_argument("--templates-dir", required=True, help="The template library")
+	client_advance.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
+	client_advance.add_argument("--timeout", type=int, default=1800)
+	client_advance.set_defaults(func=command_client_advance)
 
 	template = subparsers.add_parser("template", help="Inspect templates and template schemas")
 	template_sub = template.add_subparsers(dest="template_command", required=True)
@@ -2008,6 +2060,35 @@ def build_parser() -> argparse.ArgumentParser:
 	docx_draft_agent.add_argument("--timeout", type=int, default=1800)
 	docx_draft_agent.add_argument("--dpi", type=int, default=110)
 	docx_draft_agent.set_defaults(func=command_docx_draft_agent)
+
+	questionnaire = subparsers.add_parser(
+		"questionnaire", help="Convert an old questionnaire or rebuild from edited answers"
+	)
+	questionnaire_sub = questionnaire.add_subparsers(dest="questionnaire_command", required=True)
+	questionnaire_convert = questionnaire_sub.add_parser(
+		"convert", help="Read the folder's old questionnaire into the current form"
+	)
+	questionnaire_convert.add_argument(
+		"--client-dir", required=True, help="Client folder holding the old questionnaire"
+	)
+	questionnaire_convert.add_argument(
+		"--templates-dir", required=True, help="Template library holding 00 - Questionnaire"
+	)
+	questionnaire_convert.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
+	questionnaire_convert.add_argument("--timeout", type=int, default=1800)
+	questionnaire_convert.set_defaults(func=command_questionnaire_convert)
+
+	questionnaire_rebuild = questionnaire_sub.add_parser(
+		"rebuild",
+		help="Build Questionnaire.pdf from the root answers and regenerate the report",
+	)
+	questionnaire_rebuild.add_argument(
+		"--client-dir", required=True, help="Client folder holding Questionnaire Answers.json"
+	)
+	questionnaire_rebuild.add_argument(
+		"--templates-dir", required=True, help="Template library holding 00 - Questionnaire"
+	)
+	questionnaire_rebuild.set_defaults(func=command_questionnaire_rebuild)
 
 	plan = subparsers.add_parser("plan", help="Validate and render document plans")
 	plan_sub = plan.add_subparsers(dest="plan_command", required=True)
