@@ -34,6 +34,12 @@ scripts/lily docx draft-agent --base "/path/to/Template.docx" \
   --client-dir "/path/to/client" --guidance "/path/to/guidance.md" \
   --output-dir ".tmp/draft/agent"
 
+# Build the current questionnaire from an old form, or rebuild after editing answers
+scripts/lily questionnaire convert --client-dir "/path/to/client" \
+  --templates-dir "/path/to/Templates"
+scripts/lily questionnaire rebuild --client-dir "/path/to/client" \
+  --templates-dir "/path/to/Templates"
+
 # Build a tracked-changes review copy of a finished draft
 scripts/lily docx tracked --base "/path/to/Template.docx" \
   --candidate ".tmp/draft/candidate.docx" --output ".tmp/draft/review.docx"
@@ -84,6 +90,18 @@ The default `--agent-backend ollama` calls Ollama Cloud directly at `https://oll
 
 Drafting inputs come from the client folder, the template, and the template's own sidecars. The Ollama path imports the folder's `Questionnaire.pdf` through `lily-render --questionnaire`, so the client record is current and no `.lily` file is needed; the opencode path still reads one. Only drafting-relevant client fields are sent. A template's optional `<name>.instructions.md` sidecar is read automatically beside `--guidance` files, and approved snippets resolve only inside the sibling `<name> Snippets/` directory.
 
+## Questionnaire Conversion and Rebuild
+
+`questionnaire convert` inspects the client folder and picks the old form. A fillable PDF goes through `read` and `map-legacy` with no model call. A scanned or flat-text PDF is rendered page by page and transcribed with vision tool calls; a DOCX is converted to PDF with headless LibreOffice first and then read the same way. Every path ends by building `Questionnaire.pdf`, validating it against the answers, and writing `Conversion Report.md`, all beside `Questionnaire Answers.json` at the client root.
+
+Transcription is one validating tool, `submit_transcription`. It accepts `values`, `checks`, `sources`, `review`, and `inferred`. Field names come from reading the current blank form, every value and checked box needs page provenance, and an unknown field, malformed value, missing source, or malformed review item is returned to the model as a correction. Only non-empty values and true checks are persisted. A field inferred from the form's structure must also appear in `inferred`; each one becomes a review item marked `Inferred`. Anything illegible, ambiguous, missing, or a legal-intent question stays in `review`.
+
+Long questionnaires are transcribed in page groups, and a group whose output truncates is split in half recursively. The merged result keeps a field only when the page groups agree. A real cross-page conflict drops the value, records no guessed answer, and becomes a review item naming both sources.
+
+`Questionnaire Answers.json` is the attorney's record. `questionnaire rebuild` reads it, builds, validates, and regenerates the report without rediscovering fields or rewriting the answers. The converter's `validate` exits 1 with JSON when the built form does not match the answers; the CLI treats that as a normal `needs_review` outcome with a report rather than a process failure. Both commands print a structured result (`status`, `questionnaire`, `kind`, `report`, `answers`, `page_count`, `ok`, `review`, `mismatches`, `message`) and exit non-zero unless the status is `converted`.
+
+Scanned and Word transcription needs poppler (`pdftoppm`, and `pdftotext` when the PDF has text), LibreOffice for a DOCX, and `OLLAMA_API_KEY`. Fillable conversion needs only Bun and the project's dependencies.
+
 ## Release
 
 `scripts/release.py` owns the version files. `make release V=X.Y.Z` updates `package.json`, the frontend `package.json`, `Cargo.toml`, `tauri.conf.json`, and the `lily` entry in `Cargo.lock`, then commits `Bump version to X.Y.Z`. After that bump merges, `make release-tag V=X.Y.Z` tags `origin/main` with the annotated version tag. Push the tag to start the release workflow.
@@ -94,8 +112,9 @@ Drafting inputs come from the client folder, the template, and the template's ow
 
 - `LILY_RENDER_BIN` overrides the `lily-render` path. The default is `target/debug/lily-render` at the repository root. `docx draft-agent` uses it to import the client questionnaire, and `plan render`, `draft`, `review`, and `doctor --strict` use it to render plans.
 - `LILY_TEMPLATES` overrides the template library path. The default is `~/Carelaw/carelaw-lily/Templates`.
-- `OLLAMA_API_KEY` supplies the Ollama Cloud key for the drafting run. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
-- `review` also needs `pdftotext` for page text statistics; `layout` and `review` need LibreOffice and `pdftoppm`.
+- `LILY_BUN` overrides the Bun binary the questionnaire converter runs through. `LILY_LIBREOFFICE` overrides LibreOffice for a DOCX questionnaire.
+- `OLLAMA_API_KEY` supplies the Ollama Cloud key for the drafting run and for questionnaire transcription. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
+- `review` also needs `pdftotext` for page text statistics; `layout` and `review` need LibreOffice and `pdftoppm`. `questionnaire convert` needs `pdftoppm` for every transcribed form, `pdftotext` when the PDF carries text, and LibreOffice for a DOCX.
 - `review-agent` runs `opencode` by default, or `LILY_AGENT_COMMAND`, and writes `agent-flags.json` and `agent-summary.md` into the bundle.
 
 Build the renderer before using `docx draft-agent`, `plan render`, `draft`, `review`, or `doctor --strict`:

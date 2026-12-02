@@ -41,7 +41,9 @@ use lily_file::{
 use history::{
     diff_document_versions, list_document_versions, restore_document_version, snapshot_document,
 };
-use questionnaire::convert_client_questionnaire;
+use questionnaire::{
+    convert_client_questionnaire, questionnaire_has_answers, rebuild_client_questionnaire,
+};
 use settings::{load_settings, save_settings};
 use tidy::{apply_folder_tidy, plan_folder_tidy};
 use tauri::Manager;
@@ -142,6 +144,8 @@ fn main() {
             plan_folder_tidy,
             apply_folder_tidy,
             convert_client_questionnaire,
+            rebuild_client_questionnaire,
+            questionnaire_has_answers,
             approve_docx_agent_candidate,
             discard_docx_agent_candidate,
             snapshot_document,
