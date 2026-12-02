@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 import ActionNav from "@/components/ActionNav";
 import SectionHeading from "@/components/ui/SectionHeading";
+import { useActionStore } from "@/stores/actionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { extractFolderName } from "@/utils/path";
 
@@ -36,7 +37,7 @@ const DRAFTS_DIRECTORY = "1 - Drafts";
 
 export default function DraftAction() {
 	const { settings, save } = useSettingsStore();
-	const [folder, setFolder] = useState<string | null>(null);
+	const folder = useActionStore((state) => state.folder);
 	const [plan, setPlan] = useState<PlannedDocument[]>([]);
 	const [selected, setSelected] = useState<Set<string>>(new Set());
 	const [loading, setLoading] = useState(false);
@@ -105,14 +106,6 @@ export default function DraftAction() {
 		await save({ templates_dir: picked });
 	};
 
-	const chooseFolder = async () => {
-		const picked = await open({ directory: true, multiple: false });
-		if (typeof picked !== "string") return;
-		setFolder(picked);
-		setOutcomes(null);
-		await save({ last_working_dir: picked });
-	};
-
 	const toggle = (templateRelPath: string) => {
 		setSelected((current) => {
 			const next = new Set(current);
@@ -168,22 +161,14 @@ export default function DraftAction() {
 				<header className="flex flex-col gap-2">
 					<h1 className="text-2xl font-semibold">Draft documents</h1>
 					<p className="text-sm text-base-content/70">
-						Pick a client folder with its questionnaire. Lily drafts each
-						document from the template and files a review copy in the folder's
-						drafts.
+						Lily drafts each document the questionnaire calls for from its
+						template, reviews every page, and files a review copy in the
+						folder's drafts.
 					</p>
 				</header>
 
 				<section className="flex flex-col gap-3 rounded-lg border border-base-300 p-4">
-					<SectionHeading>Client folder</SectionHeading>
-					<div className="flex items-center gap-3">
-						<button className="btn btn-outline btn-sm" onClick={chooseFolder}>
-							Choose folder
-						</button>
-						<span className="truncate text-sm text-base-content/70">
-							{folder ? extractFolderName(folder) : "No folder selected"}
-						</span>
-					</div>
+					<SectionHeading>Drafting setup</SectionHeading>
 					<div className="flex items-center gap-3">
 						<button className="btn btn-ghost btn-xs" onClick={chooseTemplates}>
 							{templatesDir

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
 import { useState } from "react";
 import ActionNav from "@/components/ActionNav";
 import SectionHeading from "@/components/ui/SectionHeading";
+import { useActionStore } from "@/stores/actionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
-import { extractFolderName } from "@/utils/path";
 
 interface ConversionOutcome {
 	status: "converted" | "needs_transcription" | string;
@@ -20,19 +19,11 @@ interface ConversionOutcome {
 }
 
 export default function QuestionnaireAction() {
-	const { settings, save } = useSettingsStore();
-	const [folder, setFolder] = useState<string | null>(null);
+	const { settings } = useSettingsStore();
+	const folder = useActionStore((state) => state.folder);
 	const [running, setRunning] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [outcome, setOutcome] = useState<ConversionOutcome | null>(null);
-
-	const chooseFolder = async () => {
-		const picked = await open({ directory: true, multiple: false });
-		if (typeof picked !== "string") return;
-		setFolder(picked);
-		setOutcome(null);
-		await save({ last_working_dir: picked });
-	};
 
 	const convert = async () => {
 		if (!folder) return;
@@ -69,15 +60,6 @@ export default function QuestionnaireAction() {
 						everything the new form could not hold.
 					</p>
 				</header>
-
-				<section className="flex items-center gap-3">
-					<button className="btn btn-outline btn-sm" onClick={chooseFolder}>
-						Choose folder
-					</button>
-					<span className="truncate text-sm text-base-content/70">
-						{folder ? extractFolderName(folder) : "No folder selected"}
-					</span>
-				</section>
 
 				{!settings.templates_dir && (
 					<p className="text-sm text-warning">

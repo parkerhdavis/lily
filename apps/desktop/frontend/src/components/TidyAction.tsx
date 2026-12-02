@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 import ActionNav from "@/components/ActionNav";
 import SectionHeading from "@/components/ui/SectionHeading";
-import { useSettingsStore } from "@/stores/settingsStore";
-import { extractFolderName } from "@/utils/path";
+import { useActionStore } from "@/stores/actionStore";
 
 interface TidyOperation {
 	kind: string;
@@ -27,8 +25,7 @@ function short(path: string): string {
 }
 
 export default function TidyAction() {
-	const { save } = useSettingsStore();
-	const [folder, setFolder] = useState<string | null>(null);
+	const folder = useActionStore((state) => state.folder);
 	const [plan, setPlan] = useState<TidyOperation[]>([]);
 	const [selected, setSelected] = useState<Set<number>>(new Set());
 	const [loading, setLoading] = useState(false);
@@ -61,13 +58,6 @@ export default function TidyAction() {
 		if (folder) void loadPlan(folder);
 	}, [folder, loadPlan]);
 
-	const chooseFolder = async () => {
-		const picked = await open({ directory: true, multiple: false });
-		if (typeof picked !== "string") return;
-		setFolder(picked);
-		await save({ last_working_dir: picked });
-	};
-
 	const toggle = (index: number) => {
 		setSelected((current) => {
 			const next = new Set(current);
@@ -97,37 +87,18 @@ export default function TidyAction() {
 		}
 	};
 
-	const revealFolder = async () => {
-		if (!folder) return;
-		await invoke("open_file_in_os", { filePath: folder });
-	};
-
 	return (
 		<div className="h-full overflow-y-auto">
 			<div className="mx-auto flex max-w-4xl flex-col gap-6 p-8">
 				<ActionNav />
 				<header className="flex flex-col gap-2">
-					<h1 className="text-2xl font-semibold">Tidy a client folder</h1>
+					<h1 className="text-2xl font-semibold">Organize a client folder</h1>
 					<p className="text-sm text-base-content/70">
-						Lily proposes the moves and renames that put a folder in the shape
-						the other actions expect. Nothing happens until you apply the
+						Lily proposes the moves and renames that put the folder in the shape
+						the next two actions expect. Nothing happens until you apply the
 						proposal.
 					</p>
 				</header>
-
-				<section className="flex items-center gap-3">
-					<button className="btn btn-outline btn-sm" onClick={chooseFolder}>
-						Choose folder
-					</button>
-					<span className="truncate text-sm text-base-content/70">
-						{folder ? extractFolderName(folder) : "No folder selected"}
-					</span>
-					{folder && (
-						<button className="btn btn-ghost btn-xs" onClick={revealFolder}>
-							Reveal
-						</button>
-					)}
-				</section>
 
 				{error && (
 					<div className="rounded-lg border border-error/40 bg-error/10 p-3 text-sm whitespace-pre-wrap">

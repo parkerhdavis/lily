@@ -126,12 +126,12 @@ export default function App() {
 
 	const page = (() => {
 		switch (step) {
-			case "draft":
-				return <DraftAction />;
+			case "organize":
+				return <TidyAction />;
 			case "questionnaire":
 				return <QuestionnaireAction />;
-			case "tidy":
-				return <TidyAction />;
+			case "drafting":
+				return <DraftAction />;
 			case "hub":
 				return <LilyHub />;
 			case "clients":
