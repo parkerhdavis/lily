@@ -173,9 +173,13 @@ pub fn load_engagement(folder: &Path) -> Result<Option<EngagementRecord>, String
     }
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("Failed to read {}: {}", path.display(), error))?;
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|error| format!("{} is not a readable engagement record: {}", path.display(), error))
+    serde_json::from_str(&text).map(Some).map_err(|error| {
+        format!(
+            "{} is not a readable engagement record: {}",
+            path.display(),
+            error
+        )
+    })
 }
 
 /// The result of reading the engagement folder again.
@@ -232,7 +236,10 @@ pub fn detect_client_engagement(
         .arg(&folder)
         .arg("--timeout")
         .arg(ENGAGEMENT_TIMEOUT);
-    if let Some(model) = agent_model.as_deref().filter(|value| !value.trim().is_empty()) {
+    if let Some(model) = agent_model
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
         command.arg("--model").arg(model);
     }
     if let Some(key) = api_key.as_deref().filter(|value| !value.trim().is_empty()) {
@@ -256,9 +263,12 @@ pub fn detect_client_engagement(
     }
     let record = load_engagement(&folder)?;
     let readiness = readiness(record.as_ref());
-    let record_path = record
-        .as_ref()
-        .map(|_| engagement.join(ENGAGEMENT_RECORD).to_string_lossy().to_string());
+    let record_path = record.as_ref().map(|_| {
+        engagement
+            .join(ENGAGEMENT_RECORD)
+            .to_string_lossy()
+            .to_string()
+    });
     let message = if readiness.ready {
         "Engagement is ready.".to_string()
     } else {
@@ -266,8 +276,14 @@ pub fn detect_client_engagement(
     };
     Ok(EngagementDetection {
         ready: readiness.ready,
-        signed_engagement: record.as_ref().map(|value| value.signed_engagement).unwrap_or(false),
-        payment_received: record.as_ref().map(|value| value.payment_received).unwrap_or(false),
+        signed_engagement: record
+            .as_ref()
+            .map(|value| value.signed_engagement)
+            .unwrap_or(false),
+        payment_received: record
+            .as_ref()
+            .map(|value| value.payment_received)
+            .unwrap_or(false),
         signing_date: record
             .as_ref()
             .map(|value| value.signing_date.clone())

@@ -24,14 +24,16 @@ const SOURCE_STAGING_DIR: &str = "SOURCE";
 const CATEGORY_NAMES: [(&str, &[&str]); 2] = [
     (
         "Prior Documents",
-        &["prior doc", "prior docs", "prior documents", "previous docs"],
+        &[
+            "prior doc",
+            "prior docs",
+            "prior documents",
+            "previous docs",
+        ],
     ),
     (
         "Correspondence and Notes",
-        &[
-            "correspondence and notes",
-            "notes and correspondence",
-        ],
+        &["correspondence and notes", "notes and correspondence"],
     ),
 ];
 
@@ -107,7 +109,8 @@ fn canonical_category(name: &str) -> Option<&'static str> {
 
 /// Whether a DOCX carries tracked revisions, which is what marks a review copy.
 fn has_revisions(path: &Path) -> Result<bool, String> {
-    let file = File::open(path).map_err(|error| format!("Failed to read {}: {}", path.display(), error))?;
+    let file = File::open(path)
+        .map_err(|error| format!("Failed to read {}: {}", path.display(), error))?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| format!("Not a DOCX package: {}", error))?;
     let mut document = String::new();
@@ -424,7 +427,8 @@ mod tests {
     use uuid::Uuid;
 
     fn temp_folder(label: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("lily-tidy-{}-{}", label, Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("lily-tidy-{}-{}", label, Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
         directory
     }
@@ -469,7 +473,12 @@ mod tests {
         fs::write(folder.join("Questionnaire.pdf"), b"%PDF").unwrap();
         fs::write(folder.join("notes.txt"), b"note").unwrap();
         fs::create_dir_all(folder.join(INFORMATION_DIR).join("Prior Docs")).unwrap();
-        fs::create_dir_all(folder.join(INFORMATION_DIR).join("Notes and Correspondence")).unwrap();
+        fs::create_dir_all(
+            folder
+                .join(INFORMATION_DIR)
+                .join("Notes and Correspondence"),
+        )
+        .unwrap();
 
         let operations = plan_folder_tidy(display(&folder)).unwrap();
         let kinds = names(&operations);
@@ -519,9 +528,16 @@ mod tests {
         fs::create_dir_all(folder.join(LEGACY_SOURCE_DIR)).unwrap();
         fs::write(folder.join(LEGACY_SOURCE_DIR).join("old.pdf"), b"old").unwrap();
         fs::create_dir_all(folder.join(LEGACY_DRAFTS_DIR)).unwrap();
-        write_docx(&folder.join(LEGACY_DRAFTS_DIR).join("Will - Client.docx"), false);
+        write_docx(
+            &folder.join(LEGACY_DRAFTS_DIR).join("Will - Client.docx"),
+            false,
+        );
         fs::create_dir_all(folder.join(LEGACY_EXECUTED_DIR)).unwrap();
-        fs::write(folder.join(LEGACY_EXECUTED_DIR).join("Signed Will.pdf"), b"signed").unwrap();
+        fs::write(
+            folder.join(LEGACY_EXECUTED_DIR).join("Signed Will.pdf"),
+            b"signed",
+        )
+        .unwrap();
 
         let operations = plan_folder_tidy(display(&folder)).unwrap();
         let first_migration = operations
@@ -563,7 +579,12 @@ mod tests {
 
         let operations = plan_folder_tidy(display(&folder)).unwrap();
         let results = apply_folder_tidy(display(&folder), operations.clone()).unwrap();
-        assert!(results.iter().all(|result| result.ok), "{:?}\n{:?}", names(&operations), results);
+        assert!(
+            results.iter().all(|result| result.ok),
+            "{:?}\n{:?}",
+            names(&operations),
+            results
+        );
 
         assert!(folder.join(DRAFTS_DIR).join("Old.docx").is_file());
         assert!(folder.join(DRAFTS_DIR).join("New.docx").is_file());
@@ -614,19 +635,21 @@ mod tests {
 
         let operations = plan_folder_tidy(display(&folder)).unwrap();
         let information = folder.join(INFORMATION_DIR);
-        for operation in operations.iter().filter(|operation| operation.kind == "move") {
+        for operation in operations
+            .iter()
+            .filter(|operation| operation.kind == "move")
+        {
             let destination = PathBuf::from(&operation.to);
             assert!(
-                !destination.starts_with(&information) || !is_stage_name(
-                    destination.file_name().unwrap().to_str().unwrap()
-                ),
+                !destination.starts_with(&information)
+                    || !is_stage_name(destination.file_name().unwrap().to_str().unwrap()),
                 "a stage folder was nested inside Information: {:?}",
                 operation
             );
         }
-        assert!(operations.iter().any(|operation| {
-            operation.kind == "move" && operation.to.ends_with("loose.txt")
-        }));
+        assert!(operations
+            .iter()
+            .any(|operation| { operation.kind == "move" && operation.to.ends_with("loose.txt") }));
         let _ = fs::remove_dir_all(&folder);
     }
 
@@ -636,19 +659,36 @@ mod tests {
         fs::write(folder.join("Questionnaire.pdf"), b"%PDF").unwrap();
         fs::write(folder.join("loose.txt"), b"note").unwrap();
         fs::create_dir_all(folder.join(INFORMATION_DIR).join("Prior Docs")).unwrap();
-        fs::write(folder.join(INFORMATION_DIR).join("Prior Docs").join("old.pdf"), b"old").unwrap();
+        fs::write(
+            folder
+                .join(INFORMATION_DIR)
+                .join("Prior Docs")
+                .join("old.pdf"),
+            b"old",
+        )
+        .unwrap();
         fs::create_dir_all(folder.join(DRAFTS_DIR)).unwrap();
         write_docx(&folder.join(DRAFTS_DIR).join("Will - Client.docx"), true);
-        write_docx(&folder.join(DRAFTS_DIR).join("GPOA - Client (review).docx"), false);
+        write_docx(
+            &folder.join(DRAFTS_DIR).join("GPOA - Client (review).docx"),
+            false,
+        );
 
         let operations = plan_folder_tidy(display(&folder)).unwrap();
         let results = apply_folder_tidy(display(&folder), operations).unwrap();
         assert!(results.iter().all(|result| result.ok), "{:?}", results);
 
         assert!(folder.join(INFORMATION_DIR).join("loose.txt").is_file());
-        assert!(folder.join(INFORMATION_DIR).join("Prior Documents").join("old.pdf").is_file());
+        assert!(folder
+            .join(INFORMATION_DIR)
+            .join("Prior Documents")
+            .join("old.pdf")
+            .is_file());
         assert!(!folder.join(INFORMATION_DIR).join("Prior Docs").exists());
-        assert!(folder.join(DRAFTS_DIR).join("Will - Client (review).docx").is_file());
+        assert!(folder
+            .join(DRAFTS_DIR)
+            .join("Will - Client (review).docx")
+            .is_file());
         assert!(folder.join(DRAFTS_DIR).join("GPOA - Client.docx").is_file());
         let _ = fs::remove_dir_all(&folder);
     }
@@ -657,7 +697,10 @@ mod tests {
     fn review_names_follow_the_tracked_changes() {
         assert_eq!("Will (review).docx", review_name("Will.docx", true));
         assert_eq!("Will.docx", review_name("Will.docx", false));
-        assert_eq!("Will (review).docx", review_name("Will (review).docx", true));
+        assert_eq!(
+            "Will (review).docx",
+            review_name("Will (review).docx", true)
+        );
         assert_eq!("Will.docx", review_name("Will (review).docx", false));
     }
 
@@ -668,9 +711,9 @@ mod tests {
         fs::write(folder.join(SOURCE_STAGING_DIR).join("scan.pdf"), b"scan").unwrap();
 
         let operations = plan_folder_tidy(display(&folder)).unwrap();
-        assert!(operations.iter().any(|operation| {
-            operation.kind == "move" && operation.from.ends_with("scan.pdf")
-        }));
+        assert!(operations
+            .iter()
+            .any(|operation| { operation.kind == "move" && operation.from.ends_with("scan.pdf") }));
         let results = apply_folder_tidy(display(&folder), operations).unwrap();
         assert!(results.iter().all(|result| result.ok), "{:?}", results);
         assert!(folder.join(INFORMATION_DIR).join("scan.pdf").is_file());

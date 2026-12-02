@@ -5,8 +5,8 @@
 mod actions;
 mod client_folders;
 mod docx_agent;
-mod draft_spec;
 mod docx_ops;
+mod draft_spec;
 mod engagement;
 mod history;
 mod lily_file;
@@ -21,35 +21,32 @@ mod tidy;
 use actions::{draft_client_documents, plan_client_documents};
 use docx_agent::{approve_docx_agent_candidate, discard_docx_agent_candidate, run_docx_agent};
 use docx_ops::{get_document_html, load_template_schema, load_template_variables, rename_document};
+use engagement::detect_client_engagement;
+use history::{
+    diff_document_versions, list_document_versions, restore_document_version, snapshot_document,
+};
+use lily_file::{
+    add_client_variable, add_contact, add_required_document, attach_signed_document,
+    backfill_required_documents, check_document_consistency, copy_from_spouse_lily,
+    create_lily_file, delete_contact, delete_document, detect_document_statuses,
+    ensure_required_document, export_client_archive, export_client_data, has_lily_file,
+    import_client_data, list_clients_in_library, list_library_tree, load_client_summaries,
+    load_lily_file_cmd, new_version_document, open_file_in_os, remove_client_variable,
+    remove_required_document, resolve_contact_variables, save_client_variables,
+    save_contact_bindings, save_variables, set_document_variables, set_role_override,
+    set_variable_overrides, set_workflow_stage, set_workflow_waiting_on, update_contact,
+    update_required_document_notes, update_required_document_status,
+};
 use pdf_questionnaire::{
     apply_questionnaire_update, create_client_from_questionnaire, preview_pdf_questionnaire,
     preview_questionnaire_update,
 };
-use lily_file::{
-    add_client_variable, add_contact, add_required_document, attach_signed_document,
-    backfill_required_documents,
-    copy_from_spouse_lily,
-    delete_contact, delete_document, check_document_consistency, detect_document_statuses,
-    ensure_required_document, export_client_data, export_client_archive, import_client_data,
-    list_clients_in_library,
-    create_lily_file, has_lily_file,
-    list_library_tree, load_client_summaries, load_lily_file_cmd, new_version_document,
-    open_file_in_os, remove_client_variable, remove_required_document, resolve_contact_variables,
-    save_client_variables, save_contact_bindings, save_variables,
-    set_document_variables, set_role_override, set_variable_overrides,
-    set_workflow_stage, set_workflow_waiting_on, update_contact, update_required_document_notes,
-    update_required_document_status,
-};
-use history::{
-    diff_document_versions, list_document_versions, restore_document_version, snapshot_document,
-};
-use engagement::detect_client_engagement;
 use questionnaire::{
     convert_client_questionnaire, questionnaire_has_answers, rebuild_client_questionnaire,
 };
 use settings::{load_settings, save_settings};
-use tidy::{apply_folder_tidy, plan_folder_tidy};
 use tauri::Manager;
+use tidy::{apply_folder_tidy, plan_folder_tidy};
 use tracing_subscriber::EnvFilter;
 
 fn init_logging() {
@@ -315,10 +312,7 @@ mod template_listing_tests {
 
     #[test]
     fn archive_folder_is_not_listed() {
-        let root = std::env::temp_dir().join(format!(
-            "lily-template-list-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("lily-template-list-{}", std::process::id()));
         let live = root.join("01 - Live");
         let archive = root.join("00 - Archive");
         std::fs::create_dir_all(&live).unwrap();
@@ -335,10 +329,7 @@ mod template_listing_tests {
 
     #[test]
     fn reference_listing_keeps_pdfs_and_skips_the_archive() {
-        let root = std::env::temp_dir().join(format!(
-            "lily-reference-list-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("lily-reference-list-{}", std::process::id()));
         let live = root.join("05 - Deed Templates");
         let archive = root.join("00 - Archive");
         std::fs::create_dir_all(&live).unwrap();
