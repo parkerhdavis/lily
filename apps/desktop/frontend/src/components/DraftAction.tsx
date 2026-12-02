@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
+import ActionNav from "@/components/ActionNav";
 import SectionHeading from "@/components/ui/SectionHeading";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { extractFolderName } from "@/utils/path";
@@ -165,6 +166,7 @@ export default function DraftAction() {
 	return (
 		<div className="h-full overflow-y-auto">
 			<div className="mx-auto flex max-w-4xl flex-col gap-6 p-8">
+				<ActionNav />
 				<header className="flex flex-col gap-2">
 					<h1 className="text-2xl font-semibold">Draft documents</h1>
 					<p className="text-sm text-base-content/70">

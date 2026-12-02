@@ -6,7 +6,9 @@ import ClientsHub from "@/components/ClientsHub";
 import DraftAction from "@/components/DraftAction";
 import LilyHub from "@/components/LilyHub";
 import PipelineHub from "@/components/PipelineHub";
+import QuestionnaireAction from "@/components/QuestionnaireAction";
 import TemplatePicker from "@/components/TemplatePicker";
+import TidyAction from "@/components/TidyAction";
 import ErrorBoundary from "@/components/ui/ErrorBoundary";
 import KeyboardShortcutsModal from "@/components/ui/KeyboardShortcutsModal";
 import StatusBar from "@/components/ui/StatusBar";
@@ -126,6 +128,10 @@ export default function App() {
 		switch (step) {
 			case "draft":
 				return <DraftAction />;
+			case "questionnaire":
+				return <QuestionnaireAction />;
+			case "tidy":
+				return <TidyAction />;
 			case "hub":
 				return <LilyHub />;
 			case "clients":

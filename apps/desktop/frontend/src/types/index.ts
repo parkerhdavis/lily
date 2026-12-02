@@ -90,6 +90,8 @@ export interface AppSettings {
 
 export type WorkflowStep =
 	| "draft"
+	| "questionnaire"
+	| "tidy"
 	| "hub"
 	| "clients"
 	| "select-template"
