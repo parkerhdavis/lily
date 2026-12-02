@@ -13,10 +13,16 @@ client root: ``Questionnaire Answers.json``, ``Questionnaire.pdf``, and
 The answers file is the attorney's record. ``rebuild`` reads it and never
 rewrites it, so an edited answer survives the next build. A validation failure
 is an ordinary ``ok:false`` outcome with a report, not a process failure.
+
+Every build writes ``Questionnaire Validation.json`` at the client root, hashing
+the built PDF and the answers it was validated against. Drafting reads that
+receipt as a hard gate, so a build or validation failure writes ``ok:false``
+before it returns and no earlier receipt can release answers it never saw.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,6 +41,8 @@ CURRENT_FORM = "Estate Planning Questionnaire.pdf"
 ANSWERS_FILE = "Questionnaire Answers.json"
 OUTPUT_PDF = "Questionnaire.pdf"
 REPORT_FILE = "Conversion Report.md"
+VALIDATION_FILE = "Questionnaire Validation.json"
+RECEIPT_VERSION = 1
 
 DEFAULT_DPI = 150
 PAGES_PER_GROUP = 4
@@ -915,6 +923,138 @@ def read_answers(path: Path) -> dict:
 	return value
 
 
+# ── Validation receipt ──────────────────────────────────────────────────────
+
+
+def sha256_file(path: Path) -> str:
+	digest = hashlib.sha256()
+	with Path(path).open("rb") as handle:
+		for block in iter(lambda: handle.read(65536), b""):
+			digest.update(block)
+	return digest.hexdigest()
+
+
+def _file_hash(path: Path) -> str | None:
+	"""The file's hash, or ``None`` when the file is missing or unreadable."""
+	if not path.is_file():
+		return None
+	try:
+		return sha256_file(path)
+	except OSError:
+		return None
+
+
+def write_validation_receipt(
+	client_dir: Path | str,
+	*,
+	ok: bool,
+	status: str,
+	message: str,
+	page_count: int = 0,
+	answers: Path | None = None,
+	questionnaire: Path | None = None,
+	mismatches: list[str] | None = None,
+	validator: dict | None = None,
+) -> Path:
+	"""Write the receipt the drafting gate reads, hashing the files it names."""
+	client = _resolved(client_dir)
+	answers_path = Path(answers) if answers is not None else client / ANSWERS_FILE
+	pdf_path = Path(questionnaire) if questionnaire is not None else client / OUTPUT_PDF
+	receipt = {
+		"schema_version": RECEIPT_VERSION,
+		"generated": _timestamp(),
+		"ok": ok,
+		"status": status,
+		"message": message,
+		"page_count": page_count,
+		"answers": str(answers_path),
+		"answers_sha256": _file_hash(answers_path),
+		"questionnaire": str(pdf_path),
+		"questionnaire_sha256": _file_hash(pdf_path),
+		"mismatches": list(mismatches or []),
+		"validator": validator if isinstance(validator, dict) else {},
+	}
+	path = client / VALIDATION_FILE
+	path.parent.mkdir(parents=True, exist_ok=True)
+	temporary = path.with_name(f"{path.name}.tmp")
+	temporary.write_text(
+		json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+	)
+	temporary.replace(path)
+	return path
+
+
+def _write_receipt(client_dir: Path, **fields) -> bool:
+	"""Write a failure receipt, reporting rather than raising a filesystem error."""
+	try:
+		write_validation_receipt(client_dir, **fields)
+	except OSError:
+		return False
+	return True
+
+
+def validation_receipt_problem(client_dir: Path | str) -> str | None:
+	"""Why the folder's questionnaire does not release drafting, or ``None``.
+
+	A folder with ``Questionnaire.pdf`` but no answers file is a legacy folder:
+	it keeps the engagement-only gate, so nothing is asked of its receipt.
+	"""
+	client = _resolved(client_dir)
+	answers = client / ANSWERS_FILE
+	if not answers.is_file():
+		return None
+	receipt_path = client / VALIDATION_FILE
+	if not receipt_path.is_file():
+		return (
+			f"No {VALIDATION_FILE} beside the questionnaire answers; rebuild the "
+			"questionnaire so it validates before drafting"
+		)
+	try:
+		receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+	except (OSError, json.JSONDecodeError) as error:
+		return f"{VALIDATION_FILE} is not readable: {error}. Rebuild the questionnaire before drafting."
+	if not isinstance(receipt, dict):
+		return f"{VALIDATION_FILE} is not a validation receipt. Rebuild the questionnaire before drafting."
+	if receipt.get("ok") is not True:
+		detail = (
+			"; ".join(str(item) for item in receipt.get("mismatches") or [])
+			or str(receipt.get("message") or "").strip()
+			or "the validator did not accept the built form"
+		)
+		return (
+			f"The questionnaire did not validate: {detail}. "
+			"Fix Questionnaire Answers.json and rebuild before drafting."
+		)
+	pdf = client / OUTPUT_PDF
+	if not pdf.is_file():
+		return f"No {OUTPUT_PDF} in {client}; rebuild the questionnaire before drafting"
+	if receipt.get("answers_sha256") != _file_hash(answers):
+		return (
+			"Questionnaire Answers.json changed since the questionnaire was last "
+			"validated; rebuild it before drafting"
+		)
+	if receipt.get("questionnaire_sha256") != _file_hash(pdf):
+		return (
+			f"{OUTPUT_PDF} changed since it was last validated; rebuild it before drafting"
+		)
+	return None
+
+
+def review_item_resolved(item: dict) -> bool:
+	"""Whether the attorney has settled one review item in the answers file."""
+	return item.get("resolved") is True or str(item.get("status") or "").strip().lower() == "resolved"
+
+
+def pending_review_lines(answers: dict) -> list[str]:
+	"""The review items still holding drafting, in the readable form."""
+	review = [
+		item
+		for item in answers.get("review") or []
+		if isinstance(item, dict) and not review_item_resolved(item)
+	]
+	return review_lines({"review": review})
+
+
 def review_lines(answers: dict) -> list[str]:
 	lines: list[str] = []
 	for item in answers.get("review") or []:
@@ -1095,6 +1235,26 @@ def _finish(
 			answers=answers_path, run_dir=run_dir,
 		)
 	review = review_lines(answers)
+	# Withdraw the receipt before anything is built, so an earlier good one can
+	# never release answers this run has not validated yet.
+	try:
+		write_validation_receipt(
+			client_dir,
+			ok=False,
+			status="building",
+			message="The questionnaire is being rebuilt and has not been validated yet.",
+			answers=answers_path,
+			questionnaire=pdf_path,
+		)
+	except OSError as error:
+		return _failed(
+			client_dir,
+			f"The questionnaire validation receipt could not be written: {error}",
+			questionnaire=questionnaire,
+			kind=kind,
+			answers=answers_path,
+			run_dir=run_dir,
+		)
 	try:
 		converter.build(answers_path, pdf_path)
 	except (QuestionnaireError, OSError) as error:
@@ -1102,9 +1262,18 @@ def _finish(
 			converter.report(answers_path, report_path)
 		except QuestionnaireError:
 			write_report_fallback(report_path, answers, client_dir, questionnaire, str(error))
+		message = f"The questionnaire could not be built: {error}"
+		_write_receipt(
+			client_dir,
+			ok=False,
+			status="failed",
+			message=message,
+			answers=answers_path,
+			questionnaire=pdf_path,
+		)
 		return _failed(
 			client_dir,
-			f"The questionnaire could not be built: {error}",
+			message,
 			questionnaire=questionnaire,
 			kind=kind,
 			answers=answers_path,
@@ -1118,9 +1287,18 @@ def _finish(
 			converter.report(answers_path, report_path, pdf_path)
 		except QuestionnaireError:
 			write_report_fallback(report_path, answers, client_dir, questionnaire, str(error))
+		message = f"The questionnaire could not be validated: {error}"
+		_write_receipt(
+			client_dir,
+			ok=False,
+			status="failed",
+			message=message,
+			answers=answers_path,
+			questionnaire=pdf_path,
+		)
 		return _failed(
 			client_dir,
-			f"The questionnaire could not be validated: {error}",
+			message,
 			questionnaire=questionnaire,
 			kind=kind,
 			answers=answers_path,
@@ -1145,6 +1323,35 @@ def _finish(
 		message = (
 			f"The questionnaire was built with {page_count} page(s) but did not validate: "
 			f"{len(mismatches)} mismatch(es), {len(review)} review item(s)."
+		)
+	try:
+		write_validation_receipt(
+			client_dir,
+			ok=ok,
+			status=status,
+			message=message,
+			page_count=page_count,
+			answers=answers_path,
+			questionnaire=pdf_path,
+			mismatches=mismatches,
+			validator=validation,
+		)
+	except OSError as error:
+		return build_result(
+			status="failed",
+			questionnaire=questionnaire,
+			kind=kind,
+			answers=answers_path,
+			report=report_path,
+			page_count=page_count,
+			ok=False,
+			review=review,
+			mismatches=mismatches,
+			message=(
+				"The questionnaire was built, but its validation receipt could not be "
+				f"written: {error}"
+			),
+			run_dir=run_dir,
 		)
 	return build_result(
 		status=status,

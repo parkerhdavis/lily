@@ -578,6 +578,7 @@ mod tests {
             "Questionnaire.pdf",
             "Conversion Report.md",
             "Questionnaire Answers.json",
+            "Questionnaire Validation.json",
             "Questionnaire Review.md",
             "Questionnaire Review Notes.md",
         ] {

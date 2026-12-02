@@ -17,13 +17,14 @@ use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 use crate::client_folders::{
-	DRAFTS_DIR, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_PDF, REVIEW_NOTES, REVIEW_SUFFIX,
-	SIGNING_DATE_GUIDANCE,
+	DRAFTS_DIR, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_PDF, QUESTIONNAIRE_VALIDATION, REVIEW_NOTES,
+	REVIEW_SUFFIX, SIGNING_DATE_GUIDANCE,
 };
 use crate::docx_agent::repository;
 use crate::engagement;
 use crate::lily_file::LilyFile;
 use crate::pdf_questionnaire::{build_client_lily, preview_pdf_questionnaire};
+use crate::provenance::sha256_hex;
 
 const DEFAULT_MODEL: &str = "deepseek-v4.1-flash:1017#low";
 const DRAFT_TIMEOUT: &str = "1800";
@@ -199,7 +200,105 @@ fn questionnaire_reviews(folder: &Path) -> Result<Vec<String>, String> {
 	Ok(notes)
 }
 
-/// Evaluate the file gate: a ready engagement and settled questionnaire answers.
+/// SHA-256 of a file, as the questionnaire converter writes it into its receipt.
+fn file_sha256(path: &Path) -> Result<String, String> {
+	let bytes = fs::read(path)
+		.map_err(|error| format!("Failed to read {}: {}", path.display(), error))?;
+	Ok(sha256_hex(&bytes))
+}
+
+/// Why the folder's questionnaire may not release drafting, or `None`.
+///
+/// The receipt is the converter's validation result made durable: it hashes
+/// the built PDF and the answers it validated, so a folder can never draft from
+/// answers the validator has not seen. A folder holding `Questionnaire.pdf`
+/// but no answers file is a legacy folder and keeps the engagement-only gate.
+fn questionnaire_validation(folder: &Path) -> Option<String> {
+	let answers = folder.join(QUESTIONNAIRE_ANSWERS);
+	if !answers.is_file() {
+		return None;
+	}
+	let receipt_path = folder.join(QUESTIONNAIRE_VALIDATION);
+	if !receipt_path.is_file() {
+		return Some(format!(
+			"No {} beside the questionnaire answers; rebuild the questionnaire so it validates before drafting",
+			QUESTIONNAIRE_VALIDATION
+		));
+	}
+	let receipt: Value = match fs::read_to_string(&receipt_path)
+		.map_err(|error| format!("{} could not be read: {}", receipt_path.display(), error))
+		.and_then(|text| {
+			serde_json::from_str(&text)
+				.map_err(|error| format!("{} is not readable: {}", receipt_path.display(), error))
+		}) {
+		Ok(value) => value,
+		Err(error) => {
+			return Some(format!("{}. Rebuild the questionnaire before drafting.", error));
+		}
+	};
+	if receipt.get("ok").and_then(Value::as_bool) != Some(true) {
+		let detail = receipt
+			.get("mismatches")
+			.and_then(Value::as_array)
+			.map(|items| {
+				items
+					.iter()
+					.filter_map(Value::as_str)
+					.collect::<Vec<_>>()
+					.join("; ")
+			})
+			.filter(|value| !value.is_empty())
+			.or_else(|| {
+				receipt
+					.get("message")
+					.and_then(Value::as_str)
+					.map(str::trim)
+					.filter(|value| !value.is_empty())
+					.map(str::to_string)
+			})
+			.unwrap_or_else(|| "the validator did not accept the built form".to_string());
+		return Some(format!(
+			"The questionnaire did not validate: {}. Fix Questionnaire Answers.json and rebuild before drafting.",
+			detail
+		));
+	}
+	let pdf = folder.join(QUESTIONNAIRE_PDF);
+	if !pdf.is_file() {
+		return Some(format!(
+			"No {} in {}; rebuild the questionnaire before drafting",
+			QUESTIONNAIRE_PDF,
+			folder.display()
+		));
+	}
+	let answers_hash = match file_sha256(&answers) {
+		Ok(value) => value,
+		Err(error) => return Some(error),
+	};
+	if receipt.get("answers_sha256").and_then(Value::as_str) != Some(answers_hash.as_str()) {
+		return Some(
+			"Questionnaire Answers.json changed since the questionnaire was last validated; rebuild it before drafting"
+				.to_string(),
+		);
+	}
+	let questionnaire_hash = match file_sha256(&pdf) {
+		Ok(value) => value,
+		Err(error) => return Some(error),
+	};
+	if receipt
+		.get("questionnaire_sha256")
+		.and_then(Value::as_str)
+		!= Some(questionnaire_hash.as_str())
+	{
+		return Some(format!(
+			"{} changed since it was last validated; rebuild it before drafting",
+			QUESTIONNAIRE_PDF
+		));
+	}
+	None
+}
+
+/// Evaluate the file gate: a ready engagement, a validated questionnaire, and
+/// settled questionnaire answers.
 fn draft_gate(folder: &Path) -> DraftGate {
 	let mut reasons = Vec::new();
 	let mut signing_date = String::new();
@@ -212,6 +311,9 @@ fn draft_gate(folder: &Path) -> DraftGate {
 			reasons.extend(readiness.reasons);
 		}
 		Err(error) => reasons.push(error),
+	}
+	if let Some(reason) = questionnaire_validation(folder) {
+		reasons.push(reason);
 	}
 	match questionnaire_reviews(folder) {
 		Ok(reviews) if !reviews.is_empty() => {
@@ -668,6 +770,32 @@ mod tests {
 		.unwrap();
 	}
 
+	/// The converter's receipt, bound to the folder's current answers and PDF.
+	fn write_receipt(folder: &Path, ok: bool) {
+		let answers = folder.join(QUESTIONNAIRE_ANSWERS);
+		let pdf = folder.join(QUESTIONNAIRE_PDF);
+		let answers_hash = crate::provenance::sha256_hex(&fs::read(&answers).unwrap());
+		let questionnaire_hash = crate::provenance::sha256_hex(&fs::read(&pdf).unwrap());
+		fs::write(
+			folder.join(QUESTIONNAIRE_VALIDATION),
+			format!(
+				r#"{{"schema_version":1,"ok":{},"status":"converted","page_count":13,"mismatches":[],"answers_sha256":"{}","questionnaire_sha256":"{}"}}"#,
+				ok, answers_hash, questionnaire_hash
+			),
+		)
+		.unwrap();
+	}
+
+	fn validated_questionnaire(folder: &Path) {
+		fs::write(folder.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
+		fs::write(
+			folder.join(QUESTIONNAIRE_ANSWERS),
+			r#"{"values":{},"checks":{},"review":[]}"#,
+		)
+		.unwrap();
+		write_receipt(folder, true);
+	}
+
 	fn lily_with_documents(documents: Vec<(&str, &str)>) -> LilyFile {
 		let mut lily = LilyFile::default();
 		lily.required_documents = documents
@@ -753,24 +881,126 @@ mod tests {
 		let client = root.join("client");
 		fs::create_dir_all(&client).unwrap();
 		ready_engagement(&client, "2026-12-02");
+		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
 		fs::write(
 			client.join(QUESTIONNAIRE_ANSWERS),
 			r#"{"review":[{"field":"household.trust_name","note":"Confirm whether the plan includes a trust."}]}"#,
 		)
 		.unwrap();
+		write_receipt(&client, true);
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
 		let plan = build_draft_plan(&client, &lily).unwrap();
 		assert!(!plan.ready);
 		assert!(plan.gate.contains("household.trust_name"), "{}", plan.gate);
 
+		// Settling the review item still requires the receipt to cover the
+		// edited answers, so the receipt is rewritten with the new hash.
 		fs::write(
 			client.join(QUESTIONNAIRE_ANSWERS),
 			r#"{"review":[{"field":"household.trust_name","note":"Settled with the client.","resolved":true}]}"#,
 		)
 		.unwrap();
+		write_receipt(&client, true);
 		let plan = build_draft_plan(&client, &lily).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn drafting_requires_a_validation_receipt_beside_the_answers() {
+		let root = temp_root("receipt-missing");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
+		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(!plan.ready);
+		assert!(plan.gate.contains(QUESTIONNAIRE_VALIDATION), "{}", plan.gate);
+		assert!(plan.gate.contains("rebuild"), "{}", plan.gate);
+
+		write_receipt(&client, true);
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(plan.ready, "{}", plan.gate);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn an_invalid_receipt_names_the_mismatch_and_holds_drafting() {
+		let root = temp_root("receipt-invalid");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		validated_questionnaire(&client);
+		fs::write(
+			client.join(QUESTIONNAIRE_VALIDATION),
+			r#"{"ok":false,"status":"needs_review","mismatches":["a.client.first_name: expected \"Alice\", read \"Alicia\""],"answers_sha256":"","questionnaire_sha256":""}"#,
+		)
+		.unwrap();
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(!plan.ready);
+		assert!(plan.gate.contains("did not validate"), "{}", plan.gate);
+		assert!(plan.gate.contains("expected \"Alice\""), "{}", plan.gate);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_changed_answers_file_makes_the_receipt_stale() {
+		let root = temp_root("receipt-answers");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		validated_questionnaire(&client);
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[],"values":{"a":1}}"#).unwrap();
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(!plan.ready);
+		assert!(
+			plan.gate.contains("Questionnaire Answers.json changed"),
+			"{}",
+			plan.gate
+		);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_rebuilt_questionnaire_makes_the_receipt_stale() {
+		let root = temp_root("receipt-pdf");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		validated_questionnaire(&client);
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 rebuilt").unwrap();
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(!plan.ready);
+		assert!(
+			plan.gate.contains("Questionnaire.pdf changed"),
+			"{}",
+			plan.gate
+		);
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_legacy_folder_without_answers_keeps_the_engagement_only_gate() {
+		let root = temp_root("legacy-receipt");
+		let client = root.join("client");
+		fs::create_dir_all(&client).unwrap();
+		ready_engagement(&client, "2026-12-02");
+		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 legacy").unwrap();
+		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
+
+		let plan = build_draft_plan(&client, &lily).unwrap();
+		assert!(plan.ready, "{}", plan.gate);
+		assert!(plan.gate.is_empty());
 		let _ = fs::remove_dir_all(&root);
 	}
 
@@ -984,6 +1214,38 @@ out.mkdir(parents=True, exist_ok=True)
 		.unwrap_err();
 
 		assert!(error.contains("file gate"), "{}", error);
+		assert!(!client.join(DRAFTS_DIR).join(REVIEW_NOTES).exists());
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn the_runner_refuses_a_stale_questionnaire_receipt() {
+		let root = temp_root("runner-receipt");
+		let client = root.join("client");
+		let templates = root.join("templates");
+		let repository = root.join("repo");
+		fs::create_dir_all(&client).unwrap();
+		fs::create_dir_all(&templates).unwrap();
+		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
+		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
+
+		let error = run_drafts(
+			client.to_string_lossy().to_string(),
+			templates.to_string_lossy().to_string(),
+			vec![DraftRequest {
+				template_rel_path: "Will Template.docx".to_string(),
+				filename: "Will - Client.docx".to_string(),
+			}],
+			None,
+			Some(repository.to_string_lossy().to_string()),
+			None,
+			|_| {},
+		)
+		.unwrap_err();
+
+		assert!(error.contains(QUESTIONNAIRE_VALIDATION), "{}", error);
 		assert!(!client.join(DRAFTS_DIR).join(REVIEW_NOTES).exists());
 		let _ = fs::remove_dir_all(&root);
 	}

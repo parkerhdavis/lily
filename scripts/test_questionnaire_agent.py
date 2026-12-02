@@ -26,6 +26,8 @@ from questionnaire_agent import (
 	rebuild,
 	review_lines,
 	validate_transcription,
+	validation_receipt_problem,
+	write_validation_receipt,
 )
 
 VALUE_FIELDS = {
@@ -207,6 +209,14 @@ class FakeConverter:
 	def valid_fields(self, form: Path, work_dir: Path) -> tuple[set[str], set[str]]:
 		self.calls.append(("valid-fields", str(form)))
 		return set(self.fields["values"]), set(self.fields["checks"])
+
+
+class FailingBuildConverter(FakeConverter):
+	"""A converter whose build fails after the receipt has been withdrawn."""
+
+	def build(self, answers: Path, out: Path) -> dict:
+		self.calls.append(("build", str(answers)))
+		raise QuestionnaireError("the converter could not build the form")
 
 
 class QuestionnaireAgentTests(unittest.TestCase):
@@ -624,8 +634,192 @@ class QuestionnaireAgentTests(unittest.TestCase):
 		self.assertIs(lily_cli.command_questionnaire_rebuild, parsed.func)
 
 
+class ValidationReceiptTests(unittest.TestCase):
+	def setUp(self) -> None:
+		self.temporary = tempfile.TemporaryDirectory()
+		self.directory = Path(self.temporary.name)
+		self.templates = self.directory / "Templates"
+		self.project = make_project(self.templates)
+		self.client = make_client(self.directory, "Receipt Client")
+		self.run_root = self.directory / "run"
+
+	def tearDown(self) -> None:
+		self.temporary.cleanup()
+
+	def write_answers(self, review: list | None = None) -> Path:
+		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers.write_text(
+			json.dumps(
+				{
+					"client": "Alice Example",
+					"values": {"a.client.first_name": "Alice"},
+					"checks": {},
+					"review": review or [],
+				}
+			)
+			+ "\n"
+		)
+		return answers
+
+	def receipt(self) -> dict:
+		return json.loads((self.client / questionnaire_agent.VALIDATION_FILE).read_text())
+
+	def test_a_successful_rebuild_writes_a_receipt_bound_to_both_files(self) -> None:
+		answers = self.write_answers()
+		result = rebuild(
+			self.client,
+			self.templates,
+			converter=FakeConverter(inspection()),
+			run_root=self.run_root,
+		)
+		self.assertEqual("converted", result["status"])
+		receipt = self.receipt()
+		self.assertTrue(receipt["ok"])
+		self.assertEqual("converted", receipt["status"])
+		self.assertEqual(13, receipt["page_count"])
+		self.assertEqual(
+			questionnaire_agent.sha256_file(answers), receipt["answers_sha256"]
+		)
+		self.assertEqual(
+			questionnaire_agent.sha256_file(self.client / questionnaire_agent.OUTPUT_PDF),
+			receipt["questionnaire_sha256"],
+		)
+		self.assertEqual(OK_VALIDATION, receipt["validator"])
+		self.assertEqual([], receipt["mismatches"])
+		self.assertIsNone(validation_receipt_problem(self.client))
+
+	def test_a_failed_validation_withdraws_an_earlier_good_receipt(self) -> None:
+		self.write_answers()
+		good = rebuild(
+			self.client,
+			self.templates,
+			converter=FakeConverter(inspection()),
+			run_root=self.run_root,
+		)
+		self.assertEqual("converted", good["status"])
+		self.assertTrue(self.receipt()["ok"])
+
+		validation = {
+			"ok": False,
+			"page_count": 12,
+			"mismatches": [{"field": "a.client.first_name", "note": "expected \"Alice\""}],
+		}
+		failed = rebuild(
+			self.client,
+			self.templates,
+			converter=FakeConverter(inspection(), validation=validation),
+			run_root=self.run_root,
+		)
+		self.assertEqual("needs_review", failed["status"])
+		receipt = self.receipt()
+		self.assertFalse(receipt["ok"])
+		self.assertEqual("needs_review", receipt["status"])
+		self.assertIn('a.client.first_name: expected "Alice"', receipt["mismatches"])
+		self.assertFalse(receipt["validator"]["ok"])
+		problem = validation_receipt_problem(self.client)
+		self.assertIn("did not validate", problem)
+		self.assertIn("expected", problem)
+
+	def test_a_build_failure_leaves_the_receipt_withdrawn(self) -> None:
+		self.write_answers()
+		write_validation_receipt(
+			self.client,
+			ok=True,
+			status="converted",
+			message="An earlier build validated.",
+			page_count=13,
+			answers=self.client / questionnaire_agent.ANSWERS_FILE,
+			questionnaire=self.client / questionnaire_agent.OUTPUT_PDF,
+		)
+		# The earlier receipt is bound to the answers, but no PDF exists yet, so
+		# the gate holds; the point is that the failure must not leave it true.
+		failed = rebuild(
+			self.client,
+			self.templates,
+			converter=FailingBuildConverter(inspection()),
+			run_root=self.run_root,
+		)
+		self.assertEqual("failed", failed["status"])
+		receipt = self.receipt()
+		self.assertFalse(receipt["ok"])
+		self.assertEqual("failed", receipt["status"])
+		self.assertIn("could not build", receipt["message"])
+		self.assertIn("could not build", validation_receipt_problem(self.client))
+
+	def test_a_legacy_folder_with_no_answers_keeps_the_engagement_only_gate(self) -> None:
+		(self.client / questionnaire_agent.OUTPUT_PDF).write_bytes(b"%PDF-1.4")
+		self.assertIsNone(validation_receipt_problem(self.client))
+
+	def test_missing_invalid_and_stale_receipts_each_explain_themselves(self) -> None:
+		answers = self.write_answers()
+		pdf = self.client / questionnaire_agent.OUTPUT_PDF
+		pdf.write_bytes(b"%PDF-1.4 built")
+
+		problem = validation_receipt_problem(self.client)
+		self.assertIn(questionnaire_agent.VALIDATION_FILE, problem)
+		self.assertIn("rebuild", problem)
+
+		(self.client / questionnaire_agent.VALIDATION_FILE).write_text("{not json")
+		problem = validation_receipt_problem(self.client)
+		self.assertIn("not readable", problem)
+
+		write_validation_receipt(
+			self.client,
+			ok=False,
+			status="needs_review",
+			message="The built form did not match the answers.",
+			mismatches=["a.client.first_name: expected \"Alice\""],
+			answers=answers,
+			questionnaire=pdf,
+		)
+		problem = validation_receipt_problem(self.client)
+		self.assertIn("did not validate", problem)
+		self.assertIn("expected", problem)
+
+		write_validation_receipt(
+			self.client,
+			ok=True,
+			status="converted",
+			message="Built and validated.",
+			answers=answers,
+			questionnaire=pdf,
+		)
+		self.assertIsNone(validation_receipt_problem(self.client))
+
+		answers.write_text(answers.read_text().replace("Alice", "Alicia"))
+		problem = validation_receipt_problem(self.client)
+		self.assertIn("Questionnaire Answers.json changed", problem)
+
+		write_validation_receipt(
+			self.client,
+			ok=True,
+			status="converted",
+			message="Built and validated.",
+			answers=answers,
+			questionnaire=pdf,
+		)
+		self.assertIsNone(validation_receipt_problem(self.client))
+		pdf.write_bytes(b"%PDF-1.4 rebuilt elsewhere")
+		problem = validation_receipt_problem(self.client)
+		self.assertIn("Questionnaire.pdf changed", problem)
+
+	def test_resolved_review_items_no_longer_hold_the_questionnaire(self) -> None:
+		answers = {
+			"review": [
+				{"field": "household.trust_name", "note": "Confirm the trust.", "resolved": True},
+				{"field": "a.client.dob", "note": "Confirm the date."},
+				{"field": "people.01.name", "note": "Settled.", "status": "resolved"},
+			]
+		}
+		self.assertEqual(
+			["a.client.dob: Confirm the date."],
+			questionnaire_agent.pending_review_lines(answers),
+		)
+
+
 class TranscriptionValidationTests(unittest.TestCase):
 	def test_unknown_and_malformed_fields_are_corrected(self) -> None:
+
 		arguments = {
 			"values": {
 				"a.client.nickname": "Al",

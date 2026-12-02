@@ -10,6 +10,7 @@ plan, clause, render, and audit commands remain available for the old engine.
 
 Usage:
 	scripts/lily client show <client-dir>
+	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily template inspect <template.docx>
 	scripts/lily template schema <templates-dir> <relative-path>
 	scripts/lily docx text <document.docx>
@@ -267,6 +268,20 @@ def command_client_show(args) -> None:
 		"derived": derived,
 	}
 	print(json.dumps(payload, indent=2))
+
+
+def command_client_advance(args) -> None:
+	import client_workflow
+
+	result = client_workflow.advance(
+		Path(args.client_dir).expanduser(),
+		Path(args.templates_dir).expanduser(),
+		agent_model=args.agent_model,
+		timeout=args.timeout,
+	)
+	print(json.dumps(result, indent=2))
+	if result.get("status") not in {"drafted", "complete"}:
+		raise SystemExit(1)
 
 
 def command_template_inspect(args) -> None:
@@ -1942,6 +1957,16 @@ def build_parser() -> argparse.ArgumentParser:
 	client_show = client_sub.add_parser("show", help="Print the .lily client and a derived summary")
 	client_show.add_argument("client_dir")
 	client_show.set_defaults(func=command_client_show)
+
+	client_advance = client_sub.add_parser(
+		"advance",
+		help="Run the folder's whole workflow as far as its files allow",
+	)
+	client_advance.add_argument("--client-dir", required=True, help="The client folder")
+	client_advance.add_argument("--templates-dir", required=True, help="The template library")
+	client_advance.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
+	client_advance.add_argument("--timeout", type=int, default=1800)
+	client_advance.set_defaults(func=command_client_advance)
 
 	template = subparsers.add_parser("template", help="Inspect templates and template schemas")
 	template_sub = template.add_subparsers(dest="template_command", required=True)

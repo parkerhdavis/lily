@@ -182,6 +182,42 @@ class SubmissionValidationTests(unittest.TestCase):
 		with self.assertRaisesRegex(ValueError, "payment evidence"):
 			engagement_agent.validate_submission(submission, self.evidence)
 
+	def test_a_completed_check_scan_counts_as_payment_evidence(self):
+		evidence = self.evidence | {"Completed Check.png"}
+		submission = valid_submission()
+		submission["sources"]["payment_received"] = [
+			{
+				"file": "Completed Check.png",
+				"page": 1,
+				"kind": "payment",
+				"quote": "Check 1042 for $3,500.00, signed and endorsed",
+			}
+		]
+		cleaned = engagement_agent.validate_submission(submission, evidence)
+		self.assertTrue(cleaned["payment_received"])
+		self.assertEqual(
+			"Completed Check.png",
+			cleaned["sources"]["payment_received"][0]["file"],
+		)
+
+	def test_a_blank_check_does_not_count_as_payment(self):
+		payment_field = engagement_agent.SUBMIT_TOOL["function"]["parameters"]["properties"][
+			"payment_received"
+		]["description"]
+		self.assertIn("blank check", engagement_agent.SYSTEM_PROMPT)
+		self.assertIn("completed check", engagement_agent.SYSTEM_PROMPT)
+		self.assertIn("blank check", payment_field)
+		submission = valid_submission()
+		submission["sources"]["payment_received"] = [
+			{
+				"file": "Engagement Letter.md",
+				"kind": "other",
+				"quote": "An unsigned blank check is enclosed for the client to complete.",
+			}
+		]
+		with self.assertRaisesRegex(ValueError, "completed or cancelled check"):
+			engagement_agent.validate_submission(submission, self.evidence)
+
 	def test_signing_date_needs_scheduling_evidence_not_the_letter_date(self):
 		submission = valid_submission()
 		submission["sources"]["signing_date"] = [

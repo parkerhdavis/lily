@@ -62,7 +62,7 @@ SYSTEM_PROMPT = """You are Lily's engagement clerk. You read only the files supp
 
 A signed engagement letter needs either a visible signature on a page image or an explicit written statement that the client signed it. An unsigned letter, a fee demand, or a signature block with no name in it does not prove a signature.
 
-Payment received needs payment evidence: a cancelled check, a receipt, a bank or card record, or an explicit statement that funds were received. The engagement letter's fee terms are not payment, and neither is its request that payment be sent.
+Payment received needs payment evidence: a completed check (a scan of the check the client wrote, front or back), a cancelled check, a receipt, a bank or card record, or an explicit statement that funds were received. A blank check, a fee demand, and the engagement letter's fee terms are not payment, and neither is its request that payment be sent.
 
 The signing date comes from scheduling or logistics evidence: a calendar entry, an appointment confirmation, a scheduling email, or an office note that records when the signing happened or is set. Never use the engagement letter's send date or the date printed in its signature block.
 
@@ -112,7 +112,11 @@ SUBMIT_TOOL = {
                 },
                 "payment_received": {
                     "type": "boolean",
-                    "description": "True only when payment evidence is present, not merely the letter's fee terms.",
+                    "description": (
+                        "True only when payment evidence is present, such as a completed "
+                        "check scan, a cancelled check, a receipt, or a bank record, not a "
+                        "blank check or the letter's fee terms."
+                    ),
                 },
                 "signing_date": {
                     "type": "string",
@@ -444,8 +448,10 @@ def validate_submission(arguments: dict, evidence_paths: set[str]) -> dict:
         )
     if payment and not any(entry["kind"] == "payment" for entry in entries["payment_received"]):
         problems.append(
-            "payment_received is true, so sources.payment_received needs payment evidence such as "
-            "a check or receipt; an engagement letter's fee terms are not payment"
+            "payment_received is true, so sources.payment_received needs payment evidence: "
+            "a completed or cancelled check, a receipt, a bank or card record, or an "
+            "explicit receipt statement; a blank check and the engagement letter's fee "
+            "terms are not payment"
         )
     if signing_date and not any(entry["kind"] == "schedule" for entry in entries["signing_date"]):
         problems.append(
@@ -490,8 +496,8 @@ GAP_NOTES = {
         "explicitly evidenced."
     ),
     "payment_received": (
-        "No payment evidence was found; a fee demand or the engagement letter's fee terms "
-        "do not show that payment was received."
+        "No payment evidence was found; a blank check, a fee demand, or the engagement "
+        "letter's fee terms do not show that payment was received."
     ),
     "signing_date": (
         "No scheduling or logistics evidence fixes the signing date; the engagement letter's "

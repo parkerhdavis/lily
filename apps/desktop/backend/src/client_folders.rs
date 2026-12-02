@@ -22,7 +22,15 @@ pub const LEGACY_EXECUTED_DIR: &str = "2 - Executed Docs";
 pub const QUESTIONNAIRE_PDF: &str = "Questionnaire.pdf";
 pub const CONVERSION_REPORT: &str = "Conversion Report.md";
 pub const QUESTIONNAIRE_ANSWERS: &str = "Questionnaire Answers.json";
-pub const ROOT_FILES: [&str; 3] = [QUESTIONNAIRE_PDF, CONVERSION_REPORT, QUESTIONNAIRE_ANSWERS];
+/// The converter's validation receipt, which releases drafting only while the
+/// PDF and answers it hashed are still the files in the folder.
+pub const QUESTIONNAIRE_VALIDATION: &str = "Questionnaire Validation.json";
+pub const ROOT_FILES: [&str; 4] = [
+    QUESTIONNAIRE_PDF,
+    CONVERSION_REPORT,
+    QUESTIONNAIRE_ANSWERS,
+    QUESTIONNAIRE_VALIDATION,
+];
 
 /// Generated engagement files, excluded from the evidence a reading considers.
 pub const ENGAGEMENT_RECORD: &str = "Engagement.json";
