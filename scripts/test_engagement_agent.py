@@ -218,6 +218,14 @@ class SubmissionValidationTests(unittest.TestCase):
 		with self.assertRaisesRegex(ValueError, "completed or canceled check"):
 			engagement_agent.validate_submission(submission, self.evidence)
 
+	def test_prompt_distinguishes_the_future_signing_appointment_and_electronic_signature(self):
+		prompt = engagement_agent.SYSTEM_PROMPT
+		self.assertIn("confirmed future appointment", prompt)
+		self.assertIn("not when the client signed the engagement letter", prompt)
+		self.assertIn("typed or electronic signature", prompt)
+		self.assertIn("solely because a signature is electronic", prompt)
+		self.assertGreaterEqual(engagement_agent.MAX_TOKENS, 8192)
+
 	def test_signing_date_needs_scheduling_evidence_not_the_letter_date(self):
 		submission = valid_submission()
 		submission["sources"]["signing_date"] = [

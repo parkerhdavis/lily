@@ -34,7 +34,7 @@ ENGAGEMENT_REVIEW = "Engagement Review.md"
 CALL_LOG_DIRECTORY = ".agent-calls"
 SCHEMA_VERSION = 1
 DEFAULT_TIMEOUT = 1800
-MAX_TOKENS = 4096
+MAX_TOKENS = 8192
 MAX_ITERATIONS = 8
 MAX_CORRECTIONS = 2
 TEXT_SUFFIXES = {".txt", ".md", ".markdown"}
@@ -60,11 +60,11 @@ MONTHS = (
 
 SYSTEM_PROMPT = """You are Lily's engagement clerk. You read only the files supplied from this client's engagement folder, and you record what those files prove. Never infer a fact from a template, a fee schedule, or what a signed engagement usually looks like.
 
-A signed engagement letter needs either a visible signature on a page image or an explicit written statement that the client signed it. An unsigned letter, a fee demand, or a signature block with no name in it does not prove a signature.
+A signed engagement letter needs either a visible signature on a page image or an explicit written statement that the client signed it. A handwritten signature, an imaged signature, or a visible typed or electronic signature such as `/s/ Alice Example` all count. Do not add a review item solely because a signature is electronic. An unsigned letter, a fee demand, or a signature block with no name in it does not prove a signature.
 
 Payment received needs payment evidence: a completed check (a scan of the check the client wrote, front or back), a canceled check, a receipt, a bank or card record, or an explicit statement that funds were received. A blank check, a fee demand, and the engagement letter's fee terms are not payment, and neither is its request that payment be sent.
 
-The signing date comes from scheduling or logistics evidence: a calendar entry, an appointment confirmation, a scheduling email, or an office note that records when the signing happened or is set. Never use the engagement letter's send date or the date printed in its signature block.
+The signing date is when the client's estate-planning documents are scheduled to be signed, or when they were signed, not when the client signed the engagement letter. It can be a confirmed future appointment that follows the engagement and payment dates; those earlier dates do not conflict with it and must not be used as its substitute. Use scheduling or logistics evidence such as a calendar entry, appointment confirmation, scheduling email, or office note. A confirmed appointment is sufficient without evidence that the appointment has already happened. Never use the engagement letter's send date or its own signature-block date as the estate-document signing date.
 
 For every fact you mark true, cite at least one supplied file in sources for that field. Give the file's path relative to the engagement folder, the page number when the evidence is a page image, a short verbatim quote, and the kind of evidence: "signature", "payment", "schedule", or "other". When evidence is missing, ambiguous, or conflicts across files, leave the fact false or the date empty and add a review item naming the field and the specific problem.
 
