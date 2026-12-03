@@ -26,7 +26,7 @@ export interface ClientSyncStatus {
 }
 
 export interface ClientQuestionnaireStatus {
-	/** `missing`, `unvalidated`, `review`, or `ready`. */
+	/** `missing`, `unreadable`, `unvalidated`, `review`, or `ready`. */
 	state: string;
 	present?: boolean | null;
 	review_count?: number | null;
@@ -97,6 +97,7 @@ const SYNC_BADGES: Record<string, Badge> = {
 
 const QUESTIONNAIRE_BADGES: Record<string, Badge> = {
 	missing: { label: "Missing", tone: "warning" },
+	unreadable: { label: "Unreadable", tone: "error" },
 	unvalidated: { label: "Unvalidated", tone: "warning" },
 	review: { label: "Needs Review", tone: "warning" },
 	ready: { label: "Ready", tone: "success" },
@@ -236,6 +237,9 @@ export function documentSummary(
 	documents: ClientDocumentCounts | null | undefined,
 ): string {
 	if (!documents) return EMPTY_BADGE.label;
+	// A plan that failed to read has no counts to report, even when its empty
+	// shape says zero documents were required.
+	if (documents.error) return EMPTY_BADGE.label;
 	const required = documents.required ?? 0;
 	const filed = documents.filed ?? 0;
 	if (required === 0) return "None required";

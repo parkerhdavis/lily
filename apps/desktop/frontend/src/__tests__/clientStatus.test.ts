@@ -65,6 +65,10 @@ describe("client library report contract", () => {
 			label: "Ready",
 			tone: "success",
 		});
+		expect(questionnaireBadge("unreadable")).toEqual({
+			label: "Unreadable",
+			tone: "error",
+		});
 		expect(engagementBadge(client.engagement?.state)).toEqual({
 			label: "Ready",
 			tone: "success",
@@ -85,6 +89,29 @@ describe("client library report contract", () => {
 			documentSummary({ required: 0, ready: 0, filed: 0, blocked: 0 }),
 		).toBe("None required");
 		expect(documentSummary(null)).toBe("\u2014");
+	});
+
+	test("keeps a failed plan unknown instead of reporting None required", () => {
+		const empty = { required: 0, ready: 0, filed: 0, blocked: 0 };
+		expect(
+			documentSummary({
+				...empty,
+				error: { kind: "record", message: "The record could not be read." },
+			}),
+		).toBe("\u2014");
+		expect(
+			documentSummary({ ...empty, error: "The plan could not be staged." }),
+		).toBe("\u2014");
+		expect(
+			documentSummary({
+				required: 5,
+				ready: 2,
+				filed: 3,
+				blocked: 0,
+				error: { kind: "record", message: "The record could not be read." },
+			}),
+		).toBe("\u2014");
+		expect(documentSummary({ ...empty, error: null })).toBe("None required");
 	});
 
 	test("counts a scan or skip list as well as a number", () => {
