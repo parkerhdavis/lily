@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Report every client folder's readiness without changing any of them.
+
+``client status`` is the read-only overview behind a client list: it walks a
+library root, recognizes the firm's open and closed archive shapes, and reports
+what each client folder still needs before drafting. It never writes into a
+client folder, never renames a stage folder, never reads a ``.lily`` file, and
+never runs the questionnaire or engagement agents. The one expensive step is
+planning the documents a completed questionnaire calls for, which imports
+``Questionnaire.pdf`` through ``lily-render`` into a scratch folder under the
+repository's ``.tmp/`` and compares the plan with ``2 - Drafts``.
+
+Every matter carries a ``next_step`` — one word the desktop can branch on —
+with a short ``message`` naming the reason. The scan is bounded: at most two
+levels below the given root, never into a matter, never through a symlink, and
+the closed archive is walked only through its single-letter buckets. Dropbox
+state is checked for every folder inside the Dropbox root in one
+``dropbox filestatus`` call, and ``--no-sync`` skips the check entirely.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import uuid
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import dropbox_sync
+import engagement_agent
+import questionnaire_agent
+from client_workflow import LEGACY_STAGES, STAGE_DIRS, plan_requirements
+from lily_cli import import_questionnaire_record
+
+OPEN_DIRECTORY = "Estate Planning Open"
+CLOSED_DIRECTORY = "Estate Planning Closed"
+CANONICAL_STAGES = STAGE_DIRS
+STAGE_NAMES = frozenset(STAGE_DIRS) | frozenset(
+	legacy for legacy, _ in LEGACY_STAGES
+)
+SIGNED_DIRECTORIES = ("3 - Signed", "2 - Executed Docs")
+SIGNED_SUFFIXES = {".pdf", ".docx"}
+SIGNED_NOTES = re.compile(r"notes|guidance", re.IGNORECASE)
+ROOT_FILES = (
+	"Questionnaire.pdf",
+	"Questionnaire Answers.json",
+	"Questionnaire Validation.json",
+	"Conversion Report.md",
+)
+ENGAGEMENT_DIRECTORY = engagement_agent.ENGAGEMENT_DIRECTORY
+ENGAGEMENT_FILE = engagement_agent.ENGAGEMENT_JSON
+DRAFTS_DIRECTORY = STAGE_DIRS[2]
+MAX_DEPTH = 2
+DETAIL_LIMIT = 400
+PERSON_NAME = re.compile(r"^[A-Za-z][A-Za-z .'\-]*,\s*\S")
+
+
+def _resolved(path: str | Path) -> Path:
+	return Path(path).expanduser().resolve()
+
+
+def default_run_root() -> Path:
+	"""Where a scan keeps the imported records it never writes back."""
+	override = os.environ.get("LILY_CLIENT_STATUS_WORK_DIR", "").strip()
+	if override:
+		return Path(override).expanduser()
+	return REPO_ROOT / ".tmp" / "client-status"
+
+
+def _run_directory(run_root: Path | str | None) -> Path:
+	root = Path(run_root).expanduser().resolve() if run_root is not None else default_run_root()
+	run_dir = root / uuid.uuid4().hex
+	run_dir.mkdir(parents=True, exist_ok=True)
+	return run_dir
+
+
+def _shorten(text: str, limit: int = DETAIL_LIMIT) -> str:
+	cleaned = " ".join((text or "").split())
+	if len(cleaned) > limit:
+		return cleaned[:limit] + "..."
+	return cleaned
+
+
+# ── The bounded walk ────────────────────────────────────────────────────────
+
+
+def _entries(folder: Path) -> dict[str, str]:
+	"""Each child's name and kind: ``directory``, ``file``, or ``link``.
+
+	A link is recorded but never followed, so a symlinked folder is never
+	walked and a symlinked file is never read as a stage marker.
+	"""
+	kinds: dict[str, str] = {}
+	try:
+		with os.scandir(folder) as entries:
+			for entry in entries:
+				if entry.is_symlink():
+					kinds[entry.name] = "link"
+				elif entry.is_dir():
+					kinds[entry.name] = "directory"
+				elif entry.is_file():
+					kinds[entry.name] = "file"
+	except OSError:
+		return {}
+	return kinds
+
+
+def _skip_name(name: str) -> bool:
+	"""A folder the scan never enters: a dotfolder or the inbox."""
+	return name.startswith(".") or name.lower().startswith("_inbox")
+
+
+def _is_letter_bucket(name: str) -> bool:
+	return len(name) == 1 and name.isalpha()
+
+
+def _person_name(name: str) -> bool:
+	"""Whether a folder name reads as ``Last, First...`` rather than a bucket."""
+	return bool(PERSON_NAME.match(name))
+
+
+class _Scan:
+	"""The bounded walk's counters and the client folders it found."""
+
+	def __init__(self, run_root: Path | str | None = None) -> None:
+		self.run_root = run_root
+		self.matters: list[dict] = []
+		self.scanned_directories = 0
+		self.skipped_non_matters = 0
+
+	def library(self, root: Path) -> None:
+		"""Walk a library root: its archive folders, buckets, and matters.
+
+		The archive folder itself may be the root the caller named, in which
+		case its own children are the matters or the letter buckets.
+		"""
+		if root.name == OPEN_DIRECTORY:
+			self._walk_open(root)
+			return
+		if root.name == CLOSED_DIRECTORY:
+			self._walk_closed(root)
+			return
+		self.scanned_directories += 1
+		for child in self._children(root):
+			self._classify(child, depth=1)
+
+	def _children(self, folder: Path) -> list[Path]:
+		"""The real child folders, skipping and counting the ones never entered."""
+		children = []
+		for name, kind in sorted(_entries(folder).items()):
+			path = folder / name
+			if kind == "link":
+				if path.is_dir():
+					self.skipped_non_matters += 1
+				continue
+			if kind != "directory":
+				continue
+			if _skip_name(name):
+				self.skipped_non_matters += 1
+				continue
+			children.append(path)
+		return children
+
+	def _classify(self, folder: Path, depth: int) -> None:
+		"""Sort one folder at ``depth`` into a matter, a bucket, or neither.
+
+		``depth`` counts the folders the walk has descended into: the root's
+		children are one, a bucket's children are two, and a non-matter folder
+		at the limit is never entered. A matter is always the last thing
+		entered, and the archive folders are read by their own shape.
+		"""
+		if folder.name == OPEN_DIRECTORY:
+			if depth <= MAX_DEPTH:
+				self._walk_open(folder)
+			else:
+				self.skipped_non_matters += 1
+			return
+		if folder.name == CLOSED_DIRECTORY:
+			if depth < MAX_DEPTH:
+				self._walk_closed(folder)
+			else:
+				self.skipped_non_matters += 1
+			return
+		if self._looks_like_matter(folder):
+			self._inspect(folder)
+			return
+		if depth < MAX_DEPTH:
+			self._walk_bucket(folder, depth)
+			return
+		self.skipped_non_matters += 1
+
+	def _walk_open(self, folder: Path) -> None:
+		"""Every direct child of the open archive is a client folder."""
+		self.scanned_directories += 1
+		for child in self._children(folder):
+			self._inspect(child)
+
+	def _walk_closed(self, folder: Path) -> None:
+		"""Only the single-letter buckets are walked; the rest is left alone."""
+		self.scanned_directories += 1
+		for child in self._children(folder):
+			if _is_letter_bucket(child.name):
+				self._walk_matter_bucket(child)
+			else:
+				self.skipped_non_matters += 1
+
+	def _walk_matter_bucket(self, folder: Path) -> None:
+		"""Every child of a closed archive's letter bucket is a client folder."""
+		self.scanned_directories += 1
+		for child in self._children(folder):
+			self._inspect(child)
+
+	def _walk_bucket(self, folder: Path, depth: int) -> None:
+		"""A folder of folders; its children are the last level inspected."""
+		self.scanned_directories += 1
+		for child in self._children(folder):
+			self._classify(child, depth + 1)
+
+	def _looks_like_matter(self, folder: Path) -> bool:
+		"""Whether a folder carries a client folder's markers, by name alone."""
+		kinds = _entries(folder)
+		if any(kind == "directory" and name in STAGE_NAMES for name, kind in kinds.items()):
+			return True
+		if any(kind == "file" and name in ROOT_FILES for name, kind in kinds.items()):
+			return True
+		if any(name.lower().endswith(".lily") for name in kinds):
+			return True
+		return _person_name(folder.name)
+
+	def _inspect(self, folder: Path) -> None:
+		"""One client folder's readiness, read without changing the folder."""
+		self.scanned_directories += 1
+		kinds = _entries(folder)
+		questionnaire = _questionnaire(folder)
+		documents = _documents(folder, questionnaire["present"], self.run_root)
+		self.matters.append(
+			{
+				"path": str(folder),
+				"name": folder.name,
+				"organization": _organization(kinds),
+				"sync": {},
+				"questionnaire": _intake_state(questionnaire, documents),
+				"engagement": _engagement(folder),
+				"documents": documents,
+				"signed_count": _signed_count(folder),
+				"next_step": "",
+				"message": "",
+			}
+		)
+
+
+# ── What each folder holds ──────────────────────────────────────────────────
+
+
+def _organization(kinds: dict[str, str]) -> str:
+	"""``canonical``, ``legacy``, or ``conflict`` when both spellings exist."""
+	directories = {name for name, kind in kinds.items() if kind == "directory"}
+	for legacy, canonical in LEGACY_STAGES:
+		if legacy in directories and canonical in directories:
+			return "conflict"
+	if any(name in directories for name in CANONICAL_STAGES):
+		return "canonical"
+	return "legacy"
+
+
+def _questionnaire(client: Path) -> dict:
+	"""The intake state, read without writing a receipt or an answer."""
+	answers = client / questionnaire_agent.ANSWERS_FILE
+	present = (client / questionnaire_agent.OUTPUT_PDF).is_file()
+	if not present:
+		return {
+			"state": "missing",
+			"present": False,
+			"review_count": 0,
+			"problem": "No Questionnaire.pdf at the client root.",
+		}
+	problem = questionnaire_agent.validation_receipt_problem(client)
+	if problem:
+		return {
+			"state": "unvalidated",
+			"present": True,
+			"review_count": 0,
+			"problem": _shorten(problem),
+		}
+	if not answers.is_file():
+		# A PDF with neither answers nor a receipt is a legacy questionnaire:
+		# the engagement alone releases drafting, exactly as advance treats it.
+		return {"state": "ready", "present": True, "review_count": 0, "problem": None}
+	try:
+		lines = questionnaire_agent.pending_review_lines(
+			questionnaire_agent.read_answers(answers)
+		)
+	except questionnaire_agent.QuestionnaireError as error:
+		return {
+			"state": "unvalidated",
+			"present": True,
+			"review_count": 0,
+			"problem": _shorten(str(error)),
+		}
+	if lines:
+		return {
+			"state": "review",
+			"present": True,
+			"review_count": len(lines),
+			"problem": _shorten("; ".join(lines)),
+		}
+	return {"state": "ready", "present": True, "review_count": 0, "problem": None}
+
+
+def _review_reasons(record: dict) -> list[str]:
+	reasons = []
+	for item in record.get("review") or []:
+		if not isinstance(item, dict):
+			continue
+		note = str(item.get("note") or "").strip()
+		if not note:
+			continue
+		field = str(item.get("field") or "").strip()
+		reasons.append(f"{field}: {note}" if field else note)
+	return reasons
+
+
+def _engagement(client: Path) -> dict:
+	"""The engagement state, read from the record the agent already wrote."""
+	path = client / ENGAGEMENT_DIRECTORY / ENGAGEMENT_FILE
+	if not path.is_file():
+		return {
+			"state": "missing",
+			"present": False,
+			"signing_date": None,
+			"reasons": [],
+		}
+	try:
+		record = engagement_agent.read_record(path)
+	except ValueError as error:
+		return {
+			"state": "unreadable",
+			"present": True,
+			"signing_date": None,
+			"reasons": [_shorten(str(error))],
+		}
+	signing_date = str(record.get("signing_date") or "")
+	if engagement_agent.engagement_ready(record):
+		return {
+			"state": "ready",
+			"present": True,
+			"signing_date": signing_date,
+			"reasons": [],
+		}
+	reasons = _review_reasons(record)
+	if record.get("signed_engagement") is not True:
+		reasons.append("The signed engagement letter is not recorded.")
+	if record.get("payment_received") is not True:
+		reasons.append("Payment is not recorded.")
+	if not engagement_agent.is_iso_date(record.get("signing_date")):
+		reasons.append("The signing date is missing or is not a calendar date.")
+	if not reasons:
+		reasons.append("The engagement record does not release drafting.")
+	return {
+		"state": "review",
+		"present": True,
+		"signing_date": signing_date or None,
+		"reasons": reasons,
+	}
+
+
+def _cli_error(text: str) -> str:
+	"""Read the CLI's own error object, falling back to its raw text."""
+	cleaned = (text or "").strip()
+	try:
+		value = json.loads(cleaned)
+	except json.JSONDecodeError:
+		return cleaned
+	if isinstance(value, dict) and isinstance(value.get("error"), str):
+		return value["error"].strip()
+	return cleaned
+
+
+def _intake_error(detail: str) -> dict:
+	"""Classify a failed questionnaire import for the dashboard's next step."""
+	message = _shorten(detail)
+	if "lily-render not found" in detail:
+		return {"kind": "missing_renderer", "message": message}
+	if "printed no client record" in detail or "printed an unusable client record" in detail:
+		return {"kind": "record", "message": message}
+	return {"kind": "unreadable_intake", "message": message}
+
+
+def _documents(client: Path, present: bool, run_root: Path | str | None) -> dict:
+	"""The document plan's counts, derived only when the questionnaire exists.
+
+	The import runs into a scratch folder under the repository, never into the
+	client folder, and any failure is this matter's error rather than the whole
+	report's.
+	"""
+	empty = {"required": 0, "ready": 0, "filed": 0, "blocked": 0, "error": None}
+	if not present:
+		return empty
+	try:
+		run_dir = _run_directory(run_root)
+	except OSError as error:
+		return {
+			**empty,
+			"error": {
+				"kind": "record",
+				"message": f"The document plan could not be staged: {error}",
+			},
+		}
+	problem = io.StringIO()
+	try:
+		with contextlib.redirect_stderr(problem):
+			record_path = import_questionnaire_record(client, run_dir / "record")
+		record = json.loads(Path(record_path).read_text(encoding="utf-8-sig"))
+	except SystemExit as error:
+		detail = _cli_error(problem.getvalue()) or f"lily-render exited {error.code}"
+		return {**empty, "error": _intake_error(detail)}
+	except (OSError, ValueError) as error:
+		return {
+			**empty,
+			"error": {
+				"kind": "record",
+				"message": f"The questionnaire record could not be read: {error}",
+			},
+		}
+	finally:
+		shutil.rmtree(run_dir, ignore_errors=True)
+	requirements = record.get("required_documents") if isinstance(record, dict) else None
+	rows = plan_requirements(
+		client, requirements if isinstance(requirements, list) else []
+	)
+	return {
+		"required": len(rows),
+		"ready": sum(1 for row in rows if row["status"] == "ready"),
+		"filed": sum(1 for row in rows if row["status"] == "filed"),
+		"blocked": sum(1 for row in rows if row["status"] == "not_ready"),
+		"error": None,
+	}
+
+
+def _intake_state(questionnaire: dict, documents: dict) -> dict:
+	"""The questionnaire state a failed document import proves.
+
+	An ``unreadable_intake`` is the importer saying the PDF itself cannot be
+	read, so the questionnaire is ``unreadable`` and carries the importer's
+	message; that keeps the dashboard from showing a green legacy form beside a
+	next step that asks for conversion. A missing renderer or an unreadable
+	record is the environment's error, not proof about the PDF, and stays in
+	``documents.error``.
+	"""
+	error = documents.get("error")
+	if error is None or error.get("kind") != "unreadable_intake":
+		return questionnaire
+	state = dict(questionnaire)
+	state["state"] = "unreadable"
+	state["problem"] = error["message"]
+	return state
+
+
+def _signed_count(client: Path) -> int:
+	"""Visible signed PDF or DOCX files, never a note, a link, or a folder."""
+	total = 0
+	for name in SIGNED_DIRECTORIES:
+		folder = client / name
+		if folder.is_symlink() or not folder.is_dir():
+			continue
+		for directory, folders, files in os.walk(folder, followlinks=False):
+			folders[:] = sorted(part for part in folders if not part.startswith("."))
+			for filename in files:
+				if filename.startswith("."):
+					continue
+				path = Path(directory) / filename
+				if path.suffix.lower() not in SIGNED_SUFFIXES:
+					continue
+				if SIGNED_NOTES.search(path.stem):
+					continue
+				total += 1
+	return total
+
+
+# ── Sync, next step, and the report ─────────────────────────────────────────
+
+
+def _sync_state(reading: dict) -> dict:
+	"""The public sync answer: outside the root is not a green badge."""
+	if not reading["applies"]:
+		return {
+			"state": "not_applicable",
+			"status": None,
+			"message": "This folder is outside the Dropbox root, so Dropbox sync does not apply.",
+		}
+	if reading["ready"]:
+		return {"state": "ready", "status": reading["status"], "message": ""}
+	return {
+		"state": "not_ready",
+		"status": reading["status"],
+		"message": reading["message"],
+	}
+
+
+def _add_sync(
+	matters: list[dict],
+	*,
+	enabled: bool,
+	root: str | Path | None,
+	cli: str | None,
+) -> None:
+	if not enabled:
+		for matter in matters:
+			matter["sync"] = {
+				"state": "not_checked",
+				"status": None,
+				"message": "Dropbox sync was not checked; this report ran with --no-sync.",
+			}
+		return
+	readings = dropbox_sync.check_many(
+		[Path(matter["path"]) for matter in matters], root=root, cli=cli
+	)
+	for matter in matters:
+		reading = readings.get(matter["path"])
+		if reading is None:
+			matter["sync"] = {
+				"state": "not_checked",
+				"status": None,
+				"message": "Dropbox sync was not reported for this folder.",
+			}
+		else:
+			matter["sync"] = _sync_state(reading)
+
+
+def _sentence(reason: str, action: str = "") -> str:
+	"""A reason and an action as one readable message, each closed with a period."""
+	cleaned = (reason or "").strip()
+	if cleaned and not cleaned.endswith((".", "!", "?")):
+		cleaned += "."
+	return f"{cleaned} {action}".strip()
+
+
+def _next_step(matter: dict) -> tuple[str, str]:
+	"""The one word the client list shows, and the reason under it."""
+	if matter["sync"]["state"] == "not_ready":
+		status = matter["sync"]["status"]
+		if status:
+			return (
+				"wait_for_sync",
+				f'Dropbox reports "{status}" for this folder; wait until it is '
+				"up to date before working it.",
+			)
+		return "wait_for_sync", matter["sync"]["message"]
+	if matter["signed_count"] > 0:
+		return (
+			"signed",
+			f"{matter['signed_count']} signed document(s) are filed; verify them "
+			"and close the matter when the work is finished.",
+		)
+	if matter["organization"] == "conflict":
+		return (
+			"organize",
+			"Old and current stage names both exist in this folder; merge them by "
+			"hand before working it.",
+		)
+	if matter["organization"] == "legacy":
+		return (
+			"organize",
+			"This folder is not in the four-stage layout yet; organize it before "
+			"working it.",
+		)
+	questionnaire = matter["questionnaire"]
+	if questionnaire["state"] == "missing":
+		return (
+			"questionnaire",
+			_sentence(
+				questionnaire["problem"],
+				"Add the completed form before drafting.",
+			),
+		)
+	if questionnaire["state"] == "unreadable":
+		return (
+			"questionnaire",
+			_sentence(
+				questionnaire["problem"] or "The questionnaire cannot be read",
+				"Convert or transcribe the questionnaire before drafting.",
+			),
+		)
+	if questionnaire["state"] == "unvalidated":
+		return "questionnaire_review", questionnaire["problem"] or _sentence(
+			"The questionnaire has not been validated"
+		)
+	if questionnaire["state"] == "review":
+		return (
+			"questionnaire_review",
+			_sentence(
+				questionnaire["problem"]
+				or "The questionnaire answers have unresolved review items",
+				"Resolve the review items, then rebuild the questionnaire.",
+			),
+		)
+	engagement = matter["engagement"]
+	if engagement["state"] == "missing":
+		return (
+			"engagement",
+			"No engagement record; read the engagement stage once the signed "
+			"engagement letter and payment are filed.",
+		)
+	if engagement["state"] in {"unreadable", "review"}:
+		return "engagement_review", " ".join(engagement["reasons"]) or _sentence(
+			"The engagement record is not ready"
+		)
+	documents = matter["documents"]
+	if documents["error"] is not None:
+		if documents["error"]["kind"] == "unreadable_intake":
+			return (
+				"questionnaire",
+				_sentence(
+					documents["error"]["message"],
+					"Convert or transcribe the questionnaire before drafting.",
+				),
+			)
+		return "review", documents["error"]["message"]
+	if documents["blocked"] > 0 and documents["ready"] == 0:
+		return (
+			"needs_roles",
+			f"{documents['blocked']} document(s) are blocked until the record "
+			"assigns the roles they need.",
+		)
+	if documents["ready"] > 0:
+		message = f"{documents['ready']} document(s) are ready to draft"
+		if documents["filed"]:
+			message += f"; {documents['filed']} already filed"
+		return "draft", message + "."
+	if documents["filed"] == documents["required"]:
+		if documents["required"]:
+			return (
+				"drafted",
+				f"Every document the questionnaire calls for is filed in {DRAFTS_DIRECTORY}.",
+			)
+		return "drafted", "The questionnaire calls for no documents to draft."
+	return "review", "The document plan is incomplete; review the folder by hand."
+
+
+def scan_library(
+	root: str | Path,
+	*,
+	check_sync: bool = True,
+	sync_root: str | Path | None = None,
+	sync_cli: str | None = None,
+	run_root: str | Path | None = None,
+) -> dict:
+	"""Report every client folder under ``root`` without changing any of them.
+
+	``check_sync`` is ``False`` for ``--no-sync``: no Dropbox process runs and
+	every matter reads ``not_checked``. ``sync_root`` and ``sync_cli`` are the
+	Dropbox root and command, for a test stand-in or a different installation.
+	``run_root`` is where imported records are staged before they are deleted.
+	"""
+	root_path = _resolved(root)
+	if not root_path.is_dir():
+		raise ValueError(f"Library root not found: {root_path}")
+	scan = _Scan(run_root)
+	scan.library(root_path)
+	_add_sync(scan.matters, enabled=check_sync, root=sync_root, cli=sync_cli)
+	for matter in scan.matters:
+		matter["next_step"], matter["message"] = _next_step(matter)
+	return {
+		"root": str(root_path),
+		"scanned_directories": scan.scanned_directories,
+		"skipped_non_matters": scan.skipped_non_matters,
+		"matters": scan.matters,
+	}

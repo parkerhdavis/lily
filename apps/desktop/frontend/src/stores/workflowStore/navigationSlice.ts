@@ -17,7 +17,7 @@ export const createNavigationSlice: WorkflowSlice = (set, get) => ({
 	returnToHub: () => {
 		pushNav(get());
 		set({
-			step: "clients",
+			step: "library",
 			error: null,
 		});
 		get().reloadLilyFile();
@@ -31,9 +31,9 @@ export const createNavigationSlice: WorkflowSlice = (set, get) => ({
 		pushNav(get());
 		set({ step: "app-settings" });
 	},
-	goToClients: () => {
+	goToLibrary: () => {
 		pushNav(get());
-		set({ step: "clients" });
+		set({ step: "library" });
 	},
 	goToPipeline: () => {
 		pushNav(get());

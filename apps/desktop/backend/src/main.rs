@@ -4,6 +4,7 @@
 
 mod actions;
 mod client_folders;
+mod client_status;
 mod docx_agent;
 mod docx_ops;
 mod draft_spec;
@@ -20,6 +21,7 @@ mod sync;
 mod tidy;
 
 use actions::{draft_client_documents, plan_client_documents};
+use client_status::client_library_status;
 use docx_agent::{approve_docx_agent_candidate, discard_docx_agent_candidate, run_docx_agent};
 use docx_ops::{get_document_html, load_template_schema, load_template_variables, rename_document};
 use engagement::detect_client_engagement;
@@ -190,6 +192,7 @@ fn main() {
             has_lily_file,
             create_lily_file,
             copy_from_spouse_lily,
+            client_library_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,27 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { useEffect, useRef, useState } from "react";
 import { useLilyIcon } from "@/hooks/useLilyIcon";
+import { useActionStore } from "@/stores/actionStore";
 import { useWorkflowStore } from "@/stores/workflowStore";
 import type { WorkflowStep } from "@/types";
 import { extractFolderName } from "@/utils/path";
 
-/** Steps that belong to the client management branch. */
-const CLIENT_STEPS = new Set<WorkflowStep>(["clients", "select-template"]);
+/** Steps that operate on an individual client, where resuming adds nothing. */
+const CLIENT_STEPS = new Set<WorkflowStep>([
+	"organize",
+	"questionnaire",
+	"drafting",
+	"select-template",
+]);
 
 /**
  * App switcher dropdown (like Google's grid icon).
- * Provides navigation between the three top-level branches:
- * Lily Hub, Pipeline Management, and App Settings.
+ * Provides navigation between the top-level branches: Lily Hub, Clients,
+ * Pipeline Management, and App Settings.
  */
 export default function AppSwitcher({ className }: { className?: string }) {
 	const lilyIcon = useLilyIcon();
 	const step = useWorkflowStore((s) => s.step);
-	const workingDir = useWorkflowStore((s) => s.workingDir);
 	const goToHub = useWorkflowStore((s) => s.goToHub);
-	const goToClients = useWorkflowStore((s) => s.goToClients);
+	const goToLibrary = useWorkflowStore((s) => s.goToLibrary);
 	const goToPipeline = useWorkflowStore((s) => s.goToPipeline);
 	const goToSettings = useWorkflowStore((s) => s.goToSettings);
-	const setWorkingDir = useWorkflowStore((s) => s.setWorkingDir);
+	const setStep = useWorkflowStore((s) => s.setStep);
+	const folder = useActionStore((s) => s.folder);
 	const [open, setOpen] = useState(false);
 	const containerRef = useRef<HTMLDivElement>(null);
 
@@ -45,8 +51,8 @@ export default function AppSwitcher({ className }: { className?: string }) {
 		action();
 	};
 
-	// Show "Resume client" when on a non-client step with a client loaded
-	const showResume = !CLIENT_STEPS.has(step) && step !== "hub" && workingDir;
+	// Show "Resume client" when on a non-client step with a client open
+	const showResume = !CLIENT_STEPS.has(step) && step !== "hub" && folder;
 
 	return (
 		<div ref={containerRef} className={`relative ${className ?? ""}`}>
@@ -85,8 +91,8 @@ export default function AppSwitcher({ className }: { className?: string }) {
 					<li>
 						<button
 							type="button"
-							className={step === "clients" ? "active" : ""}
-							onClick={() => navigate(goToClients)}
+							className={step === "library" ? "active" : ""}
+							onClick={() => navigate(goToLibrary)}
 						>
 							<svg
 								xmlns="http://www.w3.org/2000/svg"
@@ -147,7 +153,7 @@ export default function AppSwitcher({ className }: { className?: string }) {
 								<button
 									type="button"
 									className="text-primary"
-									onClick={() => navigate(() => setWorkingDir(workingDir!))}
+									onClick={() => navigate(() => setStep("organize"))}
 								>
 									<svg
 										xmlns="http://www.w3.org/2000/svg"
@@ -162,7 +168,7 @@ export default function AppSwitcher({ className }: { className?: string }) {
 											clipRule="evenodd"
 										/>
 									</svg>
-									Resume: {extractFolderName(workingDir)}
+									Resume: {extractFolderName(folder!)}
 								</button>
 							</li>
 						</>

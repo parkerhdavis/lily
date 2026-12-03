@@ -12,6 +12,13 @@ reports exactly what Dropbox said.
 
 The check is only made inside the root. A folder elsewhere on disk is not
 Dropbox-backed, so the CLI is never run for it and its behavior is unchanged.
+
+A whole library is checked through ``check_many``: every folder inside the root
+travels in one ``dropbox filestatus`` call, so a status report is one process
+rather than one process per client folder. A batch line is matched to its
+folder by the path it carries, never by its position, so a missing or
+unexpected line holds that folder instead of guessing. ``check`` remains the
+single-folder answer and reads from the same code.
 """
 
 from __future__ import annotations
@@ -77,23 +84,77 @@ def is_up_to_date(status: str) -> bool:
 	return normalized_status(status) == UP_TO_DATE
 
 
+def _status_of_line(line: str) -> tuple[str, str] | None:
+	"""A `<path>: <status>` line split at its final ``": "``, or ``None``.
+
+	Reading from the final ``": "`` keeps a path that contains a colon from
+	being mistaken for the status, and the path half is returned unchanged so a
+	caller can match the line to the folder it asked about.
+	"""
+	head, separator, status = line.rpartition(": ")
+	if separator and status.strip():
+		return head.strip(), status.strip()
+	return None
+
+
+def _bare_status(line: str) -> str | None:
+	"""A status line that carries no path, when it is one the command prints."""
+	return line if normalized_status(line) in BARE_STATUSES else None
+
+
 def parse_filestatus(output: str) -> str | None:
 	"""The status text from one `dropbox filestatus` line.
 
-	The command prints `<path>: <status>`. Reading from the final ``": "`` keeps
-	a path that contains a colon from being mistaken for the status. A bare line
-	counts only when it is one of the statuses the command is known to print.
+	The command prints `<path>: <status>`. A bare line counts only when it is
+	one of the statuses the command is known to print.
 	"""
 	for line in (output or "").splitlines():
 		line = line.strip()
 		if not line:
 			continue
-		_, separator, status = line.rpartition(": ")
-		if separator and status.strip():
-			return status.strip()
-		if normalized_status(line) in BARE_STATUSES:
-			return line
+		split = _status_of_line(line)
+		if split is not None:
+			return split[1]
+		bare = _bare_status(line)
+		if bare is not None:
+			return bare
 	return None
+
+
+def _same_path(left: str, right: str) -> bool:
+	"""Whether two printed paths name the same folder."""
+	return Path(left).expanduser() == Path(right).expanduser()
+
+
+def parse_filestatuses(output: str, folders: list[Path]) -> dict[str, str | None]:
+	"""The status text for each folder from one multi-folder `filestatus`.
+
+	The command prints one `<path>: <status>` line per folder. A batch line
+	belongs to a folder only when the line carries that folder's own path, so
+	a missing, unexpected, or duplicated line holds the folder instead of
+	handing it another folder's answer. A bare status names no folder and is
+	read only in the single-folder case, exactly as ``parse_filestatus`` reads
+	it.
+	"""
+	keys = [str(Path(folder).expanduser()) for folder in folders]
+	statuses: dict[str, str | None] = {key: None for key in keys}
+	if len(keys) == 1:
+		statuses[keys[0]] = parse_filestatus(output)
+		return statuses
+	lines = [
+		split
+		for split in (
+			_status_of_line(line.strip())
+			for line in (output or "").splitlines()
+			if line.strip()
+		)
+		if split is not None
+	]
+	for key in keys:
+		matches = [status for head, status in lines if _same_path(head, key)]
+		if len(matches) == 1:
+			statuses[key] = matches[0]
+	return statuses
 
 
 def _reading(applies: bool, ready: bool, status: str | None, message: str) -> dict:
@@ -109,10 +170,14 @@ def _hold(message: str, status: str | None = None) -> dict:
 	return _reading(True, False, status, message)
 
 
-def _run_filestatus(cli: str, folder: Path) -> subprocess.CompletedProcess:
-	"""The one subprocess seam, so a test can supply any command result."""
+def _run_filestatus(cli: str, folders: list[Path]) -> subprocess.CompletedProcess:
+	"""The one subprocess seam, so a test can supply any command result.
+
+	Every folder travels in one ``filestatus`` call, so checking a library is
+	one process rather than one process per client folder.
+	"""
 	return subprocess.run(
-		[cli, "filestatus", str(folder)],
+		[cli, "filestatus", *(str(folder) for folder in folders)],
 		capture_output=True,
 		text=True,
 		timeout=FILESTATUS_TIMEOUT,
@@ -139,6 +204,120 @@ def _advice_for(status: str) -> str:
 	return 'Wait until Dropbox reports the folder "up to date", then try again.'
 
 
+def _missing_folder_message(folder_path: Path) -> str:
+	return (
+		f"Dropbox sync could not be checked for {folder_path}. The client "
+		f"folder does not exist. {RELEASE_RULE}"
+	)
+
+
+def _status_message(folder_path: Path, status: str) -> str:
+	return (
+		f'Dropbox reports "{status}" for {folder_path}. {RELEASE_RULE} '
+		f"{_advice_for(normalized_status(status))}"
+	)
+
+
+def _failure_message(command: str, folders: list[Path], problem: str) -> str:
+	"""The hold's message, naming one folder or the whole batch it covers."""
+	if len(folders) == 1:
+		return (
+			f"Dropbox sync could not be checked for {folders[0]}: {problem}. "
+			f"{RELEASE_RULE}"
+		)
+	return (
+		f"Dropbox sync could not be checked for {len(folders)} client folders: "
+		f"{problem}. {RELEASE_RULE}"
+	)
+
+
+def _hold_all(readings: dict, folders: list[Path], message: str) -> dict:
+	"""Hold every folder a failed command covered, with the same answer."""
+	for folder_path in folders:
+		readings[str(folder_path)] = _hold(message)
+	return readings
+
+
+def check_many(
+	folders: list[str | Path],
+	*,
+	root: str | Path | None = None,
+	cli: str | None = None,
+) -> dict[str, dict]:
+	"""Whether each folder may be changed, in one `filestatus` call.
+
+	Returns one reading per folder, keyed by the folder as given (expanded). A
+	folder outside the root is never sent to the CLI and reads as
+	``applies: False``. Every folder inside the root that exists is checked in
+	a single command, and a command that fails holds all of them with the same
+	actionable message. A folder whose own line is missing, unreadable,
+	unexpected, or printed twice is held too, so one broken Dropbox cannot
+	leave a folder looking settled or hand it another folder's answer.
+	"""
+	root_path = Path(root).expanduser() if root is not None else dropbox_root()
+	readings: dict[str, dict] = {}
+	pending: list[Path] = []
+	for value in folders:
+		folder_path = Path(value).expanduser()
+		key = str(folder_path)
+		if key in readings:
+			continue
+		if not is_inside_root(folder_path, root_path):
+			readings[key] = _reading(False, True, None, "")
+		elif not folder_path.is_dir():
+			readings[key] = _hold(_missing_folder_message(folder_path))
+		else:
+			pending.append(folder_path)
+	if not pending:
+		return readings
+	command = cli or dropbox_cli()
+	try:
+		completed = _run_filestatus(command, pending)
+	except FileNotFoundError as error:
+		problem = (
+			f"the Dropbox CLI ({command}) could not be run: {error}. Install or "
+			f"start Dropbox, then try again"
+		)
+		return _hold_all(readings, pending, _failure_message(command, pending, problem))
+	except subprocess.TimeoutExpired:
+		problem = (
+			f"`{command} filestatus` did not answer within {FILESTATUS_TIMEOUT} "
+			f"seconds. Wait for Dropbox to answer, then try again"
+		)
+		return _hold_all(readings, pending, _failure_message(command, pending, problem))
+	except OSError as error:
+		problem = (
+			f"the Dropbox CLI ({command}) could not be run: {error}. Install or "
+			f"start Dropbox, then try again"
+		)
+		return _hold_all(readings, pending, _failure_message(command, pending, problem))
+	stdout = completed.stdout or ""
+	stderr = completed.stderr or ""
+	if completed.returncode != 0:
+		detail = _first_detail(stderr) or _first_detail(stdout) or "no output"
+		problem = (
+			f"`{command} filestatus` exited {completed.returncode}: {detail}. "
+			f"Resolve the failure, then try again"
+		)
+		return _hold_all(readings, pending, _failure_message(command, pending, problem))
+	statuses = parse_filestatuses(stdout, pending)
+	detail = _first_detail(stdout) or _first_detail(stderr) or "no output"
+	for folder_path in pending:
+		status = statuses.get(str(folder_path))
+		if status is None:
+			problem = f"`{command} filestatus` printed no readable status: {detail}"
+			readings[str(folder_path)] = _hold(
+				_failure_message(command, [folder_path], problem)
+			)
+		elif is_up_to_date(status):
+			readings[str(folder_path)] = _reading(True, True, status, "")
+		else:
+			readings[str(folder_path)] = _hold(
+				_status_message(folder_path, status), status
+			)
+	return readings
+
+
 def check(folder: str | Path, *, root: str | Path | None = None, cli: str | None = None) -> dict:
 	"""Whether one folder may be changed.
 
@@ -147,56 +326,4 @@ def check(folder: str | Path, *, root: str | Path | None = None, cli: str | None
 	The CLI is never run for a folder outside the root.
 	"""
 	folder_path = Path(folder).expanduser()
-	root_path = Path(root).expanduser() if root is not None else dropbox_root()
-	if not is_inside_root(folder_path, root_path):
-		return _reading(False, True, None, "")
-	if not folder_path.is_dir():
-		return _hold(
-			f"Dropbox sync could not be checked for {folder_path}. The client "
-			f"folder does not exist. {RELEASE_RULE}"
-		)
-	command = cli or dropbox_cli()
-	try:
-		completed = _run_filestatus(command, folder_path)
-	except FileNotFoundError as error:
-		return _hold(
-			f"Dropbox sync could not be checked for {folder_path}: the Dropbox "
-			f"CLI ({command}) could not be run: {error}. Install or start "
-			f"Dropbox, then try again. {RELEASE_RULE}"
-		)
-	except subprocess.TimeoutExpired:
-		return _hold(
-			f"Dropbox sync could not be checked for {folder_path}: `{command} "
-			f"filestatus` did not answer within {FILESTATUS_TIMEOUT} seconds. "
-			f"Wait for Dropbox to answer, then try again. {RELEASE_RULE}"
-		)
-	except OSError as error:
-		return _hold(
-			f"Dropbox sync could not be checked for {folder_path}: the Dropbox "
-			f"CLI ({command}) could not be run: {error}. Install or start "
-			f"Dropbox, then try again. {RELEASE_RULE}"
-		)
-	stdout = completed.stdout or ""
-	stderr = completed.stderr or ""
-	if completed.returncode != 0:
-		detail = _first_detail(stderr) or _first_detail(stdout) or "no output"
-		return _hold(
-			f"Dropbox sync could not be checked for {folder_path}: `{command} "
-			f"filestatus` exited {completed.returncode}: {detail}. Resolve the "
-			f"failure, then try again. {RELEASE_RULE}"
-		)
-	status = parse_filestatus(stdout)
-	if status is None:
-		detail = _first_detail(stdout) or _first_detail(stderr) or "no output"
-		return _hold(
-			f"Dropbox sync could not be checked for {folder_path}: `{command} "
-			f"filestatus` printed no readable status: {detail}. {RELEASE_RULE}"
-		)
-	if is_up_to_date(status):
-		return _reading(True, True, status, "")
-	normalized = normalized_status(status)
-	return _hold(
-		f'Dropbox reports "{status}" for {folder_path}. {RELEASE_RULE} '
-		f"{_advice_for(normalized)}",
-		status,
-	)
+	return check_many([folder_path], root=root, cli=cli)[str(folder_path)]

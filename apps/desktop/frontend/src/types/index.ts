@@ -93,7 +93,7 @@ export type WorkflowStep =
 	| "questionnaire"
 	| "drafting"
 	| "hub"
-	| "clients"
+	| "library"
 	| "select-template"
 	| "app-settings"
 	| "pipeline";

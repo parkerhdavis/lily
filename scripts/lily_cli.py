@@ -12,6 +12,7 @@ Usage:
 	scripts/lily client show <client-dir>
 	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily client draft --client-dir <client-dir> --templates-dir <templates-dir>
+	scripts/lily client status <library-root> [--no-sync]
 	scripts/lily template inspect <template.docx>
 	scripts/lily template schema <templates-dir> <relative-path>
 	scripts/lily docx text <document.docx>
@@ -297,6 +298,16 @@ def command_client_draft(args) -> None:
 	print(json.dumps(result, indent=2))
 	if result.get("status") not in {"drafted", "complete"}:
 		raise SystemExit(1)
+
+
+def command_client_status(args) -> None:
+	import client_status
+
+	root = Path(args.library_root).expanduser()
+	if not root.is_dir():
+		fail(f"Library root not found: {root}")
+	report = client_status.scan_library(root, check_sync=not args.no_sync)
+	print(json.dumps(report, indent=2))
 
 
 def command_template_inspect(args) -> None:
@@ -1993,6 +2004,18 @@ def build_parser() -> argparse.ArgumentParser:
 	client_draft.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	client_draft.add_argument("--timeout", type=int, default=1800)
 	client_draft.set_defaults(func=command_client_draft)
+
+	client_status_command = client_sub.add_parser(
+		"status",
+		help="Report every client folder's readiness under a library root",
+	)
+	client_status_command.add_argument("library_root", help="The library root to scan")
+	client_status_command.add_argument(
+		"--no-sync",
+		action="store_true",
+		help="Skip the Dropbox check; every matter reports not_checked",
+	)
+	client_status_command.set_defaults(func=command_client_status)
 
 	template = subparsers.add_parser("template", help="Inspect templates and template schemas")
 	template_sub = template.add_subparsers(dest="template_command", required=True)
