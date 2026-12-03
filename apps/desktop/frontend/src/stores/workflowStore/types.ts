@@ -22,7 +22,7 @@ export interface WorkflowState {
 	goToHub: () => void;
 	goToSettings: () => void;
 	goToPipeline: () => void;
-	goToClients: () => void;
+	goToLibrary: () => void;
 	reset: () => void;
 
 	// Document actions

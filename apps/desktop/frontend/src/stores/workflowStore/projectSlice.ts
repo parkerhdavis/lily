@@ -8,7 +8,7 @@ import type { WorkflowSlice } from "./types";
 export const createProjectSlice: WorkflowSlice = (set, get) => ({
 	setWorkingDir: (dir) => {
 		pushNav(get());
-		set({ workingDir: dir, step: "clients" });
+		set({ workingDir: dir, step: "library" });
 
 		invoke<LilyFile>("load_lily_file_cmd", { workingDir: dir })
 			.then((lilyFile) => {

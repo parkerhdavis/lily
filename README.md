@@ -15,7 +15,7 @@ Lily turns a client's Estate Planning Questionnaire into drafts. An agent edits 
 
 ## Workflow
 
-The app is three actions over a client folder. The folder holds the record; Lily keeps no client state of its own, and the drafting action reads the engagement stage before it starts because a folder without a signed engagement or recorded payment is not ready to draft.
+The app is three actions over a client folder, plus a read-only view of the whole library. The folder holds the record; Lily keeps no client state of its own, and the drafting action reads the engagement stage before it starts because a folder without a signed engagement or recorded payment is not ready to draft.
 
 ### Organize a Folder
 - The client folder is chosen once, in the header, and every action works on it
@@ -48,6 +48,12 @@ The app is three actions over a client folder. The folder holds the record; Lily
 - Lily runs `dropbox filestatus` on the client folder and releases it only when the answer parses as `up to date`. `syncing`, `uploading`, `downloading`, `connecting`, `paused`, an error, a missing CLI, a missing folder, a failed command, or unreadable output holds every action that writes into the folder, and the message names what Dropbox reported
 - Organizing is held when the proposal is applied, but the proposal itself is read-only and may still be viewed. Questionnaire conversion and rebuild, engagement reading, and drafting are held before they touch the folder
 - A folder outside the root is not Dropbox-backed: Lily makes no Dropbox call and behaves exactly as before
+
+### Browse the Client Library
+- The Client Library screen reads every client folder under a configured library root and reports each matter's organization, Dropbox sync state, questionnaire and engagement state, filed and blocked documents, signed count, and the next step the scan names
+- The screen is read-only: it changes no client folder, and **Open Client** is its only action, selecting that folder and opening the Organize screen
+- Library roots are chosen from the list already stored in Settings, and **Add Folder** saves a new one from the same screen
+- `scripts/lily client status <library-root>` prints the same report without the app
 
 ### Run the Workflow Without the App
 - `scripts/lily client advance --client-dir <client> --templates-dir <templates>` prepares the folder headlessly: it settles the stage folders, validates the questionnaire, reads the engagement, and plans the documents. It never drafts, and its `status` is `ready_to_draft` when documents are waiting, `complete` when everything is already filed or none are required, `needs_review` for a gate the files cannot pass, or `failed`

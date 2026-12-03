@@ -16,6 +16,7 @@ const ACTIONS: Array<{ step: WorkflowStep; label: string }> = [
 export default function ActionNav() {
 	const step = useWorkflowStore((state) => state.step);
 	const setStep = useWorkflowStore((state) => state.setStep);
+	const goToLibrary = useWorkflowStore((state) => state.goToLibrary);
 	const folder = useActionStore((state) => state.folder);
 	const setFolder = useActionStore((state) => state.setFolder);
 
@@ -30,6 +31,16 @@ export default function ActionNav() {
 
 	return (
 		<nav className="flex flex-wrap items-center gap-2 border-b border-base-300 pb-2">
+			<button
+				type="button"
+				className="btn btn-ghost btn-sm gap-1.5"
+				onClick={goToLibrary}
+				title="Back to the client library"
+			>
+				<span aria-hidden="true">&larr;</span>
+				Clients
+			</button>
+			<div className="h-5 w-px bg-base-300" />
 			<div className="flex items-center gap-1">
 				{ACTIONS.map((action) => (
 					<button

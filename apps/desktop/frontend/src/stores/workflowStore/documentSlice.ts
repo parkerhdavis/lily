@@ -63,7 +63,7 @@ export const createDocumentSlice: WorkflowSlice = (set, get) => ({
 			]);
 
 			pushNav(get());
-			set({ step: "clients", loading: false });
+			set({ step: "library", loading: false });
 			toastSuccess(
 				`Added ${templateRelPaths.length} document${templateRelPaths.length !== 1 ? "s" : ""} to the agent drafting queue`,
 			);

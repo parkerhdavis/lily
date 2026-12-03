@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import AppSettings from "@/components/AppSettings";
-import ClientsHub from "@/components/ClientsHub";
+import ClientLibraryAction from "@/components/ClientLibraryAction";
 import DraftAction from "@/components/DraftAction";
 import LilyHub from "@/components/LilyHub";
 import PipelineHub from "@/components/PipelineHub";
@@ -134,8 +134,8 @@ export default function App() {
 				return <DraftAction />;
 			case "hub":
 				return <LilyHub />;
-			case "clients":
-				return <ClientsHub />;
+			case "library":
+				return <ClientLibraryAction />;
 			case "select-template":
 				return <TemplatePicker />;
 			case "app-settings":

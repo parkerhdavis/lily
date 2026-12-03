@@ -269,7 +269,7 @@ function getStepLabel(step: string, workingDir: string | null): string {
 	switch (step) {
 		case "hub":
 			return "Lily Hub";
-		case "clients":
+		case "library":
 			return folderName ? `Clients \u203A ${folderName}` : "Clients";
 		case "select-template":
 			return `${folderName} \u203A Add Document`;

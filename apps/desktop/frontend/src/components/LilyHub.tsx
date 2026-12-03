@@ -5,16 +5,26 @@ import { useEffect, useMemo, useState } from "react";
 import AppSwitcher from "@/components/ui/AppSwitcher";
 import SectionHeading from "@/components/ui/SectionHeading";
 import { useLilyIcon } from "@/hooks/useLilyIcon";
+import { useActionStore } from "@/stores/actionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkflowStore } from "@/stores/workflowStore";
 import type { ClientSummary, PersistedNavEntry } from "@/types";
 import { extractFolderName } from "@/utils/path";
 
 /** Steps that operate on an individual client (require a working dir). */
-const CLIENT_STEPS = new Set(["clients", "select-template"]);
+const CLIENT_STEPS = new Set(["select-template"]);
+
+/** Non-client steps the recent list can still open. `clients` is the step an
+ *  older build saved, kept so an existing recent entry still navigates. */
+const RECENT_STEPS = new Set([
+	"pipeline",
+	"app-settings",
+	"library",
+	"clients",
+]);
 
 function describeLastStep(step: string, dirName: string | null): string {
-	if (step === "clients") return "Clients";
+	if (step === "library" || step === "clients") return "Clients";
 	if (CLIENT_STEPS.has(step) && dirName) return dirName;
 	if (step === "pipeline") return "Pipeline";
 	if (step === "app-settings") return "Settings";
@@ -41,13 +51,9 @@ function relativeTime(ms: number): string {
 export default function LilyHub() {
 	const { settings, save, addRecentDirectory } = useSettingsStore();
 	const lilyIcon = useLilyIcon();
-	const {
-		setWorkingDir,
-		loadTemplates,
-		goToSettings,
-		goToPipeline,
-		goToClients,
-	} = useWorkflowStore();
+	const setFolder = useActionStore((state) => state.setFolder);
+	const { setStep, goToSettings, goToPipeline, goToLibrary } =
+		useWorkflowStore();
 
 	// Load a lightweight preview summary for the resume card
 	const [resumePreview, setResumePreview] = useState<ClientSummary | null>(
@@ -66,10 +72,8 @@ export default function LilyHub() {
 	const selectClient = async (dir: string) => {
 		await addRecentDirectory(dir);
 		save({ last_working_dir: dir });
-		if (settings.templates_dir) {
-			await loadTemplates(settings.templates_dir);
-		}
-		setWorkingDir(dir);
+		setFolder(dir);
+		setStep("organize");
 	};
 
 	const pickClientFolder = async () => {
@@ -87,8 +91,8 @@ export default function LilyHub() {
 		const { last_step, last_working_dir } = settings;
 		if (!last_step) return;
 
-		if (last_step === "clients") {
-			goToClients();
+		if (last_step === "library" || last_step === "clients") {
+			goToLibrary();
 		} else if (CLIENT_STEPS.has(last_step) && last_working_dir) {
 			await selectClient(last_working_dir);
 		} else if (last_step === "pipeline") {
@@ -99,8 +103,8 @@ export default function LilyHub() {
 	};
 
 	const navigateToEntry = async (entry: PersistedNavEntry) => {
-		if (entry.step === "clients") {
-			goToClients();
+		if (entry.step === "library" || entry.step === "clients") {
+			goToLibrary();
 		} else if (CLIENT_STEPS.has(entry.step) && entry.working_dir) {
 			await selectClient(entry.working_dir);
 		} else if (entry.step === "pipeline") {
@@ -118,8 +122,8 @@ export default function LilyHub() {
 			.filter((e) => {
 				// Only steps this version can navigate to; older persisted
 				// history may name a step it cannot open.
-				if (e.step !== "pipeline" && e.step !== "app-settings") {
-					if (!CLIENT_STEPS.has(e.step)) return false;
+				if (!RECENT_STEPS.has(e.step) && !CLIENT_STEPS.has(e.step)) {
+					return false;
 				}
 				// Exclude the "resume" entry (already shown separately)
 				if (
@@ -203,7 +207,7 @@ export default function LilyHub() {
 						<button
 							type="button"
 							className="card bg-base-100 border border-base-300 shadow-[0_4px_16px_rgba(0,0,0,0.25)] hover:shadow-[0_8px_28px_rgba(0,0,0,0.35)] hover:bg-base-200/50 hover:border-base-content/20 transition-all cursor-pointer text-left"
-							onClick={goToClients}
+							onClick={goToLibrary}
 						>
 							<div className="card-body p-8 gap-3">
 								<div className="flex items-center gap-3">
