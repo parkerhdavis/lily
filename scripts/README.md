@@ -17,6 +17,9 @@ scripts/lily client advance --client-dir "/path/to/client" \
 scripts/lily client draft --client-dir "/path/to/client" \
   --templates-dir "/path/to/Templates"
 
+# Report every client folder's readiness under a library root (read-only)
+scripts/lily client status "/path/to/Estate Planning Files" [--no-sync]
+
 # Every paragraph and SDT, including headers, footers, tables, and text boxes
 scripts/lily template inspect "/path/to/Template.docx"
 
@@ -122,6 +125,26 @@ Both commands check the client folder's Dropbox state before writing anything, i
 
 `client advance` prints one JSON result whose `status` is `ready_to_draft` (the document plan is waiting), `complete` (everything is already filed or no documents are required), `needs_review`, or `failed`. `client draft` prints the same shape with `drafted`, `complete`, `needs_review`, or `failed`. `needs_review` is a normal file-gate outcome naming what holds the folder: a stage-name conflict, a failed validation or unresolved review item, an engagement record that is not ready, a stale validation receipt, or Dropbox not reporting the folder up to date. `advance` exits non-zero for `needs_review` and `failed`; `draft` exits non-zero for `needs_review` and `failed`. Both still print the JSON.
 
+## Client Status
+
+`client status` reports every client folder a library root holds, without changing any of them. It never creates or renames a stage folder, never writes a validation receipt or a review view, never runs the questionnaire or engagement agents, and never reads a `.lily` file — a `.lily` name only marks a folder as a matter. The one file the scan produces is the questionnaire record it imports for a matter that has a questionnaire: it is staged under the repository's `.tmp/client-status/<uuid>/` and deleted before that matter's report is finished, so no client folder gains a file.
+
+The walk is bounded. Direct children of `Estate Planning Open` are matters, and children of a single-letter bucket under `Estate Planning Closed` are matters; either archive may be the root the caller names, or sit one level below it. Every other root recognizes those two archive folders, the four canonical stage names, the three old ones, the four questionnaire working files at a client root, a `.lily` name, and an ordinary `Last, First...` folder name. Below the root the walk enters only the folders that lead to client folders — the archive, a bucket of client folders, or a single-letter bucket — and never more than two of them before a matter. A folder at that limit that is neither a matter nor a named archive is counted and skipped rather than entered. The closed archive's other buckets (`2010-2015 clients`, `2024.3.26.Executed Documents`) are thus counted and never walked, dotfolders and `_Inbox*` are skipped, symlinks are never followed, and nothing inside a matter is walked. The report carries `scanned_directories` and `skipped_non_matters` so a caller can see the bound held.
+
+Every matter reports `path`, `name`, `organization`, `sync`, `questionnaire`, `engagement`, `documents`, `signed_count`, `next_step`, and `message`. `organization` is `canonical`, `legacy` when the folder still uses an old stage name or has no stage folder at all, or `conflict` when an old and a current stage name coexist.
+
+`sync` is `ready`, `not_ready`, `not_applicable`, or `not_checked`, with Dropbox's own `status` and the message that holds the folder. Only an `up to date` answer is ready. A folder outside the Dropbox root is `not_applicable`, never a green badge, and its message says so. Every folder inside the root is checked in one `dropbox filestatus <folder...>` call; a status that is not up to date holds that folder, and a command that fails holds all of them with the same actionable message. `--no-sync` runs no check at all and reports `not_checked`.
+
+`questionnaire` is `missing` (no `Questionnaire.pdf`), `unvalidated` (a missing, stale, unreadable, or failed receipt, or unreadable answers), `review` (validated, with unresolved review items counted in `review_count`), or `ready`. A PDF with neither answers nor a receipt is a valid legacy questionnaire. A broken answers file or receipt never aborts the library scan; it is that matter's `problem`.
+
+`engagement` is `missing`, `unreadable`, `review`, or `ready`, with `present`, `signing_date`, and the `reasons` it is not ready. It reads `1 - Engagement/Engagement.json` through the same `read_record` and `engagement_ready` the drafting gate uses; it never runs the engagement agent and never writes `Engagement Review.md`.
+
+`documents` is `required`, `ready`, `filed`, `blocked`, and `error`, derived only when `Questionnaire.pdf` exists: the scan imports the questionnaire through `lily-render` into its scratch folder and compares the plan with `2 - Drafts`, exactly as `client advance` does. A missing renderer or an unreadable or scanned PDF becomes that matter's `error` (`missing_renderer`, `unreadable_intake`, or `record`) instead of failing the report. `signed_count` counts visible PDF and DOCX files in `3 - Signed` or the old `2 - Executed Docs`, excluding notes and guidance files and hidden files; a `.lily` file or a folder never counts.
+
+`next_step` is the one word a client list needs, in this precedence: `wait_for_sync` while Dropbox is not ready, `signed` when signed documents are already filed, `organize` for a `conflict` or `legacy` folder, `questionnaire` when the intake is missing or cannot be read, `questionnaire_review` for unvalidated answers or pending review items, `engagement` when there is no engagement record, `engagement_review` when it is unreadable or not ready, `needs_roles` when only blocked document requirements remain, `draft` when ready requirements remain, `drafted` when every required document is filed, and `review` for a document error or an unknown state. `message` carries the specific reason or the next action rather than restating the word.
+
+The command prints one JSON report (`root`, `scanned_directories`, `skipped_non_matters`, `matters`) and exits 0 even when matters carry blockers, because the report is a description and not a failure. Only a library root that does not exist is an error, printed as JSON on stderr with a non-zero exit.
+
 ## Release
 
 `scripts/release.py` owns the version files. `make release V=X.Y.Z` updates `package.json`, the frontend `package.json`, `Cargo.toml`, `tauri.conf.json`, and the `lily` entry in `Cargo.lock`, then commits `Bump version to X.Y.Z`. After that bump merges, `make release-tag V=X.Y.Z` tags `origin/main` with the annotated version tag. Push the tag to start the release workflow.
@@ -134,6 +157,7 @@ Both commands check the client folder's Dropbox state before writing anything, i
 - `LILY_TEMPLATES` overrides the template library path. The default is `~/Carelaw/carelaw-lily/Templates`.
 - `LILY_BUN` overrides the Bun binary the questionnaire converter runs through. `LILY_LIBREOFFICE` overrides LibreOffice for a DOCX questionnaire.
 - `LILY_ADVANCE_WORK_DIR` overrides where `client advance` and `client draft` keep their run bundles; the default is `.tmp/client-advance` at the repository root.
+- `LILY_CLIENT_STATUS_WORK_DIR` overrides where `client status` stages the questionnaire record it imports for a matter; the default is `.tmp/client-status` at the repository root.
 - `LILY_DROPBOX_ROOT` overrides the Dropbox root whose client folders are gated on `dropbox filestatus` reporting `up to date`; the default is `/home/parker/Carelaw/carelaw-dropbox/Team Care Law Dropbox/CLC and EAB DATA/JDR/Estate Planning Files`. `LILY_DROPBOX_CLI` overrides the `dropbox` command, for a different install location or a test stand-in.
 - `OLLAMA_API_KEY` supplies the Ollama Cloud key for the drafting run and for questionnaire transcription. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
 - `review` also needs `pdftotext` for page text statistics; `layout` and `review` need LibreOffice and `pdftoppm`. `questionnaire convert` needs `pdftoppm` for every transcribed form, `pdftotext` when the PDF carries text, and LibreOffice for a DOCX.
