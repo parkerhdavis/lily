@@ -15,8 +15,10 @@ Dropbox-backed, so the CLI is never run for it and its behavior is unchanged.
 
 A whole library is checked through ``check_many``: every folder inside the root
 travels in one ``dropbox filestatus`` call, so a status report is one process
-rather than one process per client folder. ``check`` remains the single-folder
-answer and reads from the same code.
+rather than one process per client folder. A batch line is matched to its
+folder by the path it carries, never by its position, so a missing or
+unexpected line holds that folder instead of guessing. ``check`` remains the
+single-folder answer and reads from the same code.
 """
 
 from __future__ import annotations
@@ -119,31 +121,39 @@ def parse_filestatus(output: str) -> str | None:
 	return None
 
 
+def _same_path(left: str, right: str) -> bool:
+	"""Whether two printed paths name the same folder."""
+	return Path(left).expanduser() == Path(right).expanduser()
+
+
 def parse_filestatuses(output: str, folders: list[Path]) -> dict[str, str | None]:
 	"""The status text for each folder from one multi-folder `filestatus`.
 
-	The command prints one `<path>: <status>` line per folder. A line is
-	matched to its folder by the path half first, which keeps a path holding a
-	colon correct; the leftover lines are then paired with the leftover folders
-	in the order the command was given them. A folder with no readable line
-	reads as ``None`` so its caller can hold it rather than guess.
+	The command prints one `<path>: <status>` line per folder. A batch line
+	belongs to a folder only when the line carries that folder's own path, so
+	a missing, unexpected, or duplicated line holds the folder instead of
+	handing it another folder's answer. A bare status names no folder and is
+	read only in the single-folder case, exactly as ``parse_filestatus`` reads
+	it.
 	"""
 	keys = [str(Path(folder).expanduser()) for folder in folders]
 	statuses: dict[str, str | None] = {key: None for key in keys}
-	unused = [line.strip() for line in (output or "").splitlines() if line.strip()]
+	if len(keys) == 1:
+		statuses[keys[0]] = parse_filestatus(output)
+		return statuses
+	lines = [
+		split
+		for split in (
+			_status_of_line(line.strip())
+			for line in (output or "").splitlines()
+			if line.strip()
+		)
+		if split is not None
+	]
 	for key in keys:
-		for line in unused:
-			split = _status_of_line(line)
-			if split is not None and Path(split[0]).expanduser() == Path(key).expanduser():
-				statuses[key] = split[1]
-				unused.remove(line)
-				break
-	for key in keys:
-		if statuses[key] is not None or not unused:
-			continue
-		line = unused.pop(0)
-		split = _status_of_line(line)
-		statuses[key] = split[1] if split is not None else _bare_status(line)
+		matches = [status for head, status in lines if _same_path(head, key)]
+		if len(matches) == 1:
+			statuses[key] = matches[0]
 	return statuses
 
 
@@ -240,8 +250,9 @@ def check_many(
 	folder outside the root is never sent to the CLI and reads as
 	``applies: False``. Every folder inside the root that exists is checked in
 	a single command, and a command that fails holds all of them with the same
-	actionable message, so one broken Dropbox cannot leave a folder looking
-	settled.
+	actionable message. A folder whose own line is missing, unreadable,
+	unexpected, or printed twice is held too, so one broken Dropbox cannot
+	leave a folder looking settled or hand it another folder's answer.
 	"""
 	root_path = Path(root).expanduser() if root is not None else dropbox_root()
 	readings: dict[str, dict] = {}

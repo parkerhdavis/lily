@@ -374,17 +374,21 @@ class SyncBatchTests(StatusTestCase):
 		self.assertEqual("wait_for_sync", by_name["Flanagan, Timothy and Jessie"]["next_step"])
 		self.assertEqual("ready", by_name["Bicudo, Courtney"]["sync"]["state"])
 
-	def test_a_path_with_a_colon_keeps_its_own_status(self) -> None:
+	def test_a_path_with_a_colon_keeps_its_own_status_in_a_batch(self) -> None:
 		self.matter("Estate Planning Open/Smith, A: B")
-		calls, run = self.recorder({"Smith, A: B": "paused"})
+		self.matter("Estate Planning Open/Jones, C")
+		calls, run = self.recorder(
+			{"Smith, A: B": "paused", "Jones, C": "up to date"}
+		)
 
 		with patch.object(dropbox_sync, "_run_filestatus", side_effect=run):
 			report = self.scan(check_sync=True, sync_root=self.library, sync_cli="fake-dropbox")
 
-		matter = self.only_matter(report)
 		self.assertEqual(1, len(calls))
-		self.assertEqual("not_ready", matter["sync"]["state"])
-		self.assertEqual("paused", matter["sync"]["status"])
+		by_name = {matter["name"]: matter for matter in report["matters"]}
+		self.assertEqual("not_ready", by_name["Smith, A: B"]["sync"]["state"])
+		self.assertEqual("paused", by_name["Smith, A: B"]["sync"]["status"])
+		self.assertEqual("ready", by_name["Jones, C"]["sync"]["state"])
 
 	def test_a_batch_failure_holds_every_inside_matter_with_the_same_answer(self) -> None:
 		self.inside_matters()
@@ -413,6 +417,53 @@ class SyncBatchTests(StatusTestCase):
 		for matter in report["matters"]:
 			self.assertEqual("not_ready", matter["sync"]["state"])
 			self.assertIn("no readable status", matter["sync"]["message"])
+
+	def test_an_unexpected_path_never_lends_its_status_to_a_folder(self) -> None:
+		# Two readable lines and two folders: pairing them by output order would
+		# hand both folders an "up to date" that belongs to neither of them.
+		self.inside_matters()
+		calls, run = self.recorder(
+			stdout="/elsewhere/One: up to date\n/elsewhere/Two: up to date"
+		)
+
+		with patch.object(dropbox_sync, "_run_filestatus", side_effect=run):
+			report = self.scan(check_sync=True, sync_root=self.library, sync_cli="fake-dropbox")
+
+		self.assertEqual(1, len(calls))
+		for matter in report["matters"]:
+			self.assertEqual("not_ready", matter["sync"]["state"])
+			self.assertIsNone(matter["sync"]["status"])
+			self.assertIn("no readable status", matter["sync"]["message"])
+			self.assertEqual("wait_for_sync", matter["next_step"])
+
+	def test_a_missing_line_holds_that_folder_instead_of_borrowing_another(self) -> None:
+		matters = sorted(self.inside_matters(), key=lambda path: path.name)
+		calls, run = self.recorder(stdout=f"{matters[0]}: up to date")
+
+		with patch.object(dropbox_sync, "_run_filestatus", side_effect=run):
+			report = self.scan(check_sync=True, sync_root=self.library, sync_cli="fake-dropbox")
+
+		self.assertEqual(1, len(calls))
+		by_name = {matter["name"]: matter for matter in report["matters"]}
+		self.assertEqual("ready", by_name[matters[0].name]["sync"]["state"])
+		held = by_name[matters[1].name]["sync"]
+		self.assertEqual("not_ready", held["state"])
+		self.assertIsNone(held["status"])
+		self.assertIn("no readable status", held["message"])
+		self.assertEqual("wait_for_sync", by_name[matters[1].name]["next_step"])
+
+	def test_a_path_printed_twice_is_ambiguous_and_held(self) -> None:
+		matters = sorted(self.inside_matters(), key=lambda path: path.name)
+		line = f"{matters[0]}: up to date"
+		calls, run = self.recorder(stdout=f"{line}\n{line}")
+
+		with patch.object(dropbox_sync, "_run_filestatus", side_effect=run):
+			report = self.scan(check_sync=True, sync_root=self.library, sync_cli="fake-dropbox")
+
+		self.assertEqual(1, len(calls))
+		for matter in report["matters"]:
+			self.assertEqual("not_ready", matter["sync"]["state"])
+			self.assertIsNone(matter["sync"]["status"])
 
 	def test_a_folder_outside_the_root_is_not_applicable_and_runs_no_command(self) -> None:
 		self.inside_matters()
@@ -467,6 +518,37 @@ class SyncBatchTests(StatusTestCase):
 		self.assertTrue(reading["applies"])
 		self.assertFalse(reading["ready"])
 		self.assertEqual("syncing", reading["status"])
+
+
+class FilestatusParsingTests(unittest.TestCase):
+	def test_a_bare_status_is_read_only_for_one_folder(self) -> None:
+		one = [Path("/library/One")]
+		self.assertEqual(
+			{"/library/One": "up to date"},
+			dropbox_sync.parse_filestatuses("up to date", one),
+		)
+		two = [Path("/library/One"), Path("/library/Two")]
+		self.assertEqual(
+			{"/library/One": None, "/library/Two": None},
+			dropbox_sync.parse_filestatuses("up to date", two),
+		)
+
+	def test_a_batch_line_is_matched_by_its_path_not_its_position(self) -> None:
+		folders = [Path("/library/One"), Path("/library/Two")]
+		self.assertEqual(
+			{"/library/One": "up to date", "/library/Two": "syncing"},
+			dropbox_sync.parse_filestatuses(
+				"/library/Two: syncing\n/library/One: up to date\n", folders
+			),
+		)
+
+	def test_one_folder_keeps_the_single_check_reading(self) -> None:
+		# The single check has always read the one answer whatever path the
+		# command echoes; that is the one place a bare or prefixed status fits.
+		self.assertEqual(
+			{"/library/One": "up to date"},
+			dropbox_sync.parse_filestatuses("/somewhere else: up to date", [Path("/library/One")]),
+		)
 
 
 # ── Questionnaire, engagement, documents ────────────────────────────────────
