@@ -241,15 +241,16 @@ class _Scan:
 		self.scanned_directories += 1
 		kinds = _entries(folder)
 		questionnaire = _questionnaire(folder)
+		documents = _documents(folder, questionnaire["present"], self.run_root)
 		self.matters.append(
 			{
 				"path": str(folder),
 				"name": folder.name,
 				"organization": _organization(kinds),
 				"sync": {},
-				"questionnaire": questionnaire,
+				"questionnaire": _intake_state(questionnaire, documents),
 				"engagement": _engagement(folder),
-				"documents": _documents(folder, questionnaire["present"], self.run_root),
+				"documents": documents,
 				"signed_count": _signed_count(folder),
 				"next_step": "",
 				"message": "",
@@ -445,6 +446,25 @@ def _documents(client: Path, present: bool, run_root: Path | str | None) -> dict
 	}
 
 
+def _intake_state(questionnaire: dict, documents: dict) -> dict:
+	"""The questionnaire state a failed document import proves.
+
+	An ``unreadable_intake`` is the importer saying the PDF itself cannot be
+	read, so the questionnaire is ``unreadable`` and carries the importer's
+	message; that keeps the dashboard from showing a green legacy form beside a
+	next step that asks for conversion. A missing renderer or an unreadable
+	record is the environment's error, not proof about the PDF, and stays in
+	``documents.error``.
+	"""
+	error = documents.get("error")
+	if error is None or error.get("kind") != "unreadable_intake":
+		return questionnaire
+	state = dict(questionnaire)
+	state["state"] = "unreadable"
+	state["problem"] = error["message"]
+	return state
+
+
 def _signed_count(client: Path) -> int:
 	"""Visible signed PDF or DOCX files, never a note, a link, or a folder."""
 	total = 0
@@ -560,6 +580,14 @@ def _next_step(matter: dict) -> tuple[str, str]:
 			_sentence(
 				questionnaire["problem"],
 				"Add the completed form before drafting.",
+			),
+		)
+	if questionnaire["state"] == "unreadable":
+		return (
+			"questionnaire",
+			_sentence(
+				questionnaire["problem"] or "The questionnaire cannot be read",
+				"Convert or transcribe the questionnaire before drafting.",
 			),
 		)
 	if questionnaire["state"] == "unvalidated":

@@ -758,8 +758,37 @@ class DocumentsTests(StatusTestCase):
 
 		by_name = {matter["name"]: matter for matter in report["matters"]}
 		self.assertEqual("missing_renderer", by_name["Smith, Bad"]["documents"]["error"]["kind"])
+		self.assertEqual("ready", by_name["Smith, Bad"]["questionnaire"]["state"])
 		self.assertEqual("review", by_name["Smith, Bad"]["next_step"])
 		self.assertEqual(1, by_name["Smith, Good"]["documents"]["required"])
+
+	def test_an_unreadable_intake_marks_the_questionnaire_unreadable(self) -> None:
+		client = self.matter_with_pdf("Smith, Scanned")
+		write_engagement(client)
+
+		def importer(*args):
+			print(json.dumps({"error": "PDF has no AcroForm"}), file=sys.stderr)
+			raise SystemExit(1)
+
+		matter = self.only_matter(self.scan(importer=importer))
+
+		self.assertEqual("unreadable", matter["questionnaire"]["state"])
+		self.assertEqual("PDF has no AcroForm", matter["questionnaire"]["problem"])
+		self.assertEqual("unreadable_intake", matter["documents"]["error"]["kind"])
+		self.assertEqual("questionnaire", matter["next_step"])
+		self.assertIn("Convert or transcribe", matter["message"])
+
+	def test_a_fillable_legacy_pdf_stays_ready_and_plans_documents(self) -> None:
+		client = self.matter_with_pdf("Smith, Fillable")
+		write_engagement(client)
+
+		matter = self.only_matter(self.scan(importer=record_importer([WILL])))
+
+		self.assertEqual("ready", matter["questionnaire"]["state"])
+		self.assertIsNone(matter["questionnaire"]["problem"])
+		self.assertEqual(1, matter["documents"]["required"])
+		self.assertIsNone(matter["documents"]["error"])
+		self.assertEqual("draft", matter["next_step"])
 
 
 class SignedCountTests(StatusTestCase):
