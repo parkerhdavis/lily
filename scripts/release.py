@@ -36,6 +36,7 @@ JSON_FILES = [
 ]
 CARGO_TOML = ROOT / "apps/desktop/backend/Cargo.toml"
 CARGO_LOCK = ROOT / "apps/desktop/backend/Cargo.lock"
+BUN_LOCK = ROOT / "bun.lock"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -79,6 +80,20 @@ def read_cargo_version(path: Path) -> str:
 	return match.group(1)
 
 
+def read_bun_lock_version(path: Path) -> str:
+	try:
+		text = path.read_text(encoding="utf-8")
+	except OSError as error:
+		fail(f"cannot read {path.relative_to(ROOT)}: {error}")
+	match = re.search(
+		r'"apps/desktop/frontend":\s*\{\s*"name": "lily",\s*"version": "([^"]+)"',
+		text,
+	)
+	if not match:
+		fail(f"no frontend workspace version in {path.relative_to(ROOT)}")
+	return match.group(1)
+
+
 def read_lock_version(path: Path) -> str:
 	try:
 		text = path.read_text(encoding="utf-8")
@@ -97,6 +112,7 @@ def current_versions() -> list[tuple[str, str]]:
 		("apps/desktop/backend/tauri.conf.json", read_json_version(JSON_FILES[2])),
 		("apps/desktop/backend/Cargo.toml", read_cargo_version(CARGO_TOML)),
 		("apps/desktop/backend/Cargo.lock", read_lock_version(CARGO_LOCK)),
+		("bun.lock", read_bun_lock_version(BUN_LOCK)),
 	]
 
 
@@ -155,6 +171,11 @@ def command_bump(args: argparse.Namespace) -> None:
 		(JSON_FILES[2], r'("version"\s*:\s*")[^"]*(")', rf"\g<1>{new}\g<2>"),
 		(CARGO_TOML, r'(?m)^version = "[^"]*"', f'version = "{new}"'),
 		(CARGO_LOCK, r'(?m)(^name = "lily"\nversion = ")[^"]*(")', rf"\g<1>{new}\g<2>"),
+		(
+			BUN_LOCK,
+			r'("apps/desktop/frontend":\s*\{\s*"name": "lily",\s*"version": ")[^"]*(")',
+			rf"\g<1>{new}\g<2>",
+		),
 	]
 	if args.dry_run:
 		for path, _, _ in targets:
