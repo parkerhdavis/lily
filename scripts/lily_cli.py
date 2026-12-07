@@ -3,24 +3,25 @@
 """
 Agent-facing command line over Lily's client, template, and document primitives.
 
-The tool layer is deliberately thin. It reads `.lily` client files and template
-libraries, inspects a `.docx` without the UI, extracts normalized document text,
-applies minimal formatting-preserving edits, and verifies the result. Legacy
-plan, clause, render, and audit commands remain available for the old engine.
+The tool layer is deliberately thin. It reads a client folder, its questionnaire
+PDF, and the template library; inspects a `.docx` without the UI; extracts
+normalized document text; applies minimal formatting-preserving edits; and
+verifies the result.
 
 Usage:
-	scripts/lily client show <client-dir>
 	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily client draft --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily client status <library-root> [--no-sync]
 	scripts/lily client lifecycle <client-dir> [--no-sync]
 	scripts/lily template inspect <template.docx>
-	scripts/lily template schema <templates-dir> <relative-path>
 	scripts/lily docx text <document.docx>
 	scripts/lily docx diff <left.docx> <right.docx>
 	scripts/lily docx edit --base <base.docx> --edits <edits.json> --output <candidate.docx> --report <report.json>
 	scripts/lily docx fidelity --base <base.docx> --candidate <candidate.docx> --report <report.json>
 	scripts/lily docx tracked --base <template.docx> --candidate <draft.docx> --output <review.docx>
+	scripts/lily docx draft-agent --base <template.docx> --client-dir <client-dir> --output-dir <dir>
+	scripts/lily questionnaire convert|rebuild --client-dir <client-dir> --templates-dir <templates-dir>
+	scripts/lily layout --docx <document.docx> --output-dir <dir>
 	scripts/lily doctor [--strict]
 
 Every command prints JSON unless the command is explicitly a text diff. Errors
@@ -46,9 +47,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from docx_utils import extract_document_text, render_snapshot
 import client_lifecycle
 import docx_edit
-import lily_compile
 import track_changes
-import docx_structure
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -82,45 +81,8 @@ def read_json(path: Path) -> dict:
 		fail(f"Invalid JSON in {path}: {error}")
 
 
-def find_client_lily(target: Path) -> tuple[Path, dict]:
-	if target.is_file():
-		if target.suffix != ".lily":
-			fail(f"Not a .lily file: {target}")
-		data = read_json(target)
-		if data.get("lily_type") in NON_CLIENT_LILY_TYPES:
-			fail(f"Not a client .lily file: {target}")
-		return target, data
-	if not target.is_dir():
-		fail(f"Client directory or .lily file not found: {target}")
-	candidates = []
-	for path in sorted(target.glob("*.lily")):
-		try:
-			data = read_json(path)
-		except SystemExit:
-			continue
-		lily_type = data.get("lily_type")
-		if lily_type in NON_CLIENT_LILY_TYPES:
-			continue
-		candidates.append((path, data))
-	if not candidates:
-		fail(f"No client .lily file found in {target}")
-	if len(candidates) > 1:
-		names = ", ".join(path.name for path, _ in candidates)
-		fail(f"Multiple client .lily files found in {target}: {names}")
-	return candidates[0]
 
 
-def find_template_library(templates_dir: Path) -> Path:
-	if not templates_dir.is_dir():
-		fail(f"Templates directory not found: {templates_dir}")
-	for path in sorted(templates_dir.glob("*.lily")):
-		try:
-			data = read_json(path)
-		except SystemExit:
-			continue
-		if data.get("lily_type") == "template-library":
-			return path
-	fail(f"No template-library .lily file found in {templates_dir}")
 
 
 def sdt_tag(sdt) -> str | None:
@@ -237,41 +199,6 @@ def inspect_part(part_name: str, xml: bytes) -> dict:
 	return {"paragraphs": paragraphs, "sdts": sdts}
 
 
-def command_client_show(args) -> None:
-	directory = Path(args.client_dir).expanduser().resolve()
-	path, client = find_client_lily(directory)
-
-	contacts = client.get("contacts", [])
-	children = [contact for contact in contacts if contact.get("relationship") == "Child"]
-	spouse = next(
-		(contact for contact in contacts if contact.get("relationship") == "Spouse"),
-		None,
-	)
-	role_contacts: dict[str, str | None] = {}
-	contact_names = {contact.get("id"): contact.get("full_name", "") for contact in contacts}
-	for role, binding in client.get("contact_bindings", {}).items():
-		contact_id = binding.get("contact_id")
-		if contact_id:
-			role_contacts[role] = contact_names.get(contact_id)
-		else:
-			role_contacts[role] = None
-
-	derived = {
-		"has_spouse": spouse is not None,
-		"spouse": spouse.get("full_name") if spouse else None,
-		"children": [child.get("full_name", "") for child in children],
-		"has_children": bool(children),
-		"has_minor_children": any(child.get("is_minor") for child in children),
-		"roles": role_contacts,
-	}
-
-	payload = {
-		"directory": str(directory),
-		"file": path.name,
-		"client": client,
-		"derived": derived,
-	}
-	print(json.dumps(payload, indent=2))
 
 
 def command_client_advance(args) -> None:
@@ -373,33 +300,6 @@ def parse_conditional_schema(entry: dict) -> dict:
 	return schema
 
 
-def command_template_schema(args) -> None:
-	templates_dir = Path(args.templates_dir).expanduser().resolve()
-	library_path = find_template_library(templates_dir)
-	library = read_json(library_path)
-	entry = library.get("templates", {}).get(args.relative_path)
-	if entry is None:
-		available = "\n".join(sorted(library.get("templates", {}).keys()))
-		fail(f"Template not found in {library_path}:\n{args.relative_path}\n\nAvailable:\n{available}")
-
-	payload = {
-		"library": str(library_path),
-		"template": args.relative_path,
-		"variables": entry.get("variables", {}),
-		"conditional_schema": parse_conditional_schema(entry),
-	}
-	if args.conditions_only:
-		payload["variables"] = {
-			name: variable
-			for name, variable in payload["variables"].items()
-			if variable.get("var_type") == "conditional"
-		}
-		payload["conditional_schema"] = {
-			name: definitions
-			for name, definitions in payload["conditional_schema"].items()
-			if name in payload["variables"]
-		}
-	print(json.dumps(payload, indent=2))
 
 
 def command_docx_text(args) -> None:
@@ -556,90 +456,24 @@ def command_docx_draft_agent(args) -> None:
 		if path.exists():
 			path.unlink()
 
-	if args.agent_backend == "ollama":
-		from ollama_agent import API_URL, DEFAULT_MODEL, run_ollama_agent
+	from ollama_agent import API_URL, DEFAULT_MODEL, run_ollama_agent
 
-		client_path = import_questionnaire_record(client_dir, output_dir)
-		client_hash = docx_edit.sha256(client_path.read_bytes())
-		agent_command = API_URL
-		agent_model = args.agent_model or DEFAULT_MODEL
-		try:
-			prompt = run_ollama_agent(
-				base,
-				client_path,
-				guidance,
-				output_dir,
-				agent_model,
-				args.timeout,
-				render_pdf_pages,
-			)
-		except (ValueError, KeyError, json.JSONDecodeError) as error:
-			fail(str(error))
-	else:
-		client_path, _ = find_client_lily(client_dir)
-		client_hash = docx_edit.sha256(client_path.read_bytes())
-		prompt_path = SCRIPT_DIR / "prompts" / "docx-drafting-agent.md"
-		lines = [
-			"",
-			"# This Draft",
-			"",
-			f"- Base DOCX: {base}",
-			f"- Client directory: {client_dir}",
-			f"- Output directory: {output_dir}",
-			f"- Lily repository: {REPO_ROOT}",
-			"- Written guidance:",
-		]
-		lines.extend(f"  - {path}" for path in guidance) if guidance else lines.append("  - none")
-		lines.extend(
-			[
-				"",
-				"Replace the literal command placeholders BASE.docx and OUTPUT with the paths above.",
-				f"Write only within {output_dir}; do not alter the base, client, template library, or repository.",
-			]
+	client_path = import_questionnaire_record(client_dir, output_dir)
+	client_hash = docx_edit.sha256(client_path.read_bytes())
+	agent_command = API_URL
+	agent_model = args.agent_model or DEFAULT_MODEL
+	try:
+		prompt = run_ollama_agent(
+			base,
+			client_path,
+			guidance,
+			output_dir,
+			agent_model,
+			args.timeout,
+			render_pdf_pages,
 		)
-		prompt = prompt_path.read_text().rstrip() + "\n" + "\n".join(lines) + "\n"
-		(output_dir / "agent-prompt.md").write_text(prompt)
-		command = [
-			args.agent_command,
-			"run",
-			"--format",
-			"json",
-			"--auto",
-			"--title",
-			"Lily DOCX drafting agent",
-		]
-		if args.agent_model:
-			command.extend(["--model", args.agent_model])
-		command.append(prompt)
-		environment = os.environ.copy()
-		environment.update(
-			{
-				"LILY_AGENT_OUT": str(output_dir),
-				"LILY_AGENT_BASE": str(base),
-				"LILY_AGENT_CLIENT": str(client_dir),
-				"LILY_AGENT_REPO": str(REPO_ROOT),
-			}
-		)
-		try:
-			result = subprocess.run(
-				command,
-				cwd=str(REPO_ROOT),
-				env=environment,
-				capture_output=True,
-				text=True,
-				timeout=args.timeout,
-			)
-		except FileNotFoundError:
-			fail(f"Drafting agent command not found: {args.agent_command}")
-		except subprocess.TimeoutExpired:
-			fail(f"Drafting agent timed out after {args.timeout} seconds")
-		(output_dir / "agent-stdout.log").write_text(result.stdout)
-		(output_dir / "agent-stderr.log").write_text(result.stderr)
-		if result.returncode != 0:
-			detail = result.stderr.strip() or result.stdout.strip()
-			fail(f"Drafting agent exited with {result.returncode}" + (f":\n{detail}" if detail else ""))
-		agent_command = args.agent_command
-		agent_model = args.agent_model
+	except (ValueError, KeyError, json.JSONDecodeError) as error:
+		fail(str(error))
 	if docx_edit.sha256(base.read_bytes()) != base_hash:
 		fail("The drafting agent modified the base document")
 	if docx_edit.sha256(client_path.read_bytes()) != client_hash:
@@ -719,67 +553,8 @@ def resolve_render_binary() -> Path:
 	return REPO_ROOT / "target" / "debug" / "lily-render"
 
 
-def command_compile(args) -> None:
-	plan, report = lily_compile.compile_template(
-		Path(args.templates_dir),
-		args.template_rel_path,
-		allow_missing_schema=args.allow_missing_schema,
-	)
-	output = Path(args.output).expanduser().resolve()
-	output.parent.mkdir(parents=True, exist_ok=True)
-	output.write_text(json.dumps(plan, indent=2) + "\n")
-
-	if args.json:
-		print(json.dumps(report, indent=2))
-	else:
-		print(f"Compiled {report['template']}")
-		print(
-			f"  {report['blocks']} blocks, {report['clauses']} clauses, {report['slots']} slots"
-		)
-		for warning in report["warnings"]:
-			print(f"  warning: {warning}")
 
 
-def audit_variables(client: dict) -> dict:
-	variables = dict(client.get("variables", {}))
-	contacts = client.get("contacts", [])
-	children = [contact for contact in contacts if contact.get("relationship") == "Child"]
-	spouse = next(
-		(contact for contact in contacts if contact.get("relationship") == "Spouse"),
-		None,
-	)
-	variables["children_count"] = str(len(children))
-	variables["Has Spouse"] = "true" if spouse is not None else "false"
-	variables["Client has Children"] = "true" if children else "false"
-	variables["Has Minor Children"] = (
-		"true" if any(contact.get("is_minor") for contact in children) else "false"
-	)
-	if spouse is not None:
-		variables["Client Spouse Name"] = spouse.get("full_name", "")
-
-	has_spouse = str(variables.get("Has Spouse", "")).strip().lower() == "true"
-	spouse_name = variables.get("Client Spouse Name", "")
-	helpers = (
-		("Settlor Term", "Settlors", "Settlor"),
-		("Settlor Possessive", "Settlors\u2019", "Settlor\u2019s"),
-		("Settlor Verb", "are", "is"),
-		("Settlor Have", "have", "has"),
-		("Settlor Verb Past", "were", "was"),
-		("Settlor Each", "each Settlor", "Settlor"),
-	)
-	for name, plural, singular in helpers:
-		variables[name] = plural if has_spouse else singular
-	variables["And Spouse Name"] = (
-		f" and {spouse_name}" if has_spouse and spouse_name else ""
-	)
-	lists = {
-		"required_documents": [
-			document.get("template_rel_path", "")
-			for document in client.get("required_documents", [])
-			if document.get("template_rel_path")
-		]
-	}
-	return variables, lists
 
 
 def lookup_variable(variables: dict, name: str):
@@ -870,123 +645,8 @@ def evaluate_condition(condition, variables: dict, lists: dict, roles: dict | No
 	return None
 
 
-def expand_excerpts(
-	plan: dict,
-	base_dir: Path,
-	variables: dict,
-	lists: dict,
-	prefix: str = "",
-) -> dict:
-	"""Inline excerpt blocks so an audit sees the data gaps inside them."""
-	expanded = copy.deepcopy(plan)
-	blocks = []
-	for block in plan.get("blocks", []):
-		block = copy.deepcopy(block)
-		block_id = block.get("id", "excerpt")
-		if block.get("kind") != "excerpt":
-			block["id"] = f"{prefix}{block_id}"
-			blocks.append(block)
-			continue
-		condition = block.get("when")
-		if condition is not None and evaluate_condition(condition, variables, lists) is not True:
-			continue
-		path = block.get("path")
-		if not path:
-			fail(f"Excerpt block '{block_id}' has no path")
-		excerpt_path = (base_dir / path).resolve()
-		if not excerpt_path.is_file():
-			fail(f"Excerpt not found: {excerpt_path}")
-		excerpt = read_json(excerpt_path)
-		nested = expand_excerpts(
-			excerpt,
-			excerpt_path.parent,
-			variables,
-			lists,
-			prefix=f"{prefix}{block_id}:",
-		)
-		blocks.extend(nested.get("blocks", []))
-		clauses = expanded.setdefault("clauses", {})
-		for clause_id, clause in nested.get("clauses", {}).items():
-			clauses.setdefault(clause_id, clause)
-		slots = expanded.setdefault("slots", {})
-		for name, slot in nested.get("slots", {}).items():
-			slots.setdefault(name, slot)
-	expanded["blocks"] = blocks
-	return expanded
 
 
-def collect_plan_references(
-	plan: dict,
-	variables: dict | None = None,
-	lists: dict | None = None,
-	roles: dict[str, list[str]] | None = None,
-) -> dict:
-	variables = variables or {}
-	lists = lists or {}
-	roles = roles or {}
-	slots: list[str] = []
-	role_names: set[str] = set()
-	clause_refs: set[str] = set()
-	terms: set[str] = set()
-	refs: list[str] = []
-	conditions: list[tuple[str, object]] = []
-	visited_clauses: set[str] = set()
-
-	def enabled(condition) -> bool:
-		if condition is None:
-			return True
-		return evaluate_condition(condition, variables, lists, roles) is not False
-
-	def visit(node, where: str) -> None:
-		if isinstance(node, dict):
-			condition = node.get("when")
-			if condition is not None:
-				conditions.append((where, condition))
-				if not enabled(condition):
-					return
-			clause_id = node.get("clause")
-			if isinstance(clause_id, str):
-				clause_refs.add(clause_id)
-				definition = plan.get("clauses", {}).get(clause_id)
-				if definition is not None and clause_id not in visited_clauses:
-					clause_condition = definition.get("when")
-					if clause_condition is not None:
-						conditions.append((f"clause:{clause_id}", clause_condition))
-					if enabled(clause_condition):
-						visited_clauses.add(clause_id)
-						visit(definition.get("body", []), f"clause:{clause_id}")
-			if isinstance(node.get("slot"), str):
-				slots.append(node["slot"])
-			if isinstance(node.get("role"), str):
-				role_names.add(node["role"])
-			if isinstance(node.get("term"), str):
-				terms.add(node["term"])
-			if isinstance(node.get("ref"), str):
-				refs.append(node["ref"])
-			for key, value in node.items():
-				if key in ("when", "clause"):
-					continue
-				visit(value, where)
-		elif isinstance(node, list):
-			for value in node:
-				visit(value, where)
-
-	for block in plan.get("blocks", []):
-		block_id = block.get("id", "?")
-		condition = block.get("when")
-		if condition is not None:
-			conditions.append((block_id, condition))
-			if not enabled(condition):
-				continue
-		visit(block.get("content", []), block_id)
-	return {
-		"slots": slots,
-		"roles": sorted(role_names),
-		"clause_refs": sorted(clause_refs),
-		"terms": sorted(terms),
-		"refs": refs,
-		"conditions": conditions,
-	}
 
 
 def computed_slot(name: str) -> bool:
@@ -1001,250 +661,14 @@ def computed_slot(name: str) -> bool:
 	)
 
 
-def client_role_names(client: dict) -> dict[str, list[str]]:
-	contacts = {contact.get("id"): contact for contact in client.get("contacts", [])}
-	roles: dict[str, list[str]] = {}
-	for role, binding in client.get("contact_bindings", {}).items():
-		names: list[str] = []
-		assignments = binding.get("assignments") or []
-		for assignment in assignments:
-			for contact_id in assignment.get("contact_ids", []):
-				contact = contacts.get(contact_id)
-				if contact and contact.get("full_name"):
-					names.append(contact["full_name"])
-			for value in assignment.get("values", {}).values():
-				if value:
-					names.append(value)
-		if not assignments:
-			contact_ids = binding.get("contact_ids") or []
-			for contact_id in contact_ids:
-				contact = contacts.get(contact_id)
-				if contact and contact.get("full_name"):
-					names.append(contact["full_name"])
-			contact_id = binding.get("contact_id")
-			if contact_id and contact_id != "__none__":
-				contact = contacts.get(contact_id)
-				if contact and contact.get("full_name"):
-					names.append(contact["full_name"])
-		if not names:
-			for variable in binding.get("variable_mappings", {}):
-				value = client.get("variables", {}).get(variable)
-				if value:
-					names.append(value)
-		if names:
-			roles[role] = names
-	if "Successor Trustee" not in roles:
-		legacy_names: list[str] = []
-		for role in ["Primary Trustee", "Secondary Trustee", "Tertiary Trustee"]:
-			legacy_names.extend(roles.get(role, []))
-		if legacy_names:
-			roles["Successor Trustee"] = legacy_names
-
-	def fold_tiers(target: str, tiers: list[tuple[str, str | None]]) -> None:
-		if target in roles:
-			return
-		legacy_names: list[str] = []
-		for parent, co in tiers:
-			legacy_names.extend(roles.get(parent, []))
-			if co:
-				legacy_names.extend(roles.get(co, []))
-		if legacy_names:
-			roles[target] = legacy_names
-
-	fold_tiers(
-		"Personal Representative",
-		[
-			("Primary Personal Representative", "Primary Co-Personal Representative"),
-			("Secondary Personal Representative", "Secondary Co-Personal Representative"),
-			("Tertiary Personal Representative", "Tertiary Co-Personal Representative"),
-		],
-	)
-	fold_tiers("Guardian", [("Primary Guardian", None), ("Secondary Guardian", None)])
-	fold_tiers(
-		"HPOA Agent",
-		[
-			("Primary HPOA Agent", "Primary HPOA Co-Agent"),
-			("Secondary HPOA Agent", "Secondary HPOA Co-Agent"),
-			("Tertiary HPOA Agent", "Tertiary HPOA Co-Agent"),
-		],
-	)
-	fold_tiers(
-		"FPOA Agent",
-		[
-			("Primary FPOA Agent", "Primary FPOA Co-Agent"),
-			("Secondary FPOA Agent", "Secondary FPOA Co-Agent"),
-			("Tertiary FPOA Agent", "Tertiary FPOA Co-Agent"),
-		],
-	)
-	fold_tiers(
-		"Deed Beneficiary",
-		[("Primary Beneficiary", None), ("Secondary Beneficiary", None)],
-	)
-	return roles
 
 
-def audit_plan(plan: dict, variables: dict, lists: dict, roles: dict[str, list[str]] | None = None) -> dict:
-	references = collect_plan_references(plan, variables, lists, roles)
-	roles = roles or {}
-	missing_roles = [role for role in references["roles"] if not roles.get(role)]
-	declared = plan.get("slots", {})
-	declared_lookup = {key.lower(): key for key in declared}
-	used = sorted(set(references["slots"]))
-	used_lower = {name.lower() for name in used}
-	condition_names: set[str] = set()
-	for _, condition in references["conditions"]:
-		condition_names |= condition_variables(condition)
-	empty = []
-	for name in used:
-		value = lookup_variable(variables, name)
-		if value is not None and str(value) != "":
-			continue
-		declaration = declared.get(declared_lookup.get(name.lower(), name), {})
-		empty.append(
-			{
-				"name": name,
-				"required": bool(declaration.get("required", False)),
-				"kind": "computed" if computed_slot(name) else "missing",
-				"value": "" if value is None else str(value),
-			}
-		)
-	conditions = []
-	seen = set()
-	for where, condition in references["conditions"]:
-		signature = json.dumps(condition, sort_keys=True, ensure_ascii=False)
-		if signature in seen:
-			continue
-		seen.add(signature)
-		names = sorted(condition_variables(condition))
-		values = {
-			name: lists[name] if name in lists else lookup_variable(variables, name)
-			for name in names
-		}
-		conditions.append(
-			{
-				"where": where,
-				"condition": condition,
-				"variables": names,
-				"values": values,
-				"result": evaluate_condition(condition, variables, lists, roles),
-			}
-		)
-	return {
-		"plan": {
-			"id": plan.get("id"),
-			"version": plan.get("version"),
-			"blocks": len(plan.get("blocks", [])),
-			"clauses": len(plan.get("clauses", {})),
-		},
-		"slots": {
-			"used": used,
-			"declared": sorted(declared),
-			"undeclared": sorted(name for name in used if name.lower() not in declared_lookup),
-			"unused": sorted(
-				key
-				for key in declared
-				if key.lower() not in used_lower
-				and key.lower() not in {name.lower() for name in condition_names}
-			),
-			"empty": empty,
-		},
-		"conditions": conditions,
-		"terms": references["terms"],
-		"refs": sorted(set(references["refs"])),
-		"clause_refs": references["clause_refs"],
-		"roles": references["roles"],
-		"missing_roles": missing_roles,
-	}
 
 
-def command_plan_audit(args) -> None:
-	plan_path = Path(args.plan).expanduser().resolve()
-	if not plan_path.is_file():
-		fail(f"Plan not found: {plan_path}")
-	plan = read_json(plan_path)
-	client_path, client = find_client_lily(Path(args.client_dir).expanduser().resolve())
-	variables, lists = audit_variables(client)
-	roles = client_role_names(client)
-	plan = expand_excerpts(plan, plan_path.parent, variables, lists)
-	report = audit_plan(plan, variables, lists, roles)
-	report["client"] = str(client_path)
-	if args.json:
-		print(json.dumps(report, indent=2))
-		return
-
-	meta = report["plan"]
-	print(f"Plan {meta['id']} v{meta['version']}: {meta['blocks']} blocks, {meta['clauses']} clauses")
-	slots = report["slots"]
-	print(f"Slots: {len(slots['used'])} used, {len(slots['declared'])} declared")
-	if slots["undeclared"]:
-		print("Undeclared slots:")
-		for name in slots["undeclared"]:
-			print(f"  - {name}")
-	if slots["unused"]:
-		print("Declared but unused:")
-		for name in slots["unused"]:
-			print(f"  - {name}")
-	if slots["empty"]:
-		print("Empty values:")
-		for entry in slots["empty"]:
-			required = "required" if entry["required"] else "optional"
-			print(f"  - {entry['name']} ({required}, {entry['kind']})")
-	else:
-		print("Empty values: none")
-	if report["missing_roles"]:
-		print("Unassigned roles:")
-		for role in report["missing_roles"]:
-			print(f"  - {role}")
-	else:
-		print("Unassigned roles: none")
-	print("Conditions:")
-	for entry in report["conditions"]:
-		result = {True: "true", False: "false", None: "unknown"}[entry["result"]]
-		values = ", ".join(f"{name}={value!r}" for name, value in entry["values"].items())
-		print(f"  - {entry['where']}: {entry['condition']} -> {result} ({values})")
 
 
-def plan_skeleton(plan_path: Path, plan: dict, override) -> Path:
-	if override:
-		skeleton = Path(override).expanduser().resolve()
-	else:
-		layout = plan.get("layout")
-		if not layout:
-			fail("Plan has no layout; pass --skeleton")
-		skeleton = (plan_path.parent / layout).resolve()
-	if not skeleton.is_file():
-		fail(f"Skeleton not found: {skeleton}")
-	return skeleton
 
 
-def render_plan_file(
-	plan_path: Path, client_dir: Path, skeleton: Path, output: Path
-) -> dict:
-	binary = resolve_render_binary()
-	if not binary.is_file():
-		fail(
-			f"lily-render not found: {binary}\n"
-			"Build it with: cargo build --bin lily-render (from apps/desktop/backend)"
-		)
-	command = [
-		str(binary),
-		"--plan",
-		str(plan_path),
-		"--client-dir",
-		str(client_dir),
-		"--skeleton",
-		str(skeleton),
-		"--output",
-		str(output),
-		"--json",
-	]
-	result = subprocess.run(command, capture_output=True, text=True)
-	if result.returncode != 0:
-		fail(result.stderr.strip() or f"lily-render exited {result.returncode}")
-	try:
-		return json.loads(result.stdout)
-	except json.JSONDecodeError:
-		return {"output": str(output), "warnings": []}
 
 
 def document_diff(left: Path, right: Path) -> str:
@@ -1260,150 +684,6 @@ def document_diff(left: Path, right: Path) -> str:
 	)
 
 
-def command_draft(args) -> None:
-	plan_path = Path(args.plan).expanduser().resolve()
-	if not plan_path.is_file():
-		fail(f"Plan not found: {plan_path}")
-	plan = read_json(plan_path)
-	client_path, client = find_client_lily(Path(args.client_dir).expanduser().resolve())
-	variables, lists = audit_variables(client)
-	roles = client_role_names(client)
-	audit = audit_plan(
-		expand_excerpts(plan, plan_path.parent, variables, lists),
-		variables,
-		lists,
-		roles,
-	)
-	skeleton = plan_skeleton(plan_path, plan, args.skeleton)
-
-	output_dir = Path(args.output_dir).expanduser().resolve()
-	output_dir.mkdir(parents=True, exist_ok=True)
-	candidate = output_dir / "candidate.docx"
-	render = render_plan_file(plan_path, client_path.parent, skeleton, candidate)
-
-	previous = None
-	if args.previous:
-		previous = Path(args.previous).expanduser().resolve()
-		if not previous.is_file():
-			fail(f"Previous document not found: {previous}")
-	diff = document_diff(previous, candidate) if previous else ""
-
-	audit_path = output_dir / "audit.json"
-	render_path = output_dir / "render.json"
-	diff_path = output_dir / "diff.txt"
-	audit_path.write_text(json.dumps(audit, indent=2) + "\n")
-	render_path.write_text(json.dumps(render, indent=2) + "\n")
-	diff_path.write_text(diff)
-
-	flags: list[str] = []
-	for entry in audit["slots"]["empty"]:
-		if entry["required"]:
-			flags.append(f"Required slot missing: {entry['name']}")
-		elif entry["kind"] == "missing":
-			flags.append(f"Optional slot empty: {entry['name']}")
-	for condition in audit["conditions"]:
-		if condition["result"] is None:
-			flags.append(
-				"Condition has an unknown value: "
-				f"{condition['where']} {json.dumps(condition['condition'], ensure_ascii=False)}"
-			)
-	for role in audit["missing_roles"]:
-		flags.append(f"Role has no assignment: {role}")
-	for warning in render.get("warnings", []):
-		flags.append(f"Render warning: {warning}")
-	changed = sum(
-		1
-		for line in diff.splitlines()
-		if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
-	)
-	if previous:
-		flags.append(f"{changed} changed line(s) against {previous.name}")
-
-	review_lines = [
-		f"# Draft Review — {plan.get('id', 'plan')}",
-		"",
-		f"- Client: `{client_path}`",
-		f"- Plan: `{plan_path}`",
-		f"- Candidate: `{candidate}`",
-		f"- Previous: `{previous}`" if previous else "- Previous: none",
-		"",
-		"## Data Gaps",
-		"",
-	]
-	required = [entry for entry in audit["slots"]["empty"] if entry["required"]]
-	gaps = [
-		entry
-		for entry in audit["slots"]["empty"]
-		if not entry["required"] and entry["kind"] == "missing"
-	]
-	for entry in required:
-		review_lines.append(f"- Required: {entry['name']} ({entry['kind']})")
-	for entry in gaps:
-		review_lines.append(f"- Optional: {entry['name']}")
-	for role in audit["missing_roles"]:
-		review_lines.append(f"- Role: {role} (no assignment)")
-	if not required and not gaps and not audit["missing_roles"]:
-		review_lines.append("None.")
-	computed = [
-		entry for entry in audit["slots"]["empty"] if entry["kind"] == "computed"
-	]
-	review_lines += ["", "## Computed Values", ""]
-	if computed:
-		for entry in computed:
-			review_lines.append(f"- {entry['name']} (verify after render)")
-	else:
-		review_lines.append("None.")
-	review_lines += ["", "## Conditions", ""]
-	if audit["conditions"]:
-		for condition in audit["conditions"]:
-			result = {True: "true", False: "false", None: "unknown"}[condition["result"]]
-			review_lines.append(
-				f"- `{condition['where']}`: "
-				f"`{json.dumps(condition['condition'], ensure_ascii=False)}` -> **{result}**"
-			)
-	else:
-		review_lines.append("None.")
-	review_lines += ["", "## Render", ""]
-	if render.get("blocks_rendered") is not None:
-		review_lines.append(f"- Blocks rendered: {render['blocks_rendered']}")
-	if render.get("warnings"):
-		for warning in render["warnings"]:
-			review_lines.append(f"- Warning: {warning}")
-	else:
-		review_lines.append("- No warnings.")
-	review_lines += ["", "## Diff", ""]
-	if previous and diff:
-		review_lines += ["```diff", diff.rstrip("\n"), "```"]
-	elif previous:
-		review_lines.append(f"No textual differences against `{previous}`.")
-	else:
-		review_lines.append("No previous document supplied.")
-	review_lines += ["", "## Flags", ""]
-	if flags:
-		for flag in flags:
-			review_lines.append(f"- {flag}")
-	else:
-		review_lines.append("None.")
-	review_path = output_dir / "review.md"
-	review_path.write_text("\n".join(review_lines) + "\n")
-
-	summary = {
-		"plan": str(plan_path),
-		"client": str(client_path),
-		"candidate": str(candidate),
-		"review": str(review_path),
-		"audit": str(audit_path),
-		"render": str(render_path),
-		"diff": str(diff_path) if previous else None,
-		"flags": flags,
-		"render_warnings": render.get("warnings", []),
-	}
-	if args.json:
-		print(json.dumps(summary, indent=2))
-	else:
-		print(f"Draft review: {review_path}")
-		for flag in flags:
-			print(f"  - {flag}")
 
 
 def render_pdf_pages(docx_path: Path, output_dir: Path, dpi: int) -> dict:
@@ -1457,407 +737,10 @@ def render_pdf_pages(docx_path: Path, output_dir: Path, dpi: int) -> dict:
 	}
 
 
-def page_text_stats(pdf_path: Path) -> list[dict]:
-	pdftotext = shutil.which("pdftotext")
-	if not pdftotext:
-		fail("pdftotext is not on PATH")
-	result = subprocess.run(
-		[pdftotext, "-layout", str(pdf_path), "-"],
-		capture_output=True,
-		text=True,
-	)
-	if result.returncode != 0:
-		fail(result.stderr.strip() or f"pdftotext exited {result.returncode}")
-	pages = result.stdout.split("\f")
-	stats = []
-	for index, page in enumerate(pages, 1):
-		lines = [line for line in page.splitlines() if line.strip()]
-		if index == len(pages) and not lines:
-			continue
-		stats.append(
-			{
-				"page": index,
-				"lines": len(lines),
-				"blank": len(lines) == 0,
-				"near_blank": len(lines) == 1,
-			}
-		)
-	return stats
 
 
-def command_review(args) -> None:
-	plan_path = Path(args.plan).expanduser().resolve()
-	if not plan_path.is_file():
-		fail(f"Plan not found: {plan_path}")
-	plan = read_json(plan_path)
-	client_path, client = find_client_lily(Path(args.client_dir).expanduser().resolve())
-	skeleton = plan_skeleton(plan_path, plan, args.template)
-	output_dir = Path(args.output_dir).expanduser().resolve()
-	output_dir.mkdir(parents=True, exist_ok=True)
-	candidate = output_dir / "candidate.docx"
-
-	# Render into a scratch copy of the client file so the review cannot
-	# write through resolve_contact_variables to the real client record.
-	work_client = output_dir / "client"
-	work_client.mkdir(exist_ok=True)
-	for old in work_client.glob("*.lily"):
-		old.unlink()
-	shutil.copy2(client_path, work_client / client_path.name)
-
-	render = render_plan_file(plan_path, work_client, skeleton, candidate)
-	variables, lists = audit_variables(client)
-	roles = client_role_names(client)
-	expanded = expand_excerpts(plan, plan_path.parent, variables, lists)
-	audit = audit_plan(expanded, variables, lists, roles)
-
-	candidate_structure = docx_structure.extract_document(candidate)
-	template_structure = docx_structure.extract_document(skeleton)
-	comparison = {
-		"template": docx_structure.compare_by_ordinal(template_structure, candidate_structure),
-	}
-	reference_path = None
-	if args.reference:
-		reference_path = Path(args.reference).expanduser().resolve()
-		if not reference_path.is_file():
-			fail(f"Reference document not found: {reference_path}")
-		reference_structure = docx_structure.extract_document(reference_path)
-		comparison["reference"] = docx_structure.compare_by_similarity(
-			reference_structure, candidate_structure
-		)
-
-	candidate_parts = list(candidate_structure["headers"]) + list(candidate_structure["footers"])
-	sample_flags = docx_structure.sample_text_flags(candidate_parts)
-	layout = render_pdf_pages(candidate, output_dir, args.dpi)
-	layout["page_text"] = page_text_stats(Path(layout["pdf"]))
-
-	flags: list[dict] = []
-	for slot in audit["slots"]["empty"]:
-		severity = "error" if slot["required"] else "info"
-		flags.append(
-			{
-				"severity": severity,
-				"category": "audit",
-				"location": slot["name"],
-				"message": (
-					f"Required slot is empty: {slot['name']}"
-					if slot["required"]
-					else f"Optional slot is empty: {slot['name']}"
-				),
-			}
-		)
-	for role in audit["missing_roles"]:
-		flags.append(
-			{
-				"severity": "error",
-				"category": "audit",
-				"location": role,
-				"message": f"Role has no assignment: {role}",
-			}
-		)
-	for entry in sample_flags:
-		severity = "error" if "DOE" in entry["match"].upper() else "warning"
-		flags.append(
-			{
-				"severity": severity,
-				"category": "header_footer",
-				"location": entry["part"],
-				"message": f"Template residue in {entry['part']}: {entry['match']}",
-				"evidence": entry["text"],
-			}
-		)
-	for page in layout["page_text"]:
-		if page["blank"] or page["near_blank"]:
-			state = "blank" if page["blank"] else "near blank"
-			flags.append(
-				{
-					"severity": "warning",
-					"category": "layout",
-					"location": f"page {page['page']}",
-					"message": f"Page {page['page']} is {state}",
-				}
-			)
-	reference_comparison = comparison.get("reference")
-	if reference_comparison and reference_comparison["exact_text_formatting_differences"]:
-		flags.append(
-			{
-				"severity": "warning",
-				"category": "structure",
-				"location": "reference comparison",
-				"message": (
-					f"{reference_comparison['exact_text_formatting_differences']} matched paragraph(s) "
-					"with identical text differ in formatting from the reference"
-				),
-				"evidence": [
-					delta
-					for delta in reference_comparison["deltas"]
-					if delta.get("exact_text")
-				][:10],
-			}
-		)
-	if comparison["template"]["formatting_differences"]:
-		flags.append(
-			{
-				"severity": "info",
-				"category": "structure",
-				"location": "template comparison",
-				"message": (
-					f"{comparison['template']['formatting_differences']} paragraph(s) "
-					"differ in formatting from the template at the same ordinal"
-				),
-				"evidence": comparison["template"]["deltas"][:10],
-			}
-		)
-
-	severity_counts = {"error": 0, "warning": 0, "info": 0}
-	for flag in flags:
-		severity_counts[flag["severity"]] += 1
-
-	review = {
-		"plan": {
-			"path": str(plan_path),
-			"id": plan.get("id"),
-			"version": plan.get("version"),
-		},
-		"client": str(client_path),
-		"candidate": str(candidate),
-		"template": str(skeleton),
-		"reference": str(reference_path) if reference_path else None,
-		"render": render,
-		"audit": audit,
-		"structure": {
-			"candidate": {
-				"paragraphs": candidate_structure["paragraph_count"],
-				"words": candidate_structure["word_count"],
-			},
-			"template": {
-				"paragraphs": template_structure["paragraph_count"],
-				"words": template_structure["word_count"],
-			},
-			"comparison": comparison,
-			"headers": docx_structure.part_texts(candidate_structure["headers"]),
-			"footers": docx_structure.part_texts(candidate_structure["footers"]),
-		},
-		"layout": layout,
-		"flags": flags,
-		"summary": {
-			"errors": severity_counts["error"],
-			"warnings": severity_counts["warning"],
-			"infos": severity_counts["info"],
-			"pages": layout["pages"],
-		},
-	}
-	review_path = output_dir / "review.json"
-	review_path.write_text(json.dumps(review, indent=2) + "\n")
-
-	lines = [
-		f"# Review: {candidate.name}",
-		"",
-		f"- Plan: {plan.get('id')} v{plan.get('version')}",
-		f"- Client: {client_path}",
-		f"- Template: {skeleton}",
-		f"- Reference: {reference_path or 'none'}",
-		"",
-		"## Summary",
-		"",
-		f"- Errors: {severity_counts['error']}",
-		f"- Warnings: {severity_counts['warning']}",
-		f"- Infos: {severity_counts['info']}",
-		f"- Pages: {layout['pages']}",
-		f"- Paragraphs: {candidate_structure['paragraph_count']}",
-		"",
-		"## Flags",
-		"",
-	]
-	if not flags:
-		lines.append("No flags.")
-	else:
-		for severity in ("error", "warning", "info"):
-			entries = [flag for flag in flags if flag["severity"] == severity]
-			if not entries:
-				continue
-			lines.append(f"### {severity.title()}s")
-			lines.append("")
-			for flag in entries:
-				lines.append(f"- [{flag['category']}] {flag['message']}")
-			lines.append("")
-	lines.extend(
-		[
-			"## Plan Audit",
-			"",
-			f"- Required slots empty: {sum(1 for slot in audit['slots']['empty'] if slot['required'])}",
-			f"- Missing roles: {len(audit['missing_roles'])}",
-			f"- Undeclared slots: {len(audit['slots']['undeclared'])}",
-			"",
-			"## Layout",
-			"",
-		]
-	)
-	for page in layout["page_text"]:
-		state = "blank" if page["blank"] else f"{page['lines']} lines"
-		lines.append(f"- Page {page['page']}: {state}")
-	lines.append("")
-	lines.append("## Structure")
-	lines.append("")
-	if reference_comparison:
-		lines.append(
-			f"- Reference: {reference_comparison['matched']} matched, "
-			f"{reference_comparison['formatting_differences']} formatting difference(s), "
-			f"{reference_comparison['exact_text_formatting_differences']} on identical text"
-		)
-	lines.append(
-		f"- Template: {comparison['template']['formatting_differences']} ordinal difference(s)"
-	)
-	if reference_comparison and reference_comparison["unmatched_reference"]:
-		lines.append("")
-		lines.append("Reference paragraphs with no candidate match:")
-		for text in reference_comparison["unmatched_reference"]:
-			lines.append(f"- {text}")
-	lines.append("")
-	(output_dir / "review.md").write_text("\n".join(lines))
-
-	if args.json:
-		print(
-			json.dumps(
-				{
-					"review": str(review_path),
-					"markdown": str(output_dir / "review.md"),
-					"candidate": str(candidate),
-					"summary": review["summary"],
-				},
-				indent=2,
-			)
-		)
-	else:
-		print(f"Reviewed {candidate.name}")
-		print(f"Errors: {severity_counts['error']}, warnings: {severity_counts['warning']}, infos: {severity_counts['info']}")
-		print(f"Review: {review_path}")
-		print(f"Markdown: {output_dir / 'review.md'}")
 
 
-def command_review_agent(args) -> None:
-	bundle = Path(args.bundle).expanduser().resolve()
-	review_json = bundle / "review.json"
-	review_md = bundle / "review.md"
-	if not review_json.is_file():
-		fail(f"review.json not found in bundle: {bundle}")
-	review = read_json(review_json)
-	candidate = review.get("candidate")
-	pages = review.get("layout", {}).get("images", [])
-	prompt_path = SCRIPT_DIR / "prompts" / "review-agent.md"
-	if not prompt_path.is_file():
-		fail(f"Reviewer prompt not found: {prompt_path}")
-	out_flags = bundle / "agent-flags.json"
-	out_summary = bundle / "agent-summary.md"
-	for old in (out_flags, out_summary):
-		if old.exists():
-			old.unlink()
-
-	lines = [
-		"",
-		"## This Review",
-		"",
-		f"- Bundle: {bundle}",
-		f"- review.json: {review_json}",
-		f"- review.md: {review_md}",
-		f"- candidate: {candidate}",
-		f"- plan: {review.get('plan', {}).get('path')}",
-		f"- client: {review.get('client')}",
-		f"- template: {review.get('template')}",
-		f"- reference: {review.get('reference') or 'none'}",
-	]
-	if pages:
-		lines.append("- page images:")
-		for page in pages:
-			lines.append(f"  - {page}")
-	else:
-		lines.append("- page images: none")
-	lines.extend(
-		[
-			"",
-			f"Write `{out_flags}` and `{out_summary}`.",
-		]
-	)
-	prompt = prompt_path.read_text().rstrip() + "\n" + "\n".join(lines) + "\n"
-
-	command = [
-		args.agent_command,
-		"run",
-		"--format",
-		"json",
-		"--auto",
-		"--title",
-		"Lily review agent",
-	]
-	if args.agent_model:
-		command.extend(["--model", args.agent_model])
-	command.append(prompt)
-	environment = os.environ.copy()
-	environment.update(
-		{
-			"LILY_REVIEW_DIR": str(bundle),
-			"LILY_REVIEW_JSON": str(review_json),
-			"LILY_REVIEW_MD": str(review_md),
-			"LILY_REVIEW_CANDIDATE": str(candidate or ""),
-			"LILY_REVIEW_PAGES": os.pathsep.join(str(page) for page in pages),
-		}
-	)
-	try:
-		result = subprocess.run(
-			command,
-			cwd=str(REPO_ROOT),
-			env=environment,
-			capture_output=True,
-			text=True,
-			timeout=args.timeout,
-		)
-	except FileNotFoundError:
-		fail(f"Drafting agent command not found: {args.agent_command}")
-	except subprocess.TimeoutExpired:
-		fail(f"Reviewer timed out after {args.timeout} seconds")
-	if result.returncode != 0:
-		detail = result.stderr.strip() or result.stdout.strip()
-		fail(
-			f"Reviewer exited with {result.returncode}"
-			+ (f":\n{detail}" if detail else "")
-		)
-	if not out_flags.is_file():
-		detail = result.stderr.strip() or result.stdout.strip()
-		fail(
-			"Reviewer did not write agent-flags.json"
-			+ (f"\n{detail}" if detail else "")
-		)
-	try:
-		flags = json.loads(out_flags.read_text(encoding="utf-8"))
-	except json.JSONDecodeError as error:
-		fail(f"agent-flags.json is not valid JSON: {error}")
-	if not isinstance(flags, list):
-		fail("agent-flags.json must be a JSON array")
-	summary = out_summary.read_text(encoding="utf-8") if out_summary.is_file() else ""
-	counts = {"error": 0, "warning": 0, "info": 0}
-	for flag in flags:
-		severity = flag.get("severity", "info") if isinstance(flag, dict) else "info"
-		if severity in counts:
-			counts[severity] += 1
-	if args.json:
-		print(
-			json.dumps(
-				{
-					"bundle": str(bundle),
-					"flags": flags,
-					"summary": summary,
-					"counts": counts,
-					"agent_summary": str(out_summary),
-				},
-				indent=2,
-			)
-		)
-	else:
-		print(f"Reviewer wrote {len(flags)} flag(s)")
-		print(
-			f"Errors: {counts['error']}, warnings: {counts['warning']}, infos: {counts['info']}"
-		)
-		print(f"Flags: {out_flags}")
-		print(f"Summary: {out_summary}")
 
 
 def command_layout(args) -> None:
@@ -1875,74 +758,8 @@ def command_layout(args) -> None:
 			print(image)
 
 
-def command_plan_render(args) -> None:
-	binary = resolve_render_binary()
-	if not binary.is_file():
-		fail(
-			f"lily-render not found: {binary}\n"
-			"Build it with: cargo build --bin lily-render (from apps/desktop/backend)"
-		)
-
-	plan_path = Path(args.plan).expanduser().resolve()
-	if not plan_path.is_file():
-		fail(f"Plan not found: {plan_path}")
-	if args.skeleton:
-		skeleton = str(Path(args.skeleton).expanduser().resolve())
-	else:
-		plan = read_json(plan_path)
-		layout = plan.get("layout")
-		if not layout:
-			fail("Plan has no layout; pass --skeleton")
-		skeleton = str((plan_path.parent / layout).resolve())
-
-	command = [
-		str(binary),
-		"--plan",
-		str(plan_path),
-		"--client-dir",
-		str(Path(args.client_dir).expanduser().resolve()),
-		"--skeleton",
-		skeleton,
-		"--output",
-		str(Path(args.output).expanduser().resolve()),
-	]
-	if args.spec:
-		command.extend(["--spec", str(Path(args.spec).expanduser().resolve())])
-	if args.json:
-		command.append("--json")
-	result = subprocess.run(command)
-	raise SystemExit(result.returncode)
 
 
-def command_plan_validate_spec(args) -> None:
-	binary = resolve_render_binary()
-	if not binary.is_file():
-		fail(
-			f"lily-render not found: {binary}\n"
-			"Build it with: cargo build --bin lily-render (from apps/desktop/backend)"
-		)
-
-	plan_path = Path(args.plan).expanduser().resolve()
-	if not plan_path.is_file():
-		fail(f"Plan not found: {plan_path}")
-	spec_path = Path(args.spec).expanduser().resolve()
-	if not spec_path.is_file():
-		fail(f"Specification not found: {spec_path}")
-
-	command = [
-		str(binary),
-		"--plan",
-		str(plan_path),
-		"--client-dir",
-		str(Path(args.client_dir).expanduser().resolve()),
-		"--spec",
-		str(spec_path),
-		"--validate-spec",
-	]
-	if args.json:
-		command.append("--json")
-	result = subprocess.run(command)
-	raise SystemExit(result.returncode)
 
 
 def command_doctor(args) -> None:
@@ -1950,14 +767,13 @@ def command_doctor(args) -> None:
 	templates = Path(
 		os.environ.get("LILY_TEMPLATES", "~/Carelaw/carelaw-lily/Templates")
 	).expanduser()
+	form = templates / "00 - Questionnaire" / "Estate Planning Questionnaire.pdf"
 
 	checks = {
 		"python": {"version": sys.version.split()[0], "ok": sys.version_info >= (3, 10)},
 		"lily_render": {"path": str(render_binary), "ok": render_binary.is_file()},
-		"templates": {
-			"path": str(templates),
-			"ok": (templates / "Estate Planning Templates.lily").is_file(),
-		},
+		"templates": {"path": str(templates), "ok": templates.is_dir()},
+		"questionnaire_form": {"path": str(form), "ok": form.is_file()},
 	}
 	print(json.dumps({"checks": checks}, indent=2))
 	if args.strict and not all(check.get("ok") for check in checks.values()):
@@ -1999,10 +815,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 	client = subparsers.add_parser("client", help="Inspect a client folder")
 	client_sub = client.add_subparsers(dest="client_command", required=True)
-	client_show = client_sub.add_parser("show", help="Print the .lily client and a derived summary")
-	client_show.add_argument("client_dir")
-	client_show.set_defaults(func=command_client_show)
-
 	client_advance = client_sub.add_parser(
 		"advance",
 		help="Prepare a client folder and plan its documents without drafting",
@@ -2047,23 +859,13 @@ def build_parser() -> argparse.ArgumentParser:
 	)
 	client_lifecycle.set_defaults(func=command_client_lifecycle)
 
-	template = subparsers.add_parser("template", help="Inspect templates and template schemas")
+	template = subparsers.add_parser("template", help="Inspect templates")
 	template_sub = template.add_subparsers(dest="template_command", required=True)
 	template_inspect = template_sub.add_parser(
 		"inspect", help="Print every paragraph and SDT, including headers, footers, and text boxes"
 	)
 	template_inspect.add_argument("template")
 	template_inspect.set_defaults(func=command_template_inspect)
-
-	template_schema = template_sub.add_parser(
-		"schema", help="Print a template's schema and conditional definitions"
-	)
-	template_schema.add_argument("templates_dir")
-	template_schema.add_argument("relative_path")
-	template_schema.add_argument(
-		"--conditions-only", action="store_true", help="Print only conditional variables"
-	)
-	template_schema.set_defaults(func=command_template_schema)
 
 	docx = subparsers.add_parser("docx", help="Read and compare document text")
 	docx_sub = docx.add_subparsers(dest="docx_command", required=True)
@@ -2119,20 +921,11 @@ def build_parser() -> argparse.ArgumentParser:
 	docx_draft_agent.add_argument(
 		"--client-dir",
 		required=True,
-		help="Client folder; the Ollama path imports its Questionnaire.pdf, the opencode path needs the .lily file",
+		help="Client folder whose questionnaire step holds Questionnaire.pdf",
 	)
 	docx_draft_agent.add_argument("--output-dir", required=True, help="Candidate and review bundle directory")
 	docx_draft_agent.add_argument(
 		"--guidance", action="append", help="Written drafting guidance; repeat for multiple files"
-	)
-	docx_draft_agent.add_argument(
-		"--agent-backend",
-		choices=["ollama", "opencode"],
-		default=os.environ.get("LILY_AGENT_BACKEND", "ollama"),
-		help="Model invocation path (default: direct Ollama Cloud)",
-	)
-	docx_draft_agent.add_argument(
-		"--agent-command", default=os.environ.get("LILY_AGENT_COMMAND", "opencode")
 	)
 	docx_draft_agent.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	docx_draft_agent.add_argument("--timeout", type=int, default=1800)
@@ -2170,93 +963,6 @@ def build_parser() -> argparse.ArgumentParser:
 	)
 	questionnaire_rebuild.set_defaults(func=command_questionnaire_rebuild)
 
-	plan = subparsers.add_parser("plan", help="Validate and render document plans")
-	plan_sub = plan.add_subparsers(dest="plan_command", required=True)
-	plan_render = plan_sub.add_parser("render", help="Render a document plan to .docx")
-	plan_render.add_argument("--plan", required=True, help="Path to the plan JSON")
-	plan_render.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
-	plan_render.add_argument(
-		"--skeleton",
-		help="Layout skeleton .docx; defaults to the plan's layout path",
-	)
-	plan_render.add_argument("--output", required=True, help="Output .docx path")
-	plan_render.add_argument(
-		"--spec",
-		help="Structured draft specification to validate and apply before rendering",
-	)
-	plan_render.add_argument("--json", action="store_true", help="Print the render report as JSON")
-	plan_render.set_defaults(func=command_plan_render)
-	plan_validate = plan_sub.add_parser(
-		"validate-spec",
-		help="Validate a structured draft specification against a plan and client",
-	)
-	plan_validate.add_argument("--plan", required=True, help="Path to the plan JSON")
-	plan_validate.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
-	plan_validate.add_argument("--spec", required=True, help="Path to the draft specification JSON")
-	plan_validate.add_argument("--json", action="store_true", help="Print the validation report as JSON")
-	plan_validate.set_defaults(func=command_plan_validate_spec)
-	plan_audit = plan_sub.add_parser(
-		"audit",
-		help="Report slot coverage, empty values, and condition results for a client",
-	)
-	plan_audit.add_argument("--plan", required=True, help="Path to the plan JSON")
-	plan_audit.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
-	plan_audit.add_argument("--json", action="store_true", help="Print the audit report as JSON")
-	plan_audit.set_defaults(func=command_plan_audit)
-
-	draft = subparsers.add_parser(
-		"draft", help="Produce a draft review bundle: audit, candidate, diff, and flags"
-	)
-	draft.add_argument("--plan", required=True, help="Path to the plan JSON")
-	draft.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
-	draft.add_argument(
-		"--output-dir", required=True, help="Directory for candidate.docx and the review files"
-	)
-	draft.add_argument("--previous", help="Existing document to diff against")
-	draft.add_argument(
-		"--skeleton", help="Layout skeleton .docx; defaults to the plan's layout path"
-	)
-	draft.add_argument("--json", action="store_true", help="Print the bundle summary as JSON")
-	draft.set_defaults(func=command_draft)
-
-	review = subparsers.add_parser(
-		"review",
-		help="Render, audit, and review a plan against its template and a reference",
-	)
-	review.add_argument("--plan", required=True, help="Path to the plan JSON")
-	review.add_argument("--client-dir", required=True, help="Client folder containing the .lily file")
-	review.add_argument("--output-dir", required=True, help="Directory for the review bundle")
-	review.add_argument(
-		"--template", help="Layout template; defaults to the plan's layout"
-	)
-	review.add_argument(
-		"--reference", help="Reference .docx to compare formatting against"
-	)
-	review.add_argument("--dpi", type=int, default=110, help="Page image resolution")
-	review.add_argument("--json", action="store_true", help="Print the review summary as JSON")
-	review.set_defaults(func=command_review)
-
-	review_agent = subparsers.add_parser(
-		"review-agent",
-		help="Run the LLM reviewer over an existing review bundle",
-	)
-	review_agent.add_argument("--bundle", required=True, help="Review bundle directory")
-	review_agent.add_argument(
-		"--agent-command",
-		default=os.environ.get("LILY_AGENT_COMMAND", "opencode"),
-		help="Agent command to run (default: opencode or LILY_AGENT_COMMAND)",
-	)
-	review_agent.add_argument(
-		"--agent-model",
-		default=os.environ.get("LILY_AGENT_MODEL"),
-		help="Optional model override passed to the agent command",
-	)
-	review_agent.add_argument(
-		"--timeout", type=int, default=900, help="Reviewer timeout in seconds"
-	)
-	review_agent.add_argument("--json", action="store_true", help="Print the flags as JSON")
-	review_agent.set_defaults(func=command_review_agent)
-
 	layout = subparsers.add_parser(
 		"layout", help="Render a document to PDF pages for layout review"
 	)
@@ -2267,20 +973,6 @@ def build_parser() -> argparse.ArgumentParser:
 	layout.add_argument("--dpi", type=int, default=80, help="Page image resolution")
 	layout.add_argument("--json", action="store_true", help="Print the render report as JSON")
 	layout.set_defaults(func=command_layout)
-
-	compile_command = subparsers.add_parser(
-		"compile", help="Compile a template into a document plan"
-	)
-	compile_command.add_argument("--templates-dir", required=True)
-	compile_command.add_argument("--template-rel-path", required=True)
-	compile_command.add_argument("--output", required=True)
-	compile_command.add_argument("--json", action="store_true")
-	compile_command.add_argument(
-		"--allow-missing-schema",
-		action="store_true",
-		help="Compile a template that has no template-library entry as literal text",
-	)
-	compile_command.set_defaults(func=command_compile)
 
 	doctor = subparsers.add_parser("doctor", help="Check the tool layer's environment")
 	doctor.add_argument("--strict", action="store_true", help="Exit non-zero if a check fails")

@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::command;
 
-use crate::docx_agent::repository;
+use crate::repository::repository;
 use crate::sync::SyncPolicy;
 
 const ANSWERS_FILE: &str = "Questionnaire Answers.json";

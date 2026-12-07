@@ -1,6 +1,6 @@
 ---
 name: lily-template-author
-description: Create or repair Lily DOCX templates and approved snippet documents for agent-first drafting. Use when editing a Carelaw template's text or layout, adding an approved clause or section snippet, or checking that a template works with the minimal DOCX editor. Not for creating document plans or compiling templates into JSON; the plan engine is legacy.
+description: Create or repair Lily DOCX templates and approved snippet documents for agent-first drafting. Use when editing a Carelaw template's text or layout, adding an approved clause or section snippet, or checking that a template works with the minimal DOCX editor. Not for creating document plans or compiling templates into JSON; the plan engine has been removed.
 ---
 
 # Lily Template Author
@@ -43,4 +43,4 @@ A `.dotx` source may produce a `.docx` candidate. The editor changes only the pa
 
 ## Legacy Material
 
-`*.plan.json`, `lily compile`, `plan render`, `plan audit`, `draft-spec.json`, and the excerpt model belong to the retired deterministic plan workflow. They remain for old fixtures and migration reference only. Do not use them for new template or drafting work.
+The deterministic plan workflow has been removed. There is no `*.plan.json` file, `lily compile`, `plan render`, `plan audit`, or `draft-spec.json` in the current tree. The DOCX and its `.instructions.md` sidecar are the only template sources.
