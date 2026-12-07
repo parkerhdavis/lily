@@ -3,6 +3,8 @@
 	"files": {
 		"includes": [
 			"apps/**",
+			"!**/.worktrees/*",
+			"!**/.tmp/*",
 			"!**/dist",
 			"!**/node_modules",
 			"!**/gen",
