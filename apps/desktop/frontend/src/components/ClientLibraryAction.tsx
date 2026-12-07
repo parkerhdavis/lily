@@ -154,10 +154,17 @@ export default function ClientLibraryAction() {
 					{libraryDirs.length === 0 ? (
 						<div className="rounded-xl border border-base-300 bg-base-100 p-10 text-center">
 							<p className="mx-auto max-w-md text-sm text-base-content/60">
-								A library root is the folder that holds the client folders, one
-								per matter. Lily reads every folder under it and reports where
-								each matter stands.
+								No client library is configured yet. A library root is the
+								folder that holds the client folders, one per matter, and Lily
+								reads every folder under it to report where each matter stands.
 							</p>
+							<button
+								type="button"
+								className="btn btn-primary btn-sm mt-5"
+								onClick={() => void addLibraryRoot()}
+							>
+								Choose Library Folder…
+							</button>
 						</div>
 					) : (
 						<>
