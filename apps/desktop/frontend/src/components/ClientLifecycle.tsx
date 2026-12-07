@@ -56,6 +56,8 @@ export default function ClientLifecycle() {
 
 	const steps: LifecycleStep[] = matter?.lifecycle ?? [];
 	const active = steps.find((step) => step.id === stage) ?? steps[0] ?? null;
+	const setup = steps.find((step) => step.id === "setup");
+	const needsSetup = setup?.state === "review" && active?.id !== "setup";
 
 	return (
 		<div className="flex h-full flex-col">
@@ -144,25 +146,37 @@ export default function ClientLifecycle() {
 								</p>
 							</header>
 
-							{active.id === "setup" && <TidyAction onChanged={refresh} />}
-							{active.id === "questionnaire" && (
-								<QuestionnaireAction
-									questionnaireFolder={active.folder}
-									onChanged={refresh}
-								/>
-							)}
-							{active.id === "engagement" && (
-								<EngagementAction clientDir={folder} onChanged={refresh} />
-							)}
-							{active.id === "drafts" && (
-								<DraftAction draftsFolder={active.folder} onChanged={refresh} />
-							)}
-							{active.id === "signings" && (
-								<SigningsAction
-									clientDir={folder}
-									folder={active.folder}
-									signedCount={matter?.signed_count ?? 0}
-								/>
+							{needsSetup ? (
+								<div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
+									Organize the folder first. The Setup step settles every
+									lifecycle folder before the later steps work on them.
+								</div>
+							) : (
+								<>
+									{active.id === "setup" && <TidyAction onChanged={refresh} />}
+									{active.id === "questionnaire" && (
+										<QuestionnaireAction
+											questionnaireFolder={active.folder}
+											onChanged={refresh}
+										/>
+									)}
+									{active.id === "engagement" && (
+										<EngagementAction clientDir={folder} onChanged={refresh} />
+									)}
+									{active.id === "drafts" && (
+										<DraftAction
+											draftsFolder={active.folder}
+											onChanged={refresh}
+										/>
+									)}
+									{active.id === "signings" && (
+										<SigningsAction
+											clientDir={folder}
+											folder={active.folder}
+											signedCount={matter?.signed_count ?? 0}
+										/>
+									)}
+								</>
 							)}
 						</section>
 					)}

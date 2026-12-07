@@ -894,6 +894,12 @@ class LifecycleTests(StatusTestCase):
 		self.assertEqual("waiting", steps["signings"]["state"])
 		self.assertEqual("signings", steps["signings"]["action"])
 
+	def test_a_folder_missing_a_step_is_organized_first(self) -> None:
+		client = self.matter("Flanagan, Timothy and Jessie", stages=("0 - Setup",))
+		steps = {step["id"]: step for step in self.lifecycle(client)}
+		self.assertEqual("review", steps["setup"]["state"])
+		self.assertIn("1 - Questionnaire", steps["setup"]["detail"])
+
 	def test_a_complete_matter_marks_each_step(self) -> None:
 		client = self.matter("Flanagan, Timothy and Jessie")
 		write_validated_questionnaire(client)

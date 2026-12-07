@@ -509,7 +509,10 @@ def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
 	"""Derive the client record from the questionnaire step's Questionnaire.pdf."""
 	questionnaire = client_lifecycle.questionnaire_file(client_dir, "Questionnaire.pdf")
 	if not questionnaire.is_file():
-		fail(f"No Questionnaire.pdf in {client_dir}; the drafting run imports the completed questionnaire")
+		fail(
+			f"No Questionnaire.pdf in {questionnaire.parent}; "
+			"the drafting run imports the completed questionnaire"
+		)
 	binary = resolve_render_binary()
 	if not binary.is_file():
 		fail(

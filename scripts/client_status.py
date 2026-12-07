@@ -261,7 +261,10 @@ def inspect_matter(folder: Path, run_root: Path | str | None = None) -> dict:
 		"next_step": "",
 		"message": "",
 	}
-	matter["lifecycle"] = _lifecycle(matter)
+	directories = {
+		name for name, kind in kinds.items() if kind == "directory"
+	}
+	matter["lifecycle"] = _lifecycle(matter, directories)
 	return matter
 
 
@@ -502,7 +505,7 @@ def _signed_count(client: Path) -> int:
 # ── The lifecycle ───────────────────────────────────────────────────────────
 
 
-def _lifecycle(matter: dict) -> list[dict]:
+def _lifecycle(matter: dict, directories: set[str]) -> list[dict]:
 	"""The five lifecycle steps, each in the state its folder's files prove.
 
 	The library, the client screen, and the command line all render this one
@@ -510,7 +513,7 @@ def _lifecycle(matter: dict) -> list[dict]:
 	folder list and the actions cannot drift apart.
 	"""
 	states = {
-		"setup": _setup_step(matter["organization"]),
+		"setup": _setup_step(matter["organization"], directories),
 		"questionnaire": _questionnaire_step(matter["questionnaire"]),
 		"engagement": _engagement_step(matter["engagement"]),
 		"drafts": _drafts_step(matter["documents"]),
@@ -526,7 +529,7 @@ def _lifecycle(matter: dict) -> list[dict]:
 	]
 
 
-def _setup_step(organization: str) -> tuple[str, str]:
+def _setup_step(organization: str, directories: set[str]) -> tuple[str, str]:
 	if organization == "conflict":
 		return (
 			"review",
@@ -536,6 +539,12 @@ def _setup_step(organization: str) -> tuple[str, str]:
 		return (
 			"review",
 			"The folder is not in the lifecycle shape yet; organize it to settle the step folders.",
+		)
+	missing = [name for name in client_lifecycle.STAGE_DIRS if name not in directories]
+	if missing:
+		return (
+			"review",
+			f"The folder is missing {', '.join(missing)}; organize it to create every lifecycle step.",
 		)
 	return "ready", "The lifecycle folders are in place."
 
