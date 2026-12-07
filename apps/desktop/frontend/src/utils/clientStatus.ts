@@ -8,6 +8,7 @@
  * second judgement about the folder.
  */
 
+import type { LifecycleStep } from "@/types";
 import { extractFolderName } from "@/utils/path";
 
 export type BadgeTone = "success" | "warning" | "error" | "info" | "neutral";
@@ -60,6 +61,7 @@ export interface ClientStatusEntry {
 	engagement?: ClientEngagementStatus | null;
 	documents?: ClientDocumentCounts | null;
 	signed_count?: number | null;
+	lifecycle?: LifecycleStep[] | null;
 	/**
 	 * `wait_for_sync`, `signed`, `organize`, `questionnaire`,
 	 * `questionnaire_review`, `engagement`, `engagement_review`, `needs_roles`,

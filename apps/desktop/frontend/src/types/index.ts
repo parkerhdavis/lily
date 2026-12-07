@@ -59,44 +59,42 @@ export interface ClientTreeNode {
 	children: ClientTreeNode[];
 }
 
-export interface PersistedNavEntry {
-	step: string;
-	working_dir: string | null;
-	document_path: string | null;
-	template_rel_path: string | null;
-	label: string;
-	visited_at: number;
-}
-
 export interface AppSettings {
 	templates_dir: string | null;
-	last_working_dir: string | null;
-	recent_directories: string[];
 	window_width: number | null;
 	window_height: number | null;
 	theme: string | null;
 	zoom: number | null;
 	footer_size: string | null;
-	last_step: string | null;
 	attorney_name: string | null;
 	autosave: boolean | null;
 	client_library_dirs: string[];
-	navigation_history: PersistedNavEntry[];
 	agent_command: string | null;
 	agent_model: string | null;
 	agent_repo_dir: string | null;
 	ollama_api_key: string | null;
 }
 
-export type WorkflowStep =
-	| "organize"
+export type WorkflowStep = "library" | "client" | "app-settings";
+
+/** One step of a client's lifecycle, reported by `client lifecycle`. */
+export type LifecycleStepId =
+	| "setup"
 	| "questionnaire"
-	| "drafting"
-	| "hub"
-	| "library"
-	| "select-template"
-	| "app-settings"
-	| "pipeline";
+	| "engagement"
+	| "drafts"
+	| "signings";
+
+export interface LifecycleStep {
+	id: LifecycleStepId;
+	folder: string;
+	label: string;
+	/** The one operation that advances this step. */
+	action: string;
+	purpose: string;
+	state: string;
+	detail: string;
+}
 
 /** A per-document override for a contact role. */
 export interface RoleOverride {

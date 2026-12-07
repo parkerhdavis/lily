@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState } from "react";
-import ActionNav from "@/components/ActionNav";
 import SectionHeading from "@/components/ui/SectionHeading";
 import { useActionStore } from "@/stores/actionStore";
 
@@ -24,7 +23,7 @@ function short(path: string): string {
 	return parts.slice(-2).join("/");
 }
 
-export default function TidyAction() {
+export default function TidyAction({ onChanged }: { onChanged?: () => void }) {
 	const folder = useActionStore((state) => state.folder);
 	const [plan, setPlan] = useState<TidyOperation[]>([]);
 	const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -80,6 +79,7 @@ export default function TidyAction() {
 			setResults(applied);
 			setPlan([]);
 			setSelected(new Set());
+			onChanged?.();
 		} catch (failure) {
 			setError(String(failure));
 		} finally {
@@ -88,18 +88,8 @@ export default function TidyAction() {
 	};
 
 	return (
-		<div className="h-full overflow-y-auto">
-			<div className="mx-auto flex max-w-4xl flex-col gap-6 p-8">
-				<ActionNav />
-				<header className="flex flex-col gap-2">
-					<h1 className="text-2xl font-semibold">Organize a client folder</h1>
-					<p className="text-sm text-base-content/70">
-						Lily proposes the moves and renames that put the folder in the shape
-						the next two actions expect. Nothing happens until you apply the
-						proposal.
-					</p>
-				</header>
-
+		<div className="flex flex-col gap-6">
+			<div className="flex flex-col gap-6">
 				{error && (
 					<div className="rounded-lg border border-error/40 bg-error/10 p-3 text-sm whitespace-pre-wrap">
 						{error}

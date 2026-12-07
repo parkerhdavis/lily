@@ -8,7 +8,7 @@ import { useWorkflowStore } from "@/stores/workflowStore";
 
 export default function AppSettings() {
 	const { settings, save, zoomIn, zoomOut, zoomReset } = useSettingsStore();
-	const goToHub = useWorkflowStore((s) => s.goToHub);
+	const goToLibrary = useWorkflowStore((s) => s.goToLibrary);
 	const lilyIcon = useLilyIcon();
 	const theme = settings.theme;
 	const isDark = theme === "dark";
@@ -51,7 +51,7 @@ export default function AppSettings() {
 
 	return (
 		<div className="flex flex-col h-full">
-			<PageHeader title="Settings" onBack={goToHub} />
+			<PageHeader title="Settings" onBack={goToLibrary} backLabel="Clients" />
 
 			<div className="flex-1 overflow-y-auto p-8">
 				<div className="max-w-lg mx-auto space-y-8">

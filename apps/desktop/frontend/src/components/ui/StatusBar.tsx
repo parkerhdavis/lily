@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { invoke } from "@tauri-apps/api/core";
-import { useNavigationStore } from "@/stores/navigationStore";
+import { useActionStore } from "@/stores/actionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useToastStore } from "@/stores/toastStore";
 import { useWorkflowStore } from "@/stores/workflowStore";
@@ -17,16 +17,8 @@ export default function StatusBar({
 }) {
 	const { settings, toggleTheme, zoomReset } = useSettingsStore();
 	const step = useWorkflowStore((s) => s.step);
-	const workingDir = useWorkflowStore((s) => s.workingDir);
+	const folder = useActionStore((s) => s.folder);
 	const goToSettings = useWorkflowStore((s) => s.goToSettings);
-	const restoreNavigationEntry = useWorkflowStore(
-		(s) => s.restoreNavigationEntry,
-	);
-
-	const canGoBack = useNavigationStore((s) => s.canGoBack);
-	const canGoForward = useNavigationStore((s) => s.canGoForward);
-	const goBack = useNavigationStore((s) => s.goBack);
-	const goForward = useNavigationStore((s) => s.goForward);
 
 	const isDark = settings.theme === "dark";
 	const zoom = settings.zoom ?? 100;
@@ -43,12 +35,6 @@ export default function StatusBar({
 			: footerSize === "large"
 				? "size-5"
 				: "size-4";
-	const navArrowSize =
-		footerSize === "small"
-			? "size-3"
-			: footerSize === "large"
-				? "size-4.5"
-				: "size-3.5";
 
 	const openFolder = async (path: string) => {
 		try {
@@ -59,19 +45,9 @@ export default function StatusBar({
 		}
 	};
 
-	const handleGoBack = () => {
-		const entry = goBack();
-		if (entry) restoreNavigationEntry(entry);
-	};
-
-	const handleGoForward = () => {
-		const entry = goForward();
-		if (entry) restoreNavigationEntry(entry);
-	};
-
 	// Determine which folder to open based on context
-	const folderPath = workingDir ?? settings.templates_dir;
-	const folderLabel = workingDir
+	const folderPath = folder ?? settings.templates_dir;
+	const folderLabel = folder
 		? "Open client folder"
 		: settings.templates_dir
 			? "Open templates folder"
@@ -153,55 +129,11 @@ export default function StatusBar({
 				)}
 			</div>
 
-			{/* Center: back / page title / forward */}
+			{/* Center: the current page */}
 			<div className="flex-1 flex items-center justify-center gap-1 min-w-0">
-				<button
-					type="button"
-					className={`${btnClass} ${canGoBack ? "" : "opacity-25 pointer-events-none"}`}
-					onClick={handleGoBack}
-					title="Go back (Alt+Left)"
-					disabled={!canGoBack}
-				>
-					<svg
-						xmlns="http://www.w3.org/2000/svg"
-						viewBox="0 0 16 16"
-						fill="currentColor"
-						className={navArrowSize}
-					>
-						<title>Back</title>
-						<path
-							fillRule="evenodd"
-							d="M11.78 4.22a.75.75 0 0 1 0 1.06L8.56 8.5l3.22 3.22a.75.75 0 1 1-1.06 1.06l-3.75-3.75a.75.75 0 0 1 0-1.06l3.75-3.75a.75.75 0 0 1 1.06 0Z"
-							clipRule="evenodd"
-						/>
-					</svg>
-				</button>
-
 				<span className="text-base-content/50 truncate max-w-64">
-					{getStepLabel(step, workingDir)}
+					{getStepLabel(step, folder)}
 				</span>
-
-				<button
-					type="button"
-					className={`${btnClass} ${canGoForward ? "" : "opacity-25 pointer-events-none"}`}
-					onClick={handleGoForward}
-					title="Go forward (Alt+Right)"
-					disabled={!canGoForward}
-				>
-					<svg
-						xmlns="http://www.w3.org/2000/svg"
-						viewBox="0 0 16 16"
-						fill="currentColor"
-						className={navArrowSize}
-					>
-						<title>Forward</title>
-						<path
-							fillRule="evenodd"
-							d="M4.22 4.22a.75.75 0 0 1 1.06 0l3.75 3.75a.75.75 0 0 1 0 1.06l-3.75 3.75a.75.75 0 0 1-1.06-1.06L7.44 8.5 4.22 5.28a.75.75 0 0 1 0-1.06Z"
-							clipRule="evenodd"
-						/>
-					</svg>
-				</button>
 			</div>
 
 			{/* Right side */}
@@ -262,21 +194,17 @@ export default function StatusBar({
 	);
 }
 
-/** Human-readable label for the current workflow step. */
-function getStepLabel(step: string, workingDir: string | null): string {
-	const folderName = workingDir ? extractFolderName(workingDir) : "";
+/** Human-readable label for the current screen. */
+function getStepLabel(step: string, folder: string | null): string {
+	const folderName = folder ? extractFolderName(folder) : "";
 
 	switch (step) {
-		case "hub":
-			return "Lily Hub";
 		case "library":
-			return folderName ? `Clients \u203A ${folderName}` : "Clients";
-		case "select-template":
-			return `${folderName} \u203A Add Document`;
+			return "Clients";
+		case "client":
+			return folderName ? `Clients \u203A ${folderName}` : "Client";
 		case "app-settings":
 			return "Settings";
-		case "pipeline":
-			return "Pipeline";
 		default:
 			return "";
 	}

@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
-import ActionNav from "@/components/ActionNav";
 import SectionHeading from "@/components/ui/SectionHeading";
 import { useActionStore } from "@/stores/actionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -43,14 +42,13 @@ interface DraftOutcome {
 	message: string;
 }
 
-interface EngagementDetection {
-	ready: boolean;
-	message: string;
-}
-
-const DRAFTS_DIRECTORY = "2 - Drafts";
-
-export default function DraftAction() {
+export default function DraftAction({
+	draftsFolder,
+	onChanged,
+}: {
+	draftsFolder: string;
+	onChanged?: () => void;
+}) {
 	const { settings, save } = useSettingsStore();
 	const folder = useActionStore((state) => state.folder);
 	const [plan, setPlan] = useState<DraftPlan | null>(null);
@@ -58,9 +56,7 @@ export default function DraftAction() {
 	const [selected, setSelected] = useState<Set<string>>(new Set());
 	const [loading, setLoading] = useState(false);
 	const [running, setRunning] = useState(false);
-	const [detecting, setDetecting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [detectionMessage, setDetectionMessage] = useState<string | null>(null);
 	const [progress, setProgress] = useState<Record<string, DraftProgress>>({});
 	const [outcomes, setOutcomes] = useState<DraftOutcome[] | null>(null);
 	const [apiKey, setApiKey] = useState(settings.ollama_api_key ?? "");
@@ -79,7 +75,6 @@ export default function DraftAction() {
 			setError(null);
 			setOutcomes(null);
 			setProgress({});
-			setDetectionMessage(null);
 			setPlan(null);
 			setPlanFolder(null);
 			setSelected(new Set());
@@ -202,6 +197,7 @@ export default function DraftAction() {
 				});
 				setOutcomes(results);
 				await refreshPlan(folder);
+				onChanged?.();
 			} catch (failure) {
 				setError(String(failure));
 			} finally {
@@ -215,6 +211,7 @@ export default function DraftAction() {
 			planFolder,
 			refreshPlan,
 			running,
+			onChanged,
 			save,
 			settings.agent_model,
 			settings.agent_repo_dir,
@@ -234,37 +231,10 @@ export default function DraftAction() {
 		void runDocuments(documents);
 	};
 
-	const readEngagement = async () => {
-		if (!folder || !templatesDir) return;
-		setDetecting(true);
-		setError(null);
-		setDetectionMessage(null);
-		if (apiKey !== (settings.ollama_api_key ?? "")) {
-			await save({ ollama_api_key: apiKey });
-		}
-		try {
-			const detection = await invoke<EngagementDetection>(
-				"detect_client_engagement",
-				{
-					workingDir: folder,
-					agentRepoDir: settings.agent_repo_dir,
-					agentModel: settings.agent_model,
-					apiKey,
-				},
-			);
-			setDetectionMessage(detection.message);
-			await refreshPlan(folder);
-		} catch (failure) {
-			setError(String(failure));
-		} finally {
-			setDetecting(false);
-		}
-	};
-
 	const revealDrafts = async () => {
 		if (!folder) return;
 		await invoke("open_file_in_os", {
-			filePath: `${folder}/${DRAFTS_DIRECTORY}`,
+			filePath: `${folder}/${draftsFolder}`,
 		});
 	};
 
@@ -277,206 +247,176 @@ export default function DraftAction() {
 	const gated = plan !== null && !plan.ready;
 
 	return (
-		<div className="h-full overflow-y-auto">
-			<div className="mx-auto flex max-w-4xl flex-col gap-6 p-8">
-				<ActionNav />
-				<header className="flex flex-col gap-2">
-					<h1 className="text-2xl font-semibold">Draft documents</h1>
-					<p className="text-sm text-base-content/70">
-						Lily drafts each selected document from its template, reviews every
-						page, and files a review copy in the drafts stage.
-					</p>
-				</header>
-
-				<section className="flex flex-col gap-3 rounded-lg border border-base-300 p-4">
-					<SectionHeading>Drafting setup</SectionHeading>
-					<div className="flex items-center gap-3">
-						<button className="btn btn-ghost btn-xs" onClick={chooseTemplates}>
-							{templatesDir
-								? "Change template library"
-								: "Choose template library"}
-						</button>
-						{templatesDir && (
-							<span className="truncate text-xs text-base-content/50">
-								{extractFolderName(templatesDir)}
-							</span>
-						)}
-					</div>
-					<label className="flex flex-col gap-1">
-						<span className="text-xs font-semibold uppercase tracking-wider text-base-content/50">
-							Ollama Cloud key
+		<div className="flex flex-col gap-6">
+			<section className="flex flex-col gap-3 rounded-lg border border-base-300 p-4">
+				<SectionHeading>Drafting setup</SectionHeading>
+				<div className="flex items-center gap-3">
+					<button className="btn btn-ghost btn-xs" onClick={chooseTemplates}>
+						{templatesDir
+							? "Change template library"
+							: "Choose template library"}
+					</button>
+					{templatesDir && (
+						<span className="truncate text-xs text-base-content/50">
+							{extractFolderName(templatesDir)}
 						</span>
-						<input
-							type="password"
-							className="input input-bordered input-sm max-w-md"
-							value={apiKey}
-							onChange={(event) => setApiKey(event.target.value)}
-							placeholder="Saved to settings, passed to the drafting CLI"
-						/>
-					</label>
-					<div>
-						<button
-							className="btn btn-ghost btn-xs"
-							onClick={readEngagement}
-							disabled={detecting || !folder || !templatesDir}
-						>
-							{detecting
-								? "Reading engagement files..."
-								: "Read engagement files"}
-						</button>
-					</div>
+					)}
+				</div>
+				<label className="flex flex-col gap-1">
+					<span className="text-xs font-semibold uppercase tracking-wider text-base-content/50">
+						Ollama Cloud key
+					</span>
+					<input
+						type="password"
+						className="input input-bordered input-sm max-w-md"
+						value={apiKey}
+						onChange={(event) => setApiKey(event.target.value)}
+						placeholder="Saved to settings, passed to the drafting CLI"
+					/>
+				</label>
+			</section>
+
+			{error && (
+				<div className="rounded-lg border border-error/40 bg-error/10 p-3 text-sm whitespace-pre-wrap">
+					{error}
+				</div>
+			)}
+
+			{folder && loading && (
+				<p className="text-sm text-base-content/60">
+					Reading the questionnaire...
+				</p>
+			)}
+
+			{gated && plan && (
+				<section className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-4">
+					<SectionHeading>Drafting is held</SectionHeading>
+					<p className="text-sm whitespace-pre-wrap">{plan.gate}</p>
 				</section>
+			)}
 
-				{error && (
-					<div className="rounded-lg border border-error/40 bg-error/10 p-3 text-sm whitespace-pre-wrap">
-						{error}
-					</div>
-				)}
+			{plan?.signing_date && (
+				<p className="text-sm text-base-content/70">
+					Signing date:{" "}
+					<span className="font-medium text-base-content">
+						{plan.signing_date}
+					</span>
+				</p>
+			)}
 
-				{folder && loading && (
-					<p className="text-sm text-base-content/60">
-						Reading the questionnaire...
-					</p>
-				)}
-
-				{gated && plan && (
-					<section className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-4">
-						<SectionHeading>Drafting is held</SectionHeading>
-						<p className="text-sm whitespace-pre-wrap">{plan.gate}</p>
-					</section>
-				)}
-
-				{detectionMessage && (
-					<p className="text-sm text-base-content/70">{detectionMessage}</p>
-				)}
-
-				{plan?.signing_date && (
-					<p className="text-sm text-base-content/70">
-						Signing date:{" "}
-						<span className="font-medium text-base-content">
-							{plan.signing_date}
+			{documents.length > 0 && (
+				<section className="flex flex-col gap-3">
+					<div className="flex items-baseline justify-between">
+						<SectionHeading>Documents</SectionHeading>
+						<span className="text-xs text-base-content/50">
+							{selected.size} of {documents.length} selected
 						</span>
-					</p>
-				)}
-
-				{documents.length > 0 && (
-					<section className="flex flex-col gap-3">
-						<div className="flex items-baseline justify-between">
-							<SectionHeading>Documents</SectionHeading>
-							<span className="text-xs text-base-content/50">
-								{selected.size} of {documents.length} selected
-							</span>
-						</div>
-						<ul className="flex flex-col divide-y divide-base-200 rounded-lg border border-base-300">
-							{documents.map((document) => {
-								const state = progress[document.filename];
-								return (
-									<li
-										key={document.template_rel_path}
-										className="flex items-start gap-3 p-3"
-									>
-										<input
-											type="checkbox"
-											className="checkbox checkbox-sm mt-0.5"
-											checked={selected.has(document.template_rel_path)}
-											onChange={() => toggle(document.template_rel_path)}
-											disabled={running || gated || document.review_filed}
-										/>
-										<div className="min-w-0 flex-1">
-											<div className="flex items-center gap-2">
-												<span className="text-sm font-medium">
-													{document.label}
-												</span>
-												{!document.draft_ready && (
-													<span className="badge badge-ghost badge-xs">
-														needs role assignments
-													</span>
-												)}
-												{document.review_filed && (
-													<span className="badge badge-ghost badge-xs">
-														Already filed
-													</span>
-												)}
-											</div>
-											<span className="block truncate text-xs text-base-content/50">
-												{document.filename}
+					</div>
+					<ul className="flex flex-col divide-y divide-base-200 rounded-lg border border-base-300">
+						{documents.map((document) => {
+							const state = progress[document.filename];
+							return (
+								<li
+									key={document.template_rel_path}
+									className="flex items-start gap-3 p-3"
+								>
+									<input
+										type="checkbox"
+										className="checkbox checkbox-sm mt-0.5"
+										checked={selected.has(document.template_rel_path)}
+										onChange={() => toggle(document.template_rel_path)}
+										disabled={running || gated || document.review_filed}
+									/>
+									<div className="min-w-0 flex-1">
+										<div className="flex items-center gap-2">
+											<span className="text-sm font-medium">
+												{document.label}
 											</span>
-											{state && (
-												<span
-													className={`mt-1 block text-xs ${state.state === "failed" ? "text-error" : state.state === "done" ? "text-success" : "text-base-content/60"}`}
-												>
-													{state.state === "running"
-														? "Drafting..."
-														: state.message}
+											{!document.draft_ready && (
+												<span className="badge badge-ghost badge-xs">
+													needs role assignments
+												</span>
+											)}
+											{document.review_filed && (
+												<span className="badge badge-ghost badge-xs">
+													Already filed
 												</span>
 											)}
 										</div>
-										{state?.state === "running" && (
-											<span className="loading loading-spinner loading-xs mt-1" />
+										<span className="block truncate text-xs text-base-content/50">
+											{document.filename}
+										</span>
+										{state && (
+											<span
+												className={`mt-1 block text-xs ${state.state === "failed" ? "text-error" : state.state === "done" ? "text-success" : "text-base-content/60"}`}
+											>
+												{state.state === "running"
+													? "Drafting..."
+													: state.message}
+											</span>
 										)}
-									</li>
-								);
-							})}
-						</ul>
-					</section>
-				)}
-
-				<div className="flex flex-wrap items-center gap-3">
-					<button
-						className="btn btn-primary"
-						onClick={run}
-						disabled={
-							running ||
-							gated ||
-							!folder ||
-							selected.size === 0 ||
-							!templatesDir
-						}
-					>
-						{running
-							? "Drafting..."
-							: `Draft ${selected.size} document${selected.size === 1 ? "" : "s"}`}
-					</button>
-					{folder && (
-						<button className="btn btn-ghost btn-sm" onClick={revealDrafts}>
-							Open drafts folder
-						</button>
-					)}
-					{plan?.review_notes && (
-						<button className="btn btn-ghost btn-sm" onClick={openReviewNotes}>
-							Open review notes
-						</button>
-					)}
-				</div>
-
-				{outcomes && (
-					<section className="flex flex-col gap-2">
-						<SectionHeading>Results</SectionHeading>
-						<ul className="flex flex-col gap-1 text-sm">
-							{outcomes.map((outcome) => (
-								<li key={outcome.filename} className="flex items-start gap-2">
-									<span
-										className={
-											outcome.skipped
-												? "text-base-content/50"
-												: outcome.ok
-													? "text-success"
-													: "text-error"
-										}
-									>
-										{outcome.skipped ? "•" : outcome.ok ? "✓" : "✕"}
-									</span>
-									<span className="min-w-0 flex-1 whitespace-pre-wrap">
-										{outcome.ok
-											? outcome.message
-											: `${outcome.filename}\n${outcome.message}`}
-									</span>
+									</div>
+									{state?.state === "running" && (
+										<span className="loading loading-spinner loading-xs mt-1" />
+									)}
 								</li>
-							))}
-						</ul>
-					</section>
+							);
+						})}
+					</ul>
+				</section>
+			)}
+
+			<div className="flex flex-wrap items-center gap-3">
+				<button
+					className="btn btn-primary"
+					onClick={run}
+					disabled={
+						running || gated || !folder || selected.size === 0 || !templatesDir
+					}
+				>
+					{running
+						? "Drafting..."
+						: `Draft ${selected.size} document${selected.size === 1 ? "" : "s"}`}
+				</button>
+				{folder && (
+					<button className="btn btn-ghost btn-sm" onClick={revealDrafts}>
+						Open drafts folder
+					</button>
+				)}
+				{plan?.review_notes && (
+					<button className="btn btn-ghost btn-sm" onClick={openReviewNotes}>
+						Open review notes
+					</button>
 				)}
 			</div>
+
+			{outcomes && (
+				<section className="flex flex-col gap-2">
+					<SectionHeading>Results</SectionHeading>
+					<ul className="flex flex-col gap-1 text-sm">
+						{outcomes.map((outcome) => (
+							<li key={outcome.filename} className="flex items-start gap-2">
+								<span
+									className={
+										outcome.skipped
+											? "text-base-content/50"
+											: outcome.ok
+												? "text-success"
+												: "text-error"
+									}
+								>
+									{outcome.skipped ? "•" : outcome.ok ? "✓" : "✕"}
+								</span>
+								<span className="min-w-0 flex-1 whitespace-pre-wrap">
+									{outcome.ok
+										? outcome.message
+										: `${outcome.filename}\n${outcome.message}`}
+								</span>
+							</li>
+						))}
+					</ul>
+				</section>
+			)}
 		</div>
 	);
 }
