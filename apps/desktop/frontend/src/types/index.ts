@@ -69,6 +69,7 @@ export interface AppSettings {
 	attorney_name: string | null;
 	autosave: boolean | null;
 	client_library_dirs: string[];
+	dropbox_root: string | null;
 	agent_command: string | null;
 	agent_model: string | null;
 	agent_repo_dir: string | null;

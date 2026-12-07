@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -929,6 +930,28 @@ class DropboxSyncHelperTests(unittest.TestCase):
 			self.assertFalse(
 				dropbox_sync.is_inside_root(root.parent / "Old" / "Flanagan", root)
 			)
+
+	def test_no_root_means_no_folder_is_dropbox_backed(self) -> None:
+		self.assertFalse(dropbox_sync.is_inside_root("/client", None))
+
+	def test_the_environment_overrides_the_app_settings(self) -> None:
+		with patch.dict(os.environ, {"LILY_DROPBOX_ROOT": "/override"}):
+			self.assertEqual(Path("/override"), dropbox_sync.dropbox_root())
+
+	@unittest.skipUnless(sys.platform.startswith("linux"), "XDG settings path")
+	def test_the_app_settings_supply_the_root_when_the_environment_does_not(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			config = Path(temporary)
+			(config / "lily").mkdir()
+			(config / "lily" / "settings.json").write_text(
+				json.dumps({"dropbox_root": str(config / "Dropbox")}) + "\n",
+				encoding="utf-8",
+			)
+			with patch.dict(
+				os.environ,
+				{"LILY_DROPBOX_ROOT": "", "XDG_CONFIG_HOME": str(config)},
+			):
+				self.assertEqual(config / "Dropbox", dropbox_sync.dropbox_root())
 
 
 if __name__ == "__main__":

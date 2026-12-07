@@ -49,7 +49,7 @@ The app is a GUI over one client's lifecycle. The client folder holds the record
 - Each run writes `3 - Drafts/Review Notes.md` with every document it selected, the review copy's path, and the agent's summary and flags, including the rows that failed
 
 ### Dropbox-Backed Client Folders
-- A client folder inside the configured Dropbox root is changed only while Dropbox reports it up to date. `LILY_DROPBOX_ROOT` sets the root
+- A client folder inside the configured Dropbox root is changed only while Dropbox reports it up to date. The root is set in Settings, and the CLI reads the same setting, with `LILY_DROPBOX_ROOT` as an override; with neither set, no folder is Dropbox-backed
 - Lily runs `dropbox filestatus` on the client folder and releases it only when the answer parses as `up to date`. `syncing`, `uploading`, `downloading`, `connecting`, `paused`, an error, a missing CLI, a missing folder, a failed command, or unreadable output holds every action that writes into the folder, and the message names what Dropbox reported
 - Organizing is held when the proposal is applied, but the proposal itself is read-only and may still be viewed. Questionnaire conversion and rebuild, engagement reading, and drafting are held before they touch the folder
 - A folder outside the root is not Dropbox-backed: Lily makes no Dropbox call and behaves exactly as before

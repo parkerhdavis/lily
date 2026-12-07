@@ -423,7 +423,7 @@ pub fn plan_client_documents(
 	}
 	let preview = preview_pdf_questionnaire(questionnaire.to_string_lossy().to_string())?;
 	let lily = build_client_lily(&preview, QUESTIONNAIRE_PDF);
-	build_draft_plan(&folder, &lily, &SyncPolicy::from_env())
+	build_draft_plan(&folder, &lily, &SyncPolicy::from_settings())
 }
 
 fn drafts_directory(folder: &Path) -> Result<PathBuf, String> {
@@ -476,7 +476,7 @@ where
 		templates_dir,
 		documents,
 		settings,
-		&SyncPolicy::from_env(),
+		&SyncPolicy::from_settings(),
 		announce,
 	)
 }

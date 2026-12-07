@@ -25,6 +25,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 		attorney_name: null,
 		autosave: null,
 		client_library_dirs: [],
+		dropbox_root: null,
 		agent_command: null,
 		agent_model: null,
 		agent_repo_dir: null,

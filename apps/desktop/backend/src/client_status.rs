@@ -14,8 +14,16 @@ use crate::docx_agent::repository;
 /// Run one `scripts/lily client` command and return its JSON report.
 fn run_client_cli(arguments: &[&str], agent_repo_dir: Option<String>) -> Result<Value, String> {
     let repository = repository(agent_repo_dir)?;
-    let output = std::process::Command::new(repository.join("scripts/lily"))
-        .args(arguments)
+    let mut command = std::process::Command::new(repository.join("scripts/lily"));
+    command.args(arguments);
+    if let Some(root) = crate::settings::load_settings()
+        .ok()
+        .and_then(|settings| settings.dropbox_root)
+        .filter(|root| !root.trim().is_empty())
+    {
+        command.env("LILY_DROPBOX_ROOT", root);
+    }
+    let output = command
         .output()
         .map_err(|error| format!("Failed to start the client command: {}", error))?;
     let stdout = String::from_utf8_lossy(&output.stdout);

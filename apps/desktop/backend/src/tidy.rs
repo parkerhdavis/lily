@@ -392,7 +392,7 @@ pub fn apply_folder_tidy(
     working_dir: String,
     operations: Vec<TidyOperation>,
 ) -> Result<Vec<TidyResult>, String> {
-    apply_folder_tidy_with(working_dir, operations, &SyncPolicy::from_env())
+    apply_folder_tidy_with(working_dir, operations, &SyncPolicy::from_settings())
 }
 
 /// Perform the approved operations once the Dropbox gate releases the folder.

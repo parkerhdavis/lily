@@ -215,7 +215,7 @@ pub fn detect_client_engagement(
         agent_repo_dir,
         agent_model,
         api_key,
-        &SyncPolicy::from_env(),
+        &SyncPolicy::from_settings(),
     )
 }
 

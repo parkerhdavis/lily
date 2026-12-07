@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Decide whether a Dropbox-backed client folder may be changed.
 
-Lily keeps client folders under the firm's Dropbox, where the local files can
+Lily can keep client folders under a Dropbox root, where the local files can
 be behind the cloud copy. This module is the one place that decides whether a
 folder is settled: a folder inside the configured Dropbox root is changed only
 while ``dropbox filestatus`` reports it ``up to date``. Every other answer —
@@ -23,13 +23,12 @@ single-folder answer and reads from the same code.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
-DEFAULT_DROPBOX_ROOT = Path(
-	"/home/parker/Carelaw/carelaw-dropbox/Team Care Law Dropbox/CLC and EAB DATA/JDR/Estate Planning Files"
-)
 DEFAULT_DROPBOX_CLI = "dropbox"
 FILESTATUS_TIMEOUT = 60
 UP_TO_DATE = "up to date"
@@ -52,10 +51,38 @@ RELEASE_RULE = (
 )
 
 
-def dropbox_root() -> Path:
-	"""The configured Dropbox root, or the firm's own."""
+def settings_path() -> Path | None:
+	"""The app's settings file, in the location the desktop app uses."""
+	if os.name == "nt":
+		base = os.environ.get("APPDATA", "").strip()
+		return Path(base) / "lily" / "settings.json" if base else None
+	if sys.platform == "darwin":
+		return Path.home() / "Library" / "Application Support" / "lily" / "settings.json"
+	base = os.environ.get("XDG_CONFIG_HOME", "").strip()
+	return Path(base or Path.home() / ".config") / "lily" / "settings.json"
+
+
+def _settings_root() -> Path | None:
+	"""The Dropbox root stored by the app, or ``None`` when it is unset."""
+	path = settings_path()
+	if path is None or not path.is_file():
+		return None
+	try:
+		settings = json.loads(path.read_text(encoding="utf-8"))
+	except (OSError, ValueError):
+		return None
+	root = settings.get("dropbox_root") if isinstance(settings, dict) else None
+	if isinstance(root, str) and root.strip():
+		return Path(root).expanduser()
+	return None
+
+
+def dropbox_root() -> Path | None:
+	"""The configured root, from the environment or the app settings."""
 	override = os.environ.get("LILY_DROPBOX_ROOT", "").strip()
-	return Path(override).expanduser() if override else DEFAULT_DROPBOX_ROOT
+	if override:
+		return Path(override).expanduser()
+	return _settings_root()
 
 
 def dropbox_cli() -> str:
@@ -68,8 +95,13 @@ def _resolved(path: str | Path) -> Path:
 	return Path(path).expanduser().resolve()
 
 
-def is_inside_root(folder: str | Path, root: str | Path) -> bool:
-	"""Whether a folder sits at or below a root, resolving symlinks."""
+def is_inside_root(folder: str | Path, root: str | Path | None) -> bool:
+	"""Whether a folder sits at or below a root, resolving symlinks.
+
+	No root means no folder is Dropbox-backed.
+	"""
+	if root is None or not str(root).strip():
+		return False
 	folder_path = _resolved(folder)
 	root_path = _resolved(root)
 	return folder_path == root_path or root_path in folder_path.parents
@@ -247,14 +279,19 @@ def check_many(
 	"""Whether each folder may be changed, in one `filestatus` call.
 
 	Returns one reading per folder, keyed by the folder as given (expanded). A
-	folder outside the root is never sent to the CLI and reads as
-	``applies: False``. Every folder inside the root that exists is checked in
+	folder outside the root, or every folder when no root is configured, is
+	never sent to the CLI and reads as ``applies: False``. Every folder inside
+	the root that exists is checked in
 	a single command, and a command that fails holds all of them with the same
 	actionable message. A folder whose own line is missing, unreadable,
 	unexpected, or printed twice is held too, so one broken Dropbox cannot
 	leave a folder looking settled or hand it another folder's answer.
 	"""
-	root_path = Path(root).expanduser() if root is not None else dropbox_root()
+	root_path = (
+		Path(root).expanduser()
+		if root is not None and str(root).strip()
+		else dropbox_root()
+	)
 	readings: dict[str, dict] = {}
 	pending: list[Path] = []
 	for value in folders:

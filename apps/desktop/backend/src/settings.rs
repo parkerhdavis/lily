@@ -33,6 +33,9 @@ pub struct AppSettings {
     /// Directories containing client folders (like templates_dir but for clients).
     #[serde(default)]
     pub client_library_dirs: Vec<String>,
+    /// Root whose client folders wait for Dropbox to report them up to date.
+    #[serde(default)]
+    pub dropbox_root: Option<String>,
     /// Command that starts the external drafting agent (default: opencode).
     #[serde(default)]
     pub agent_command: Option<String>,

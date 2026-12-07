@@ -49,6 +49,17 @@ export default function AppSettings() {
 		save({ client_library_dirs: dirs });
 	};
 
+	const pickDropboxRoot = async () => {
+		const selected = await open({
+			directory: true,
+			title: "Select Dropbox Root",
+			defaultPath: settings.dropbox_root ?? undefined,
+		});
+		if (selected) {
+			save({ dropbox_root: selected });
+		}
+	};
+
 	return (
 		<div className="flex flex-col h-full">
 			<PageHeader title="Settings" onBack={goToLibrary} backLabel="Clients" />
@@ -243,6 +254,36 @@ export default function AppSettings() {
 							>
 								Add Template Library Path
 							</button>
+							<div className="border-t border-base-300 my-3" />
+							<div>
+								<p className="text-sm font-medium mb-1">Dropbox Root</p>
+								<p className="text-xs text-base-content/40 font-mono break-all">
+									{settings.dropbox_root ?? "No Dropbox root configured"}
+								</p>
+								<p className="text-xs text-base-content/40 mt-1">
+									Client folders inside this root wait for Dropbox to report
+									them up to date before Lily changes them. With no root set,
+									Lily makes no Dropbox check.
+								</p>
+								<div className="flex gap-2 mt-2">
+									<button
+										type="button"
+										className="btn btn-outline btn-sm"
+										onClick={pickDropboxRoot}
+									>
+										Choose Dropbox Root
+									</button>
+									{settings.dropbox_root && (
+										<button
+											type="button"
+											className="btn btn-ghost btn-sm"
+											onClick={() => save({ dropbox_root: null })}
+										>
+											Clear
+										</button>
+									)}
+								</div>
+							</div>
 						</div>
 					</section>
 

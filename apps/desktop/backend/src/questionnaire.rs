@@ -140,7 +140,7 @@ pub fn convert_client_questionnaire(
         agent_repo_dir,
         agent_model,
         api_key,
-        &SyncPolicy::from_env(),
+        &SyncPolicy::from_settings(),
     )
 }
 
@@ -158,7 +158,7 @@ pub fn rebuild_client_questionnaire(
         agent_repo_dir,
         None,
         None,
-        &SyncPolicy::from_env(),
+        &SyncPolicy::from_settings(),
     )
 }
 

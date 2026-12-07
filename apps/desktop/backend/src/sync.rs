@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Decide whether a Dropbox-backed client folder may be changed.
 //!
-//! Lily keeps client folders under the firm's Dropbox, where the local files
+//! Lily can keep client folders under a Dropbox root, where the local files
 //! can be behind the cloud copy. This module is the one place that decides
 //! whether a folder is settled: a folder inside the configured Dropbox root is
 //! changed only while `dropbox filestatus` reports it `up to date`. Every other
@@ -17,10 +17,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-
-/// The root whose client folders are changed only once Dropbox has settled.
-pub const DEFAULT_DROPBOX_ROOT: &str =
-    "/home/parker/Carelaw/carelaw-dropbox/Team Care Law Dropbox/CLC and EAB DATA/JDR/Estate Planning Files";
 
 /// The only `filestatus` answer that releases a folder.
 const UP_TO_DATE: &str = "up to date";
@@ -47,7 +43,7 @@ const RELEASE_RULE: &str =
 /// The root and CLI a check uses, resolved once for a command.
 #[derive(Debug, Clone)]
 pub struct SyncPolicy {
-    root: PathBuf,
+    root: Option<PathBuf>,
     cli: OsString,
     #[cfg(test)]
     stub: Option<SyncCheck>,
@@ -59,7 +55,7 @@ impl SyncPolicy {
     #[cfg(test)]
     pub fn new(root: impl Into<PathBuf>, cli: impl Into<OsString>) -> Self {
         Self {
-            root: root.into(),
+            root: Some(root.into()),
             cli: cli.into(),
             stub: None,
         }
@@ -70,7 +66,7 @@ impl SyncPolicy {
     #[cfg(test)]
     pub fn stubbed(root: impl Into<PathBuf>, check: SyncCheck) -> Self {
         Self {
-            root: root.into(),
+            root: Some(root.into()),
             cli: OsString::from("stub-dropbox"),
             stub: Some(check),
         }
@@ -91,13 +87,19 @@ impl SyncPolicy {
         Self::stubbed(root, SyncCheck::ready("up to date".to_string()))
     }
 
-    /// The configured policy: `LILY_DROPBOX_ROOT` and `LILY_DROPBOX_CLI`, or
-    /// the firm's root and the `dropbox` command.
-    pub fn from_env() -> Self {
+    /// The configured policy: the root from the app settings, with
+    /// `LILY_DROPBOX_ROOT` and `LILY_DROPBOX_CLI` as overrides, or no root.
+    pub fn from_settings() -> Self {
         let root = env::var_os("LILY_DROPBOX_ROOT")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DROPBOX_ROOT));
+            .or_else(|| {
+                crate::settings::load_settings()
+                    .ok()
+                    .and_then(|settings| settings.dropbox_root)
+                    .filter(|root| !root.trim().is_empty())
+                    .map(PathBuf::from)
+            });
         let cli = env::var_os("LILY_DROPBOX_CLI")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| OsString::from("dropbox"));
@@ -111,7 +113,9 @@ impl SyncPolicy {
 
     /// Whether this folder sits inside the root the policy guards.
     pub fn applies_to(&self, folder: &Path) -> bool {
-        is_within(&self.root, folder)
+        self.root
+            .as_deref()
+            .is_some_and(|root| is_within(root, folder))
     }
 
     /// The gate's decision for one folder. A folder outside the root is ready
@@ -458,6 +462,20 @@ mod tests {
         assert!(check.message.is_empty());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn a_policy_without_a_root_never_checks_dropbox() {
+        let policy = SyncPolicy {
+            root: None,
+            cli: OsString::from("missing-dropbox"),
+            stub: None,
+        };
+        let check = policy.check(Path::new("/dropbox/Flanagan"));
+        assert!(!check.applies);
+        assert!(check.ready);
+        assert!(check.status.is_none());
+        assert!(check.message.is_empty());
     }
 
     #[test]
