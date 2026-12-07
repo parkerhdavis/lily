@@ -7,13 +7,18 @@ the folder in its lifecycle shape, validates the attorney's questionnaire
 answers, reads the engagement stage, and plans the documents the record calls
 for. It never drafts. ``draft`` repeats that preparation and then, only after a
 fresh Dropbox and readiness check, drafts each ready document that is not
-already filed under ``3 - Drafts``.
+already filed under its stage.
+
+The preparation stage drafts only the unsigned engagement letter, into
+``1 - Preparation``. Every other document is a review copy in ``3 - Drafts``.
+Pass ``stage="preparation"`` to stop before the engagement stage, because the
+letter is prepared before the clients sign it.
 
 Every step reads and writes files in the client folder, so running either
 command twice is safe: a rebuild never rewrites the answers, an unchanged
-engagement reading skips the model, and a review copy already in ``3 - Drafts``
-is never drafted again. A folder inside the firm's Dropbox is changed only
-while ``dropbox filestatus`` reports it ``up to date``; see ``dropbox_sync``.
+engagement reading skips the model, and a review copy already in its stage is
+never drafted again. A folder inside the firm's Dropbox is changed only while
+``dropbox filestatus`` reports it ``up to date``; see ``dropbox_sync``.
 
 The result is one structured object whose ``status`` is ``drafted``,
 ``ready_to_draft``, ``complete``, ``needs_review``, or ``failed``, so a
@@ -30,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -45,12 +51,14 @@ from lily_cli import import_questionnaire_record
 
 STAGE_DIRS = client_lifecycle.STAGE_DIRS
 LEGACY_STAGES = client_lifecycle.LEGACY_STAGES
+PREPARATION_DIR = client_lifecycle.PREPARATION_DIR
 DRAFTS_DIR = client_lifecycle.DRAFTS_DIR
-QUESTIONNAIRE_DIR = client_lifecycle.QUESTIONNAIRE_DIR
 ANSWERS_FILE = questionnaire_agent.ANSWERS_FILE
 REVIEW_SUFFIX = " (review)"
 REVIEW_NOTES = "Review Notes.md"
+PREPARATION_NOTES = "Preparation Notes.md"
 SIGNING_DATE_GUIDANCE = "Signing Date.md"
+LETTER_DATE_GUIDANCE = "Letter Date.md"
 RECORD_FILE = "client-record.lily"
 DEFAULT_TIMEOUT = 1800
 DRAFT_TIMEOUT_MARGIN = 300
@@ -105,13 +113,13 @@ def ensure_stage_dirs(client: Path) -> None:
 
 
 def migrate_questionnaire_files(client: Path) -> str | None:
-	"""Move the questionnaire working files into their lifecycle step.
+	"""Move the questionnaire working files into the preparation step.
 
 	A folder from before the lifecycle folders kept these at the client root.
 	The move is done only while the step folder has no file of that name, so a
 	folder holding both is a conflict the attorney settles by hand.
 	"""
-	folder = client / QUESTIONNAIRE_DIR
+	folder = client / PREPARATION_DIR
 	moves = [
 		(client / name, folder / name)
 		for name in client_lifecycle.QUESTIONNAIRE_FILES
@@ -122,7 +130,7 @@ def migrate_questionnaire_files(client: Path) -> str | None:
 	for source, destination in moves:
 		if destination.exists():
 			return (
-				f"Both {source.name} at the client root and in {QUESTIONNAIRE_DIR} exist in "
+				f"Both {source.name} at the client root and in {PREPARATION_DIR} exist in "
 				f"{client}. Merge them by hand, then run advance again; Lily does not "
 				"guess which copy is current."
 			)
@@ -198,7 +206,7 @@ def _read_flags(job: Path) -> list[dict]:
 	return [item for item in value if isinstance(item, dict)]
 
 
-def _planned_row(drafts: Path, requirement: dict) -> dict | None:
+def _planned_row(folder: Path, requirement: dict, stage: str) -> dict | None:
 	"""One requirement's plan row, before any drafting."""
 	if not isinstance(requirement, dict):
 		return None
@@ -206,11 +214,12 @@ def _planned_row(drafts: Path, requirement: dict) -> dict | None:
 	if not template_rel_path:
 		return None
 	filename = proposed_filename(requirement)
-	destination = drafts / review_filename(filename)
+	destination = folder / (filename if stage == client_lifecycle.PREPARATION_STAGE else review_filename(filename))
 	row = {
 		"id": requirement.get("id"),
 		"filename": filename,
 		"template": template_rel_path,
+		"stage": stage,
 		"status": "ready",
 		"ok": True,
 		"skipped": False,
@@ -241,15 +250,33 @@ def _planned_row(drafts: Path, requirement: dict) -> dict | None:
 	return row
 
 
-def plan_requirements(client: Path, requirements: list) -> list[dict]:
-	"""The document plan: what is filed, what is ready, and what is held."""
-	drafts = client / DRAFTS_DIR
+def plan_requirements(
+	client: Path,
+	requirements: list,
+	stage: str = client_lifecycle.DRAFTS_STAGE,
+) -> list[dict]:
+	"""The document plan for one stage: filed, ready, and held documents."""
+	folder = client_lifecycle.stage_dir(client, stage)
 	rows = []
 	for requirement in requirements:
-		row = _planned_row(drafts, requirement)
+		if client_lifecycle.requirement_stage(requirement) != stage:
+			continue
+		row = _planned_row(folder, requirement, stage)
 		if row is not None:
 			rows.append(row)
 	return rows
+
+
+def letter_date_guidance(iso: str) -> str:
+	"""The guidance file that dates the engagement letter on the day it is sent."""
+	if not engagement_agent.is_iso_date(iso):
+		return ""
+	return (
+		"# Letter Date\n\n"
+		f"- ISO: {iso}\n"
+		f"- Written: {engagement_agent.written_date(iso)}\n\n"
+		"Use this date as the date the engagement letter is sent.\n"
+	)
 
 
 def draft_requirements(
@@ -260,24 +287,40 @@ def draft_requirements(
 	model: str,
 	timeout: int,
 	run_root: Path,
+	stage: str = client_lifecycle.DRAFTS_STAGE,
 ) -> list[dict]:
-	"""Draft each ready requirement that has no review copy yet, one at a time.
+	"""Draft each ready requirement that has no filed copy yet, one at a time.
 
-	A document that fails is recorded and the run continues, so one bad template
-	does not hide the documents behind it.
+	A preparation document is filed clean, because it is the unsigned letter
+	that goes to the client. A review document is filed as the tracked-changes
+	copy the attorney reads. A document that fails is recorded and the run
+	continues, so one bad template does not hide the documents behind it.
 	"""
-	drafts = client / DRAFTS_DIR
-	drafts.mkdir(parents=True, exist_ok=True)
-	guidance_path = run_root / SIGNING_DATE_GUIDANCE
-	guidance_path.write_text(signing_date_guidance(signing_date), encoding="utf-8")
-	rows = plan_requirements(client, requirements)
+	folder = client_lifecycle.stage_dir(client, stage)
+	folder.mkdir(parents=True, exist_ok=True)
+	if stage == client_lifecycle.PREPARATION_STAGE:
+		guidance_path = run_root / LETTER_DATE_GUIDANCE
+		guidance_path.write_text(
+			letter_date_guidance(datetime.now(timezone.utc).date().isoformat()),
+			encoding="utf-8",
+		)
+		bundle_file = "candidate.docx"
+	else:
+		guidance_path = run_root / SIGNING_DATE_GUIDANCE
+		guidance_path.write_text(signing_date_guidance(signing_date), encoding="utf-8")
+		bundle_file = "review-copy.docx"
+	rows = plan_requirements(client, requirements, stage)
 	position = 0
 	for row in rows:
 		if row["status"] != "ready":
 			continue
 		template_rel_path = row["template"]
 		filename = row["filename"]
-		destination = drafts / review_filename(filename)
+		destination = folder / (
+			filename
+			if stage == client_lifecycle.PREPARATION_STAGE
+			else review_filename(filename)
+		)
 		base = templates / template_rel_path
 		if not base.is_file():
 			row.update(status="failed", ok=False, skipped=False, message=f"Template not found: {base}")
@@ -325,23 +368,23 @@ def draft_requirements(
 				message=detail or f"The drafting workflow exited {completed.returncode}",
 			)
 			continue
-		review_copy = job / "review-copy.docx"
-		if not review_copy.is_file():
+		filed_copy = job / bundle_file
+		if not filed_copy.is_file():
 			row.update(
 				status="failed",
 				ok=False,
 				skipped=False,
-				message=f"The drafting workflow produced no review copy: {review_copy}",
+				message=f"The drafting workflow produced no {bundle_file}: {filed_copy}",
 			)
 			continue
 		try:
-			shutil.copyfile(review_copy, destination)
+			shutil.copyfile(filed_copy, destination)
 		except OSError as error:
 			row.update(
 				status="failed",
 				ok=False,
 				skipped=False,
-				message=f"The review copy could not be filed: {error}",
+				message=f"The drafted document could not be filed: {error}",
 			)
 			continue
 		row.update(
@@ -366,7 +409,12 @@ def _flag_counts(flags: list[dict]) -> list[int]:
 	return counts
 
 
-def write_review_notes(client: Path, signing_date: str, rows: list[dict]) -> Path | None:
+def write_review_notes(
+	client: Path,
+	signing_date: str,
+	rows: list[dict],
+	stage: str = client_lifecycle.DRAFTS_STAGE,
+) -> Path | None:
 	"""Write the run's own notes, covering every document it actually touched."""
 	run_rows = [row for row in rows if row["status"] in {"drafted", "failed"}]
 	if not run_rows:
@@ -374,15 +422,24 @@ def write_review_notes(client: Path, signing_date: str, rows: list[dict]) -> Pat
 	drafted = sum(1 for row in run_rows if row["status"] == "drafted")
 	failed = sum(1 for row in run_rows if row["status"] == "failed")
 	written = engagement_agent.written_date(signing_date) if signing_date else ""
-	lines = [
-		"# Review Notes",
-		"",
-		f"- Client folder: {client}",
-		(
+	preparation = stage == client_lifecycle.PREPARATION_STAGE
+	if preparation:
+		date_line = (
+			f"- Letter date: {written} ({signing_date})"
+			if signing_date and written != signing_date
+			else f"- Letter date: {signing_date or 'Not recorded'}"
+		)
+	else:
+		date_line = (
 			f"- Signing date: {written} ({signing_date})"
 			if signing_date and written != signing_date
 			else f"- Signing date: {signing_date or 'Not recorded'}"
-		),
+		)
+	lines = [
+		"# Preparation Notes" if preparation else "# Review Notes",
+		"",
+		f"- Client folder: {client}",
+		date_line,
 		f"- This run: {drafted} drafted, {failed} failed",
 		"",
 	]
@@ -391,7 +448,9 @@ def write_review_notes(client: Path, signing_date: str, rows: list[dict]) -> Pat
 		lines.append("")
 		lines.append(f"- Status: {'Drafted' if row['status'] == 'drafted' else 'Failed'}")
 		if row["review_copy"]:
-			lines.append(f"- Review copy: {row['review_copy']}")
+			lines.append(
+				("- Filed: " if preparation else "- Review copy: ") + row["review_copy"]
+			)
 		lines.append(f"- Template: {row['template']}")
 		if row["job"]:
 			lines.append(f"- Job bundle: {row['job']}")
@@ -416,7 +475,9 @@ def write_review_notes(client: Path, signing_date: str, rows: list[dict]) -> Pat
 			lines.append("")
 			lines.append(row["message"])
 		lines.append("")
-	path = client / DRAFTS_DIR / REVIEW_NOTES
+	path = client_lifecycle.stage_dir(client, stage) / (
+		PREPARATION_NOTES if preparation else REVIEW_NOTES
+	)
 	path.parent.mkdir(parents=True, exist_ok=True)
 	path.write_text("\n".join(lines), encoding="utf-8")
 	return path
@@ -483,7 +544,7 @@ def _engagement_reasons(engagement: dict) -> list[str]:
 
 
 def _pending_reviews(client: Path) -> list[str]:
-	answers_path = client / QUESTIONNAIRE_DIR / ANSWERS_FILE
+	answers_path = client / PREPARATION_DIR / ANSWERS_FILE
 	if not answers_path.is_file():
 		return []
 	try:
@@ -499,11 +560,12 @@ def _planned_outcome(
 	templates: Path,
 	rows: list[dict],
 	questionnaire: dict,
-	engagement: dict,
+	engagement: dict | None,
 	signing_date: str,
 	record_path: Path,
 	run_dir: Path,
 	base: dict,
+	stage: str = client_lifecycle.DRAFTS_STAGE,
 ) -> dict:
 	"""Report a prepared folder without drafting anything."""
 	ready = [row for row in rows if row["status"] == "ready"]
@@ -513,9 +575,10 @@ def _planned_outcome(
 		message = f"{len(ready)} document(s) are ready to draft"
 		if filed:
 			message += f"; {len(filed)} already filed"
+		flag = "" if stage == client_lifecycle.DRAFTS_STAGE else " --stage preparation"
 		message += (
 			f'. Run `scripts/lily client draft --client-dir "{client}" '
-			f'--templates-dir "{templates}"` to draft them.'
+			f'--templates-dir "{templates}"{flag}` to draft them.'
 		)
 		return _outcome(
 			"ready_to_draft",
@@ -545,15 +608,23 @@ def _planned_outcome(
 			run_dir=run_dir,
 			**base,
 		)
-	return _outcome(
-		"complete",
-		"complete",
-		(
+	if stage == client_lifecycle.PREPARATION_STAGE:
+		message = (
+			f"The engagement letter is already filed in {client_lifecycle.PREPARATION_DIR}."
+			if filed
+			else "The questionnaire calls for no engagement letter."
+		)
+	else:
+		message = (
 			"Every document the questionnaire calls for already has a review copy in "
 			f"{DRAFTS_DIR}."
 			if filed
 			else "The questionnaire calls for no documents to draft."
-		),
+		)
+	return _outcome(
+		"complete",
+		"complete",
+		message,
 		questionnaire=questionnaire,
 		engagement=engagement,
 		signing_date=signing_date,
@@ -564,230 +635,92 @@ def _planned_outcome(
 	)
 
 
-def _advance(
-	client_dir: Path | str,
-	templates_dir: Path | str,
-	*,
-	start_drafting: bool,
-	agent_model: str | None = None,
-	timeout: int = DEFAULT_TIMEOUT,
-	run_root: Path | str | None = None,
-	converter=None,
-	sync_root: Path | str | None = None,
-	sync_cli: str | None = None,
-) -> dict:
-	"""Prepare the folder, then draft only when the caller asked for it.
-
-	The Dropbox check comes before anything writes into the folder, including
-	the stage folders. When drafting, it is made again after preparation, so a
-	long questionnaire or engagement reading cannot release a folder Dropbox
-	has since fallen behind on.
-	"""
-	client = _resolved(client_dir)
-	templates = _resolved(templates_dir)
-	model = (
-		agent_model
-		or os.environ.get("LILY_AGENT_MODEL")
-		or ollama_agent.DEFAULT_MODEL
-	)
-	base = {"client": client, "templates": templates}
-	if not client.is_dir():
-		return _outcome("failed", "folder", f"Client folder not found: {client}", **base)
-	sync = dropbox_sync.check(client, root=sync_root, cli=sync_cli)
-	if not sync["ready"]:
-		return _outcome("needs_review", "sync", sync["message"], **base)
-	run_dir = _run_directory(run_root)
-
-	# 1. Every lifecycle folder exists, and an old folder is migrated in place.
-	try:
-		conflict = migrate_stages(client)
-	except OSError as error:
-		return _outcome(
-			"failed",
-			"stages",
-			f"The stage folders could not be migrated: {error}",
-			run_dir=run_dir,
-			**base,
-		)
-	if conflict:
-		return _outcome("needs_review", "stages", conflict, run_dir=run_dir, **base)
-	try:
-		ensure_stage_dirs(client)
-		conflict = migrate_questionnaire_files(client)
-	except OSError as error:
-		return _outcome(
-			"failed",
-			"stages",
-			f"The stage folders could not be created: {error}",
-			run_dir=run_dir,
-			**base,
-		)
-	if conflict:
-		return _outcome("needs_review", "stages", conflict, run_dir=run_dir, **base)
-
-	# 2. The questionnaire is rebuilt from the attorney's answers, or converted
-	# from the old form. Its structured result travels in the outcome.
-	answers_path = client / QUESTIONNAIRE_DIR / ANSWERS_FILE
-	questionnaire_run = run_dir / "questionnaire"
-	try:
-		if answers_path.is_file():
-			questionnaire = questionnaire_agent.rebuild(
-				client,
-				templates,
-				run_root=questionnaire_run,
-				converter=converter,
-			)
-		else:
-			questionnaire = questionnaire_agent.convert(
-				client,
-				templates,
-				agent_model=model,
-				timeout=timeout,
-				run_root=questionnaire_run,
-				converter=converter,
-			)
-	except (questionnaire_agent.QuestionnaireError, OSError) as error:
-		return _outcome(
-			"failed",
-			"questionnaire",
-			f"The questionnaire workflow failed: {error}",
-			run_dir=run_dir,
-			**base,
-		)
-	if not questionnaire.get("ok"):
-		status = "needs_review" if questionnaire.get("status") == "needs_review" else "failed"
-		return _outcome(
-			status,
-			"questionnaire",
-			str(questionnaire.get("message") or "The questionnaire did not validate."),
-			questionnaire=questionnaire,
-			run_dir=run_dir,
-			**base,
-		)
-	reviews = _pending_reviews(client)
-	if reviews:
-		return _outcome(
-			"needs_review",
-			"questionnaire-review",
-			(
-				f"The questionnaire answers still have {len(reviews)} unresolved review "
-				f"item{'s' if len(reviews) != 1 else ''}: " + "; ".join(reviews)
-			),
-			questionnaire=questionnaire,
-			run_dir=run_dir,
-			**base,
-		)
-
-	# 3. The engagement stage is read, or an unchanged reading is preserved.
-	try:
-		engagement = engagement_agent.run_engagement_agent(client, model, timeout)
-	except (ValueError, OSError) as error:
-		return _outcome(
-			"needs_review",
-			"engagement",
-			str(error),
-			questionnaire=questionnaire,
-			run_dir=run_dir,
-			**base,
-		)
-	if not engagement.get("ready"):
-		reasons = _engagement_reasons(engagement)
-		message = "Drafting is held at the file gate: the engagement record is not ready."
-		if reasons:
-			message += " " + " ".join(reasons)
-		return _outcome(
-			"needs_review",
-			"engagement",
-			message,
-			questionnaire=questionnaire,
-			engagement=engagement,
-			run_dir=run_dir,
-			**base,
-		)
-	signing_date = str(engagement.get("signing_date") or "")
-
-	# 4. The same readiness conditions are re-checked now that the record has
-	# been written, then the questionnaire supplies the document list.
-	gate = []
-	problem = questionnaire_agent.validation_receipt_problem(client)
-	if problem:
-		gate.append(problem)
-	reviews = _pending_reviews(client)
-	if reviews:
-		gate.append(
-			f"Questionnaire answers still have {len(reviews)} unresolved review item"
-			f"{'s' if len(reviews) != 1 else ''}: " + "; ".join(reviews)
-		)
-	if gate:
-		return _outcome(
-			"needs_review",
-			"readiness",
-			"Drafting is held at the file gate.\n" + "\n".join(gate),
-			questionnaire=questionnaire,
-			engagement=engagement,
-			signing_date=signing_date,
-			run_dir=run_dir,
-			**base,
-		)
+def _import_record(
+	client: Path,
+	run_dir: Path,
+	questionnaire: dict,
+	engagement: dict | None,
+	signing_date: str,
+	base: dict,
+) -> tuple[dict | None, Path | None, list]:
+	"""Import the questionnaire record, or describe why it could not be read."""
 	record_problem = io.StringIO()
 	try:
 		with contextlib.redirect_stderr(record_problem):
 			record_path = import_questionnaire_record(client, run_dir / "record")
 	except SystemExit as error:
 		detail = _error_detail(record_problem.getvalue()) or f"exit {error.code}"
-		return _outcome(
-			"failed",
-			"record",
-			f"The questionnaire record could not be imported: {detail}",
-			questionnaire=questionnaire,
-			engagement=engagement,
-			signing_date=signing_date,
-			run_dir=run_dir,
-			**base,
+		return (
+			_outcome(
+				"failed",
+				"record",
+				f"The questionnaire record could not be imported: {detail}",
+				questionnaire=questionnaire,
+				engagement=engagement,
+				signing_date=signing_date,
+				run_dir=run_dir,
+				**base,
+			),
+			None,
+			[],
 		)
 	except OSError as error:
-		return _outcome(
-			"failed",
-			"record",
-			f"The questionnaire record could not be imported: {error}",
-			questionnaire=questionnaire,
-			engagement=engagement,
-			signing_date=signing_date,
-			run_dir=run_dir,
-			**base,
+		return (
+			_outcome(
+				"failed",
+				"record",
+				f"The questionnaire record could not be imported: {error}",
+				questionnaire=questionnaire,
+				engagement=engagement,
+				signing_date=signing_date,
+				run_dir=run_dir,
+				**base,
+			),
+			None,
+			[],
 		)
 	try:
 		record = json.loads(record_path.read_text(encoding="utf-8-sig"))
 	except (OSError, json.JSONDecodeError) as error:
-		return _outcome(
-			"failed",
-			"record",
-			f"The imported questionnaire record is not readable: {error}",
-			questionnaire=questionnaire,
-			engagement=engagement,
-			signing_date=signing_date,
-			run_dir=run_dir,
-			**base,
+		return (
+			_outcome(
+				"failed",
+				"record",
+				f"The imported questionnaire record is not readable: {error}",
+				questionnaire=questionnaire,
+				engagement=engagement,
+				signing_date=signing_date,
+				run_dir=run_dir,
+				**base,
+			),
+			None,
+			[],
 		)
 	requirements = record.get("required_documents") if isinstance(record, dict) else None
 	if not isinstance(requirements, list):
 		requirements = []
+	return None, record_path, requirements
 
-	# 5. Preparation is complete. `advance` reports what is waiting; `draft`
-	# re-checks Dropbox and drafts the ready documents.
-	if not start_drafting:
-		return _planned_outcome(
-			client,
-			templates,
-			plan_requirements(client, requirements),
-			questionnaire,
-			engagement,
-			signing_date,
-			record_path,
-			run_dir,
-			base,
-		)
+
+def _draft_stage(
+	client: Path,
+	templates: Path,
+	requirements: list,
+	questionnaire: dict,
+	engagement: dict | None,
+	signing_date: str,
+	record_path: Path,
+	run_dir: Path,
+	base: dict,
+	model: str,
+	timeout: int,
+	sync_root: Path | str | None,
+	sync_cli: str | None,
+	stage: str,
+) -> dict:
+	"""Re-check Dropbox, draft one stage's documents, and report the run."""
 	sync = dropbox_sync.check(client, root=sync_root, cli=sync_cli)
+	rows = plan_requirements(client, requirements, stage)
 	if not sync["ready"]:
 		return _outcome(
 			"needs_review",
@@ -796,15 +729,27 @@ def _advance(
 			questionnaire=questionnaire,
 			engagement=engagement,
 			signing_date=signing_date,
-			documents=plan_requirements(client, requirements),
+			documents=rows,
 			record=record_path,
 			run_dir=run_dir,
 			**base,
 		)
 	rows = draft_requirements(
-		client, templates, requirements, signing_date, model, timeout, run_dir
+		client,
+		templates,
+		requirements,
+		signing_date,
+		model,
+		timeout,
+		run_dir,
+		stage=stage,
 	)
-	notes = write_review_notes(client, signing_date, rows)
+	note_date = (
+		datetime.now(timezone.utc).date().isoformat()
+		if stage == client_lifecycle.PREPARATION_STAGE
+		else signing_date
+	)
+	notes = write_review_notes(client, note_date, rows, stage=stage)
 	drafted = [row for row in rows if row["status"] == "drafted"]
 	failed = [row for row in rows if row["status"] == "failed"]
 	filed = [row for row in rows if row["status"] == "filed"]
@@ -861,15 +806,23 @@ def _advance(
 			run_dir=run_dir,
 			**base,
 		)
-	return _outcome(
-		"complete",
-		"complete",
-		(
+	if stage == client_lifecycle.PREPARATION_STAGE:
+		message = (
+			f"The engagement letter is already filed in {client_lifecycle.PREPARATION_DIR}."
+			if filed
+			else "The questionnaire calls for no engagement letter."
+		)
+	else:
+		message = (
 			"Every document the questionnaire calls for already has a review copy in "
 			f"{DRAFTS_DIR}."
 			if filed
 			else "The questionnaire calls for no documents to draft."
-		),
+		)
+	return _outcome(
+		"complete",
+		"complete",
+		message,
 		questionnaire=questionnaire,
 		engagement=engagement,
 		signing_date=signing_date,
@@ -878,6 +831,255 @@ def _advance(
 		record=record_path,
 		run_dir=run_dir,
 		**base,
+	)
+
+
+def _advance(
+	client_dir: Path | str,
+	templates_dir: Path | str,
+	*,
+	start_drafting: bool,
+	agent_model: str | None = None,
+	timeout: int = DEFAULT_TIMEOUT,
+	run_root: Path | str | None = None,
+	converter=None,
+	sync_root: Path | str | None = None,
+	sync_cli: str | None = None,
+	stage: str = client_lifecycle.DRAFTS_STAGE,
+) -> dict:
+	"""Prepare the folder, then draft only when the caller asked for it.
+
+	The Dropbox check comes before anything writes into the folder, including
+	the stage folders. When drafting, it is made again after preparation, so a
+	long questionnaire or engagement reading cannot release a folder Dropbox
+	has since fallen behind on.
+	"""
+	client = _resolved(client_dir)
+	templates = _resolved(templates_dir)
+	model = (
+		agent_model
+		or os.environ.get("LILY_AGENT_MODEL")
+		or ollama_agent.DEFAULT_MODEL
+	)
+	base = {"client": client, "templates": templates}
+	if stage not in client_lifecycle.DOCUMENT_STAGES:
+		return _outcome(
+			"failed",
+			"stage",
+			f"Unknown document stage: {stage}. Use preparation or drafts.",
+			**base,
+		)
+	if not client.is_dir():
+		return _outcome("failed", "folder", f"Client folder not found: {client}", **base)
+	sync = dropbox_sync.check(client, root=sync_root, cli=sync_cli)
+	if not sync["ready"]:
+		return _outcome("needs_review", "sync", sync["message"], **base)
+	run_dir = _run_directory(run_root)
+
+	# 1. Every lifecycle folder exists, and an old folder is migrated in place.
+	try:
+		conflict = migrate_stages(client)
+	except OSError as error:
+		return _outcome(
+			"failed",
+			"stages",
+			f"The stage folders could not be migrated: {error}",
+			run_dir=run_dir,
+			**base,
+		)
+	if conflict:
+		return _outcome("needs_review", "stages", conflict, run_dir=run_dir, **base)
+	try:
+		ensure_stage_dirs(client)
+		conflict = migrate_questionnaire_files(client)
+	except OSError as error:
+		return _outcome(
+			"failed",
+			"stages",
+			f"The stage folders could not be created: {error}",
+			run_dir=run_dir,
+			**base,
+		)
+	if conflict:
+		return _outcome("needs_review", "stages", conflict, run_dir=run_dir, **base)
+
+	# 2. The questionnaire is rebuilt from the attorney's answers, or converted
+	# from the old form. Its structured result travels in the outcome.
+	answers_path = client / PREPARATION_DIR / ANSWERS_FILE
+	questionnaire_run = run_dir / "questionnaire"
+	try:
+		if answers_path.is_file():
+			questionnaire = questionnaire_agent.rebuild(
+				client,
+				templates,
+				run_root=questionnaire_run,
+				converter=converter,
+			)
+		else:
+			questionnaire = questionnaire_agent.convert(
+				client,
+				templates,
+				agent_model=model,
+				timeout=timeout,
+				run_root=questionnaire_run,
+				converter=converter,
+			)
+	except (questionnaire_agent.QuestionnaireError, OSError) as error:
+		return _outcome(
+			"failed",
+			"questionnaire",
+			f"The questionnaire workflow failed: {error}",
+			run_dir=run_dir,
+			**base,
+		)
+	if not questionnaire.get("ok"):
+		status = "needs_review" if questionnaire.get("status") == "needs_review" else "failed"
+		return _outcome(
+			status,
+			"questionnaire",
+			str(questionnaire.get("message") or "The questionnaire did not validate."),
+			questionnaire=questionnaire,
+			run_dir=run_dir,
+			**base,
+		)
+	reviews = _pending_reviews(client)
+	if reviews:
+		return _outcome(
+			"needs_review",
+			"questionnaire-review",
+			(
+				f"The questionnaire answers still have {len(reviews)} unresolved review "
+				f"item{'s' if len(reviews) != 1 else ''}: " + "; ".join(reviews)
+			),
+			questionnaire=questionnaire,
+			run_dir=run_dir,
+			**base,
+		)
+
+	# 3. The preparation stage ends here. The engagement letter is drafted
+	# before the clients sign it, so no engagement record can gate it.
+	if stage == client_lifecycle.PREPARATION_STAGE:
+		error, record_path, requirements = _import_record(
+			client, run_dir, questionnaire, None, "", base
+		)
+		if error:
+			return error
+		if not start_drafting:
+			return _planned_outcome(
+				client,
+				templates,
+				plan_requirements(client, requirements, client_lifecycle.PREPARATION_STAGE),
+				questionnaire,
+				None,
+				"",
+				record_path,
+				run_dir,
+				base,
+				stage=client_lifecycle.PREPARATION_STAGE,
+			)
+		return _draft_stage(
+			client,
+			templates,
+			requirements,
+			questionnaire,
+			None,
+			"",
+			record_path,
+			run_dir,
+			base,
+			model,
+			timeout,
+			sync_root,
+			sync_cli,
+			client_lifecycle.PREPARATION_STAGE,
+		)
+
+	# 4. The engagement stage is read, or an unchanged reading is preserved.
+	try:
+		engagement = engagement_agent.run_engagement_agent(client, model, timeout)
+	except (ValueError, OSError) as error:
+		return _outcome(
+			"needs_review",
+			"engagement",
+			str(error),
+			questionnaire=questionnaire,
+			run_dir=run_dir,
+			**base,
+		)
+	if not engagement.get("ready"):
+		reasons = _engagement_reasons(engagement)
+		message = "Drafting is held at the file gate: the engagement record is not ready."
+		if reasons:
+			message += " " + " ".join(reasons)
+		return _outcome(
+			"needs_review",
+			"engagement",
+			message,
+			questionnaire=questionnaire,
+			engagement=engagement,
+			run_dir=run_dir,
+			**base,
+		)
+	signing_date = str(engagement.get("signing_date") or "")
+
+	# 5. The same readiness conditions are re-checked now that the record has
+	# been written, then the questionnaire supplies the document list.
+	gate = []
+	problem = questionnaire_agent.validation_receipt_problem(client)
+	if problem:
+		gate.append(problem)
+	reviews = _pending_reviews(client)
+	if reviews:
+		gate.append(
+			f"Questionnaire answers still have {len(reviews)} unresolved review item"
+			f"{'s' if len(reviews) != 1 else ''}: " + "; ".join(reviews)
+		)
+	if gate:
+		return _outcome(
+			"needs_review",
+			"readiness",
+			"Drafting is held at the file gate.\n" + "\n".join(gate),
+			questionnaire=questionnaire,
+			engagement=engagement,
+			signing_date=signing_date,
+			run_dir=run_dir,
+			**base,
+		)
+	error, record_path, requirements = _import_record(
+		client, run_dir, questionnaire, engagement, signing_date, base
+	)
+	if error:
+		return error
+
+	# 6. Preparation is complete. `advance` reports what is waiting; `draft`
+	# re-checks Dropbox and drafts the ready documents.
+	if not start_drafting:
+		return _planned_outcome(
+			client,
+			templates,
+			plan_requirements(client, requirements, client_lifecycle.DRAFTS_STAGE),
+			questionnaire,
+			engagement,
+			signing_date,
+			record_path,
+			run_dir,
+			base,
+		)
+	return _draft_stage(
+		client,
+		templates,
+		requirements,
+		questionnaire,
+		engagement,
+		signing_date,
+		record_path,
+		run_dir,
+		base,
+		model,
+		timeout,
+		sync_root,
+		sync_cli,
+		client_lifecycle.DRAFTS_STAGE,
 	)
 
 
@@ -891,6 +1093,7 @@ def advance(
 	converter=None,
 	sync_root: Path | str | None = None,
 	sync_cli: str | None = None,
+	stage: str = client_lifecycle.DRAFTS_STAGE,
 ) -> dict:
 	"""Prepare the folder and plan its documents without ever drafting."""
 	return _advance(
@@ -903,6 +1106,7 @@ def advance(
 		converter=converter,
 		sync_root=sync_root,
 		sync_cli=sync_cli,
+		stage=stage,
 	)
 
 
@@ -916,6 +1120,7 @@ def draft(
 	converter=None,
 	sync_root: Path | str | None = None,
 	sync_cli: str | None = None,
+	stage: str = client_lifecycle.DRAFTS_STAGE,
 ) -> dict:
 	"""Prepare the folder, re-check Dropbox, then draft ready documents."""
 	return _advance(
@@ -928,4 +1133,5 @@ def draft(
 		converter=converter,
 		sync_root=sync_root,
 		sync_cli=sync_cli,
+		stage=stage,
 	)

@@ -18,11 +18,12 @@ export type WorkflowStep = "library" | "client" | "app-settings";
 
 /** One step of a client's lifecycle, reported by `client lifecycle`. */
 export type LifecycleStepId =
-	| "setup"
-	| "questionnaire"
+	| "source"
+	| "preparation"
 	| "engagement"
 	| "drafts"
-	| "signings";
+	| "finals"
+	| "signed";
 
 export interface LifecycleStep {
 	id: LifecycleStepId;

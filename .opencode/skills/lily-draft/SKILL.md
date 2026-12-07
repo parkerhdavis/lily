@@ -12,13 +12,13 @@ The deterministic editing tool owns DOCX manipulation and formatting preservatio
 ## Inputs
 
 - The base DOCX: a pristine template for a new draft or the existing document for a revision.
-- The client directory containing `1 - Questionnaire/Questionnaire.pdf`. The drafting run derives its record directly from the current PDF.
+- The client directory containing `1 - Preparation/Questionnaire.pdf`. The drafting run derives its record directly from the current PDF.
 - Written drafting guidance and approved DOCX snippets, when supplied.
 - An output directory for the candidate and review bundle. Keep client data in the task's `.tmp/` directory.
 
 ## Agent Loop
 
-1. **Inspect.** Read the client's `1 - Questionnaire/Questionnaire Answers.json` and questionnaire PDF, use `scripts/lily client lifecycle <client-dir>` to see which steps are settled, and inspect the base with `scripts/lily template inspect <base.docx>` and `scripts/lily docx text <base.docx>`. Read every guidance document.
+1. **Inspect.** Read the client's `1 - Preparation/Questionnaire Answers.json` and questionnaire PDF, use `scripts/lily client lifecycle <client-dir>` to see which steps are settled, and inspect the base with `scripts/lily template inspect <base.docx>` and `scripts/lily docx text <base.docx>`. Read every guidance document.
 2. **Write `edits.json`.** Use only the four operations below. Do not edit OOXML, unzip and repack the document by hand, or use a DOCX library to regenerate it.
 3. **Apply.** Run `scripts/lily docx edit --base <base.docx> --edits <out>/edits.json --output <out>/candidate.docx --report <out>/edit-report.json`.
 4. **Compare.** Run `scripts/lily docx diff <base.docx> <out>/candidate.docx`. Its exit 1 means a text difference exists, not that drafting failed. Confirm every difference is intended.

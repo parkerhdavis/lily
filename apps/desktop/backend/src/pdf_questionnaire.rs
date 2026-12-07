@@ -337,6 +337,20 @@ mod tests {
 			.iter()
 			.filter(|document| document.client_key.as_deref() == Some("b"))
 			.all(|document| document.draft_ready));
+		let engagement = lily
+			.required_documents
+			.iter()
+			.find(|document| document.template_rel_path == ENGAGEMENT_LETTER)
+			.expect("an engagement letter");
+		assert_eq!(
+			engagement.stage,
+			crate::lily_file::DocumentStage::Preparation
+		);
+		assert!(lily
+			.required_documents
+			.iter()
+			.filter(|document| document.template_rel_path != ENGAGEMENT_LETTER)
+			.all(|document| document.stage == crate::lily_file::DocumentStage::Drafts));
 	}
 
 	#[test]
@@ -1728,12 +1742,13 @@ fn required_documents(
 		} else {
 			format!("{} {}", a.first_name, a.last_name)
 		};
-		documents.push(required_document(
+		documents.push(required_document_in(
 			ENGAGEMENT_LETTER,
 			"Engagement Letter",
 			&name,
 			None,
 			true,
+			crate::lily_file::DocumentStage::Preparation,
 		));
 	}
 	for (key, client) in [("a", a), ("b", b)] {
@@ -1822,6 +1837,24 @@ fn required_document(
 	client_key: Option<&str>,
 	draft_ready: bool,
 ) -> crate::lily_file::RequiredDocument {
+	required_document_in(
+		template,
+		stem,
+		client_name,
+		client_key,
+		draft_ready,
+		crate::lily_file::DocumentStage::Drafts,
+	)
+}
+
+fn required_document_in(
+	template: &str,
+	stem: &str,
+	client_name: &str,
+	client_key: Option<&str>,
+	draft_ready: bool,
+	stage: crate::lily_file::DocumentStage,
+) -> crate::lily_file::RequiredDocument {
 	let filename = if client_name.trim().is_empty() {
 		format!("{stem}.docx")
 	} else {
@@ -1841,5 +1874,6 @@ fn required_document(
 		signed_artifacts: Vec::new(),
 		client_key: client_key.map(str::to_string),
 		draft_ready,
+		stage,
 	}
 }

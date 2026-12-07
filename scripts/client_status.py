@@ -9,7 +9,7 @@ client folder, never renames a stage folder, never reads a ``.lily`` file, and
 never runs the questionnaire or engagement agents. The one expensive step is
 planning the documents a completed questionnaire calls for, which imports
 ``Questionnaire.pdf`` through ``lily-render`` into a scratch folder under the
-repository's ``.tmp/`` and compares the plan with ``3 - Drafts``.
+repository's ``.tmp/`` and compares the plan with the stage folders.
 
 Every matter carries a ``next_step`` — one word the desktop can branch on —
 with a short ``message`` naming the reason. The scan is bounded: at most two
@@ -48,18 +48,22 @@ CANONICAL_STAGES = STAGE_DIRS
 STAGE_NAMES = frozenset(STAGE_DIRS) | frozenset(
 	legacy for legacy, _ in LEGACY_STAGES
 )
+# The new folder holds signed PDFs; the older folders may still hold the
+# signed DOCX files that predate the PDF-only convention.
 SIGNED_DIRECTORIES = (
-	client_lifecycle.SIGNINGS_DIR,
+	client_lifecycle.SIGNED_DIR,
+	"4 - Signings",
 	"3 - Signed",
 	"2 - Executed Docs",
 )
 SIGNED_SUFFIXES = {".pdf", ".docx"}
 SIGNED_NOTES = re.compile(r"notes|guidance", re.IGNORECASE)
 ROOT_FILES = client_lifecycle.QUESTIONNAIRE_FILES
-QUESTIONNAIRE_DIRECTORY = client_lifecycle.QUESTIONNAIRE_DIR
+PREPARATION_DIRECTORY = client_lifecycle.PREPARATION_DIR
 ENGAGEMENT_DIRECTORY = engagement_agent.ENGAGEMENT_DIRECTORY
 ENGAGEMENT_FILE = engagement_agent.ENGAGEMENT_JSON
 DRAFTS_DIRECTORY = client_lifecycle.DRAFTS_DIR
+FINALS_DIRECTORY = client_lifecycle.FINALS_DIR
 MAX_DEPTH = 2
 DETAIL_LIMIT = 400
 PERSON_NAME = re.compile(r"^[A-Za-z][A-Za-z .'\-]*,\s*\S")
@@ -254,9 +258,12 @@ def inspect_matter(folder: Path, run_root: Path | str | None = None) -> dict:
 		"organization": _organization(kinds),
 		"sync": {},
 		"questionnaire": _intake_state(questionnaire, documents),
+		"engagement_letter": _engagement_letter(folder),
 		"engagement": _engagement(folder),
 		"documents": documents,
 		"signed_count": _signed_count(folder),
+		"finals_count": _finals_count(folder),
+		"drafts_present": _drafts_present(folder),
 		"lifecycle": [],
 		"next_step": "",
 		"message": "",
@@ -278,7 +285,7 @@ def _organization(kinds: dict[str, str]) -> str:
 		if legacy in directories and canonical in directories:
 			return "conflict"
 	root_questionnaire = any(name in kinds for name in ROOT_FILES)
-	if QUESTIONNAIRE_DIRECTORY in directories and root_questionnaire:
+	if PREPARATION_DIRECTORY in directories and root_questionnaire:
 		return "conflict"
 	if root_questionnaire:
 		return "legacy"
@@ -289,7 +296,7 @@ def _organization(kinds: dict[str, str]) -> str:
 
 def _questionnaire(client: Path) -> dict:
 	"""The intake state, read without writing a receipt or an answer."""
-	folder = client / QUESTIONNAIRE_DIRECTORY
+	folder = client / PREPARATION_DIRECTORY
 	answers = folder / questionnaire_agent.ANSWERS_FILE
 	present = (folder / questionnaire_agent.OUTPUT_PDF).is_file()
 	if not present:
@@ -297,7 +304,7 @@ def _questionnaire(client: Path) -> dict:
 			"state": "missing",
 			"present": False,
 			"review_count": 0,
-			"problem": f"No {questionnaire_agent.OUTPUT_PDF} in {QUESTIONNAIRE_DIRECTORY}.",
+			"problem": f"No {questionnaire_agent.OUTPUT_PDF} in {PREPARATION_DIRECTORY}.",
 		}
 	problem = questionnaire_agent.validation_receipt_problem(client)
 	if problem:
@@ -330,6 +337,30 @@ def _questionnaire(client: Path) -> dict:
 			"problem": _shorten("; ".join(lines)),
 		}
 	return {"state": "ready", "present": True, "review_count": 0, "problem": None}
+
+
+def _engagement_letter(client: Path) -> dict:
+	"""The unsigned letter the preparation step sends, if one is filed.
+
+	The letter is not generated here and its exact filename is the attorney's;
+	a DOCX or PDF whose name names the engagement letter or agreement is enough
+	to prove the preparation step has material behind it.
+	"""
+	folder = client / PREPARATION_DIRECTORY
+	if folder.is_symlink() or not folder.is_dir():
+		return {"state": "missing", "filename": None}
+	for path in sorted(folder.iterdir()):
+		if path.is_symlink() or not path.is_file():
+			continue
+		if path.suffix.lower() not in {".docx", ".pdf"}:
+			continue
+		stem = path.stem.lower()
+		if "engagement" not in stem:
+			continue
+		if "letter" not in stem and "agreement" not in stem:
+			continue
+		return {"state": "present", "filename": path.name}
+	return {"state": "missing", "filename": None}
 
 
 def _review_reasons(record: dict) -> list[str]:
@@ -451,7 +482,9 @@ def _documents(client: Path, present: bool, run_root: Path | str | None) -> dict
 		shutil.rmtree(run_dir, ignore_errors=True)
 	requirements = record.get("required_documents") if isinstance(record, dict) else None
 	rows = plan_requirements(
-		client, requirements if isinstance(requirements, list) else []
+		client,
+		requirements if isinstance(requirements, list) else [],
+		stage=client_lifecycle.DRAFTS_STAGE,
 	)
 	return {
 		"required": len(rows),
@@ -481,43 +514,69 @@ def _intake_state(questionnaire: dict, documents: dict) -> dict:
 	return state
 
 
+def _visible_documents(folder: Path, suffixes: set[str]) -> list[Path]:
+	"""Visible files of the given suffixes, never a note, a link, or a folder."""
+	documents = []
+	if folder.is_symlink() or not folder.is_dir():
+		return documents
+	for directory, folders, files in os.walk(folder, followlinks=False):
+		folders[:] = sorted(part for part in folders if not part.startswith("."))
+		for filename in files:
+			if filename.startswith("."):
+				continue
+			path = Path(directory) / filename
+			if path.suffix.lower() not in suffixes:
+				continue
+			if SIGNED_NOTES.search(path.stem):
+				continue
+			documents.append(path)
+	return documents
+
+
 def _signed_count(client: Path) -> int:
-	"""Visible signed PDF or DOCX files, never a note, a link, or a folder."""
+	"""Visible signed PDFs in the signing stage, plus older signed files.
+
+	The current folder holds the signed PDFs; the legacy signed folders may
+	still hold the DOCX files that predate the PDF-only convention.
+	"""
 	total = 0
 	for name in SIGNED_DIRECTORIES:
-		folder = client / name
-		if folder.is_symlink() or not folder.is_dir():
-			continue
-		for directory, folders, files in os.walk(folder, followlinks=False):
-			folders[:] = sorted(part for part in folders if not part.startswith("."))
-			for filename in files:
-				if filename.startswith("."):
-					continue
-				path = Path(directory) / filename
-				if path.suffix.lower() not in SIGNED_SUFFIXES:
-					continue
-				if SIGNED_NOTES.search(path.stem):
-					continue
-				total += 1
+		suffixes = {".pdf"} if name == client_lifecycle.SIGNED_DIR else SIGNED_SUFFIXES
+		total += len(_visible_documents(client / name, suffixes))
 	return total
+
+
+def _finals_count(client: Path) -> int:
+	"""The PDFs filed in the finals stage, ready for signature."""
+	return len(_visible_documents(client / FINALS_DIRECTORY, {".pdf"}))
+
+
+def _drafts_present(client: Path) -> int:
+	"""The DOCX drafts the finals step can draw from."""
+	return len(_visible_documents(client / DRAFTS_DIRECTORY, {".docx"}))
 
 
 # ── The lifecycle ───────────────────────────────────────────────────────────
 
 
 def _lifecycle(matter: dict, directories: set[str]) -> list[dict]:
-	"""The five lifecycle steps, each in the state its folder's files prove.
+	"""The six lifecycle steps, each in the state its folder's files prove.
 
 	The library, the client screen, and the command line all render this one
 	list. A step's ``action`` names the operation that advances it, so the
 	folder list and the actions cannot drift apart.
 	"""
 	states = {
-		"setup": _setup_step(matter["organization"], directories),
-		"questionnaire": _questionnaire_step(matter["questionnaire"]),
+		"source": _source_step(matter["organization"], directories),
+		"preparation": _preparation_step(
+			matter["questionnaire"], matter["engagement_letter"]
+		),
 		"engagement": _engagement_step(matter["engagement"]),
 		"drafts": _drafts_step(matter["documents"]),
-		"signings": _signings_step(matter["signed_count"]),
+		"finals": _finals_step(
+			matter["finals_count"], matter["documents"]["required"], matter["drafts_present"]
+		),
+		"signed": _signed_step(matter["signed_count"], matter["finals_count"]),
 	}
 	return [
 		{
@@ -529,7 +588,7 @@ def _lifecycle(matter: dict, directories: set[str]) -> list[dict]:
 	]
 
 
-def _setup_step(organization: str, directories: set[str]) -> tuple[str, str]:
+def _source_step(organization: str, directories: set[str]) -> tuple[str, str]:
 	if organization == "conflict":
 		return (
 			"review",
@@ -549,15 +608,20 @@ def _setup_step(organization: str, directories: set[str]) -> tuple[str, str]:
 	return "ready", "The lifecycle folders are in place."
 
 
-def _questionnaire_step(questionnaire: dict) -> tuple[str, str]:
+def _preparation_step(questionnaire: dict, engagement_letter: dict) -> tuple[str, str]:
 	if questionnaire["state"] == "missing":
 		return "missing", questionnaire["problem"]
-	if questionnaire["state"] == "ready":
+	if questionnaire["state"] != "ready":
+		return "review", questionnaire["problem"] or "The questionnaire needs review."
+	if engagement_letter["state"] == "present":
 		return (
-			"ready",
-			"The questionnaire is validated and its answers have no open review items.",
+			"complete",
+			"The questionnaire is validated and the unsigned engagement letter is filed.",
 		)
-	return "review", questionnaire["problem"] or "The questionnaire needs review."
+	return (
+		"ready",
+		"The questionnaire is validated; draft or add the unsigned engagement letter.",
+	)
 
 
 def _engagement_step(engagement: dict) -> tuple[str, str]:
@@ -596,10 +660,42 @@ def _drafts_step(documents: dict) -> tuple[str, str]:
 	return "ready", "; ".join(parts) + "."
 
 
-def _signings_step(signed_count: int) -> tuple[str, str]:
+def _finals_step(
+	finals_count: int, required: int, drafts_present: int
+) -> tuple[str, str]:
+	if required and finals_count >= required:
+		return "complete", f"{finals_count} final PDF(s) are ready for signature."
+	if finals_count:
+		return (
+			"ready",
+			f"{finals_count} of {required} final PDFs are filed; finalize the remaining drafts into {FINALS_DIRECTORY}.",
+		)
+	if drafts_present:
+		return (
+			"ready",
+			f"{drafts_present} draft(s) are in {DRAFTS_DIRECTORY}; finalize the approved ones into {FINALS_DIRECTORY}.",
+		)
+	if required:
+		return "waiting", "No review copies are filed yet; draft the documents first."
+	return "waiting", "The questionnaire calls for no documents to finalize."
+
+
+def _signed_step(signed_count: int, finals_count: int) -> tuple[str, str]:
+	if finals_count and signed_count >= finals_count:
+		return "complete", f"{signed_count} signed PDF(s) are filed."
+	if signed_count and not finals_count:
+		return "complete", f"{signed_count} signed PDF(s) are filed."
 	if signed_count:
-		return "complete", f"{signed_count} signed document(s) are filed."
-	return "waiting", "No signed documents are filed yet."
+		return (
+			"ready",
+			f"{signed_count} of {finals_count} signed PDFs are filed; file the remaining signed copies here.",
+		)
+	if finals_count:
+		return (
+			"ready",
+			f"{finals_count} final PDF(s) are ready; file the signed copies here.",
+		)
+	return "waiting", "No signed PDFs are filed yet."
 
 
 # ── Sync, next step, and the report ─────────────────────────────────────────
@@ -714,34 +810,56 @@ def _next_step(matter: dict) -> tuple[str, str]:
 	questionnaire = matter["questionnaire"]
 	if questionnaire["state"] == "missing":
 		return (
-			"questionnaire",
+			"preparation",
 			_sentence(
 				questionnaire["problem"],
-				"Add the completed form before drafting.",
+				"Add the completed form before preparing the engagement letter.",
 			),
 		)
 	if questionnaire["state"] == "unreadable":
 		return (
-			"questionnaire",
+			"preparation",
 			_sentence(
 				questionnaire["problem"] or "The questionnaire cannot be read",
-				"Convert or transcribe the questionnaire before drafting.",
+				"Convert or transcribe the questionnaire before preparing the engagement letter.",
 			),
 		)
 	if questionnaire["state"] == "unvalidated":
-		return "questionnaire_review", questionnaire["problem"] or _sentence(
+		return "preparation_review", questionnaire["problem"] or _sentence(
 			"The questionnaire has not been validated"
 		)
 	if questionnaire["state"] == "review":
 		return (
-			"questionnaire_review",
+			"preparation_review",
 			_sentence(
 				questionnaire["problem"]
 				or "The questionnaire answers have unresolved review items",
 				"Resolve the review items, then rebuild the questionnaire.",
 			),
 		)
+	documents = matter["documents"]
+	if documents["error"] is not None:
+		if documents["error"]["kind"] == "unreadable_intake":
+			return (
+				"preparation",
+				_sentence(
+					documents["error"]["message"],
+					"Convert or transcribe the questionnaire before drafting.",
+				),
+			)
+		return "review", documents["error"]["message"]
 	engagement = matter["engagement"]
+	engagement_letter = matter.get("engagement_letter") or {"state": "missing"}
+	if engagement_letter.get("state") != "present" and engagement["state"] == "missing":
+		return (
+			"prepare",
+			_sentence(
+				"The questionnaire is ready",
+				"Draft or add the unsigned engagement letter in "
+				f"{PREPARATION_DIRECTORY}, then file the signed letter and payment "
+				f"in {ENGAGEMENT_DIRECTORY}.",
+			),
+		)
 	if engagement["state"] == "missing":
 		return (
 			"engagement",
@@ -752,17 +870,6 @@ def _next_step(matter: dict) -> tuple[str, str]:
 		return "engagement_review", " ".join(engagement["reasons"]) or _sentence(
 			"The engagement record is not ready"
 		)
-	documents = matter["documents"]
-	if documents["error"] is not None:
-		if documents["error"]["kind"] == "unreadable_intake":
-			return (
-				"questionnaire",
-				_sentence(
-					documents["error"]["message"],
-					"Convert or transcribe the questionnaire before drafting.",
-				),
-			)
-		return "review", documents["error"]["message"]
 	if documents["blocked"] > 0 and documents["ready"] == 0:
 		return (
 			"needs_roles",
@@ -775,12 +882,20 @@ def _next_step(matter: dict) -> tuple[str, str]:
 			message += f"; {documents['filed']} already filed"
 		return "draft", message + "."
 	if documents["filed"] == documents["required"]:
-		if documents["required"]:
+		if not documents["required"]:
+			return "drafted", "The questionnaire calls for no documents to draft."
+		finals = matter.get("finals_count", 0)
+		if finals < documents["required"]:
 			return (
-				"drafted",
-				f"Every document the questionnaire calls for is filed in {DRAFTS_DIRECTORY}.",
+				"finalize",
+				f"{documents['filed']} of {documents['required']} review copies are "
+				f"filed; finalize the approved drafts into {FINALS_DIRECTORY}.",
 			)
-		return "drafted", "The questionnaire calls for no documents to draft."
+		return (
+			"signing",
+			f"{finals} final PDF(s) are ready; file the signed copies in "
+			f"{client_lifecycle.SIGNED_DIR}.",
+		)
 	return "review", "The document plan is incomplete; review the folder by hand."
 
 

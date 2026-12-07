@@ -90,10 +90,10 @@ export default function QuestionnaireAction({
 
 	const badge =
 		outcome?.status === "failed"
-			? { label: "failed", className: "badge-error" }
+			? { label: "Failed", className: "badge-error" }
 			: outcome?.ok
-				? { label: "validated", className: "badge-success" }
-				: { label: "needs review", className: "badge-warning" };
+				? { label: "Validated", className: "badge-success" }
+				: { label: "Needs Review", className: "badge-warning" };
 
 	return (
 		<div className="flex flex-col gap-6">
@@ -119,7 +119,7 @@ export default function QuestionnaireAction({
 						>
 							{running && action === "rebuild"
 								? "Rebuilding..."
-								: "Rebuild from answers"}
+								: "Rebuild from Answers"}
 						</button>
 					) : (
 						<button
@@ -129,7 +129,7 @@ export default function QuestionnaireAction({
 						>
 							{running && action === "convert"
 								? "Reading the questionnaire..."
-								: "Build questionnaire"}
+								: "Build Questionnaire"}
 						</button>
 					)}
 					{folder && (
@@ -137,7 +137,7 @@ export default function QuestionnaireAction({
 							className="btn btn-ghost btn-sm"
 							onClick={() => openPath(`${folder}/${questionnaireFolder}`)}
 						>
-							Reveal Questionnaire Folder
+							Reveal Preparation Folder
 						</button>
 					)}
 				</div>
@@ -160,7 +160,7 @@ export default function QuestionnaireAction({
 					<p className="text-sm">{outcome.message}</p>
 					{outcome.review.length > 0 && (
 						<div className="flex flex-col gap-1">
-							<SectionHeading>Review items</SectionHeading>
+							<SectionHeading>Review Items</SectionHeading>
 							<ul className="list-inside list-disc text-sm">
 								{outcome.review.map((item, index) => (
 									<li key={`${index}-${item}`}>{item}</li>
@@ -184,7 +184,7 @@ export default function QuestionnaireAction({
 								className="btn btn-outline btn-sm"
 								onClick={() => openPath(outcome.report)}
 							>
-								Open conversion report
+								Open Conversion Report
 							</button>
 						)}
 						{outcome.answers && (
@@ -192,7 +192,7 @@ export default function QuestionnaireAction({
 								className="btn btn-ghost btn-sm"
 								onClick={() => openPath(outcome.answers)}
 							>
-								Open answers
+								Open Answers
 							</button>
 						)}
 					</div>

@@ -169,7 +169,7 @@ export default function ClientLibraryAction() {
 					<p className="max-w-3xl text-sm text-base-content/70">
 						Lily reads every client folder in the library and reports what each
 						matter needs next. The report is read-only, and Open Client selects
-						a folder and opens Organize.
+						a folder and opens the step the scan names.
 					</p>
 
 					{libraryDirs.length === 0 ? (
@@ -258,6 +258,7 @@ export default function ClientLibraryAction() {
 												<th scope="col">Questionnaire</th>
 												<th scope="col">Engagement</th>
 												<th scope="col">Documents</th>
+												<th scope="col">Finals</th>
 												<th scope="col">Signed</th>
 												<th scope="col">Next Step</th>
 												<th scope="col">
@@ -366,6 +367,7 @@ function ClientRow({
 					</div>
 				)}
 			</td>
+			<td className="tabular-nums">{client.finals_count ?? "\u2014"}</td>
 			<td className="tabular-nums">{client.signed_count ?? "\u2014"}</td>
 			<td className="max-w-72">
 				<StateBadge badge={nextStepBadge(client.next_step)} />

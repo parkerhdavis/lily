@@ -3,8 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState } from "react";
 import DraftAction from "@/components/DraftAction";
 import EngagementAction from "@/components/EngagementAction";
+import FinalizeAction from "@/components/FinalizeAction";
 import QuestionnaireAction from "@/components/QuestionnaireAction";
-import SigningsAction from "@/components/SigningsAction";
+import SignedAction from "@/components/SignedAction";
 import TidyAction from "@/components/TidyAction";
 import PageHeader from "@/components/ui/PageHeader";
 import { useActionStore } from "@/stores/actionStore";
@@ -15,8 +16,8 @@ import type { ClientStatusEntry } from "@/utils/clientStatus";
 import { extractFolderName } from "@/utils/path";
 
 /**
- * One client's lifecycle. The five steps are the five folders the client
- * folder holds, and each step opens the one action that advances it.
+ * One client's lifecycle. The six steps are the six folders the client folder
+ * holds, and each step opens the one action that advances it.
  */
 export default function ClientLifecycle() {
 	const folder = useActionStore((state) => state.folder);
@@ -56,8 +57,15 @@ export default function ClientLifecycle() {
 
 	const steps: LifecycleStep[] = matter?.lifecycle ?? [];
 	const active = steps.find((step) => step.id === stage) ?? steps[0] ?? null;
-	const setup = steps.find((step) => step.id === "setup");
-	const needsSetup = setup?.state === "review" && active?.id !== "setup";
+	const source = steps.find((step) => step.id === "source");
+	const needsSource = source?.state === "review" && active?.id !== "source";
+	const draftKey = [
+		matter?.questionnaire?.state,
+		matter?.questionnaire?.review_count,
+		matter?.engagement?.state,
+		matter?.engagement?.signing_date,
+	].join("|");
+	const finalsKey = [matter?.drafts_present, matter?.finals_count].join("|");
 
 	return (
 		<div className="flex h-full flex-col">
@@ -113,7 +121,7 @@ export default function ClientLifecycle() {
 					)}
 
 					{steps.length > 0 ? (
-						<div className="grid grid-cols-5 gap-2">
+						<div className="grid grid-cols-6 gap-2">
 							{steps.map((step) => (
 								<LifecycleTab
 									key={step.id}
@@ -146,34 +154,52 @@ export default function ClientLifecycle() {
 								</p>
 							</header>
 
-							{needsSetup ? (
+							{needsSource ? (
 								<div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
-									Organize the folder first. The Setup step settles every
+									Organize the folder first. The Source step settles every
 									lifecycle folder before the later steps work on them.
 								</div>
 							) : (
 								<>
-									{active.id === "setup" && <TidyAction onChanged={refresh} />}
-									{active.id === "questionnaire" && (
-										<QuestionnaireAction
-											questionnaireFolder={active.folder}
-											onChanged={refresh}
-										/>
+									{active.id === "source" && <TidyAction onChanged={refresh} />}
+									{active.id === "preparation" && (
+										<>
+											<QuestionnaireAction
+												questionnaireFolder={active.folder}
+												onChanged={refresh}
+											/>
+											<DraftAction
+												stageFolder={active.folder}
+												stage="preparation"
+												reloadKey={draftKey}
+												onChanged={refresh}
+											/>
+										</>
 									)}
 									{active.id === "engagement" && (
 										<EngagementAction clientDir={folder} onChanged={refresh} />
 									)}
 									{active.id === "drafts" && (
 										<DraftAction
-											draftsFolder={active.folder}
+											stageFolder={active.folder}
+											stage="drafts"
+											reloadKey={draftKey}
 											onChanged={refresh}
 										/>
 									)}
-									{active.id === "signings" && (
-										<SigningsAction
+									{active.id === "finals" && (
+										<FinalizeAction
+											finalsFolder={active.folder}
+											reloadKey={finalsKey}
+											onChanged={refresh}
+										/>
+									)}
+									{active.id === "signed" && (
+										<SignedAction
 											clientDir={folder}
 											folder={active.folder}
 											signedCount={matter?.signed_count ?? 0}
+											finalsCount={matter?.finals_count ?? 0}
 										/>
 									)}
 								</>
@@ -223,8 +249,7 @@ function StateBadge({ state }: { state: string }) {
 				: state === "missing"
 					? "badge-error"
 					: "badge-ghost";
-	const label =
-		state === "waiting" ? "waiting" : state === "complete" ? "complete" : state;
+	const label = state.charAt(0).toUpperCase() + state.slice(1);
 	return (
 		<span className={`badge badge-sm whitespace-nowrap ${tone}`}>{label}</span>
 	);

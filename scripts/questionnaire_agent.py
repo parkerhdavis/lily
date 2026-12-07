@@ -7,14 +7,14 @@ fields, maps a legacy form, builds and validates the current questionnaire, and
 writes the conversion report. This module adds the page-by-page transcription
 path for a scanned, flat-text, or DOCX questionnaire, then runs the same build,
 validate, and report steps so every path ends at the same three files in the
-questionnaire step: ``Questionnaire Answers.json``, ``Questionnaire.pdf``, and
+preparation step: ``Questionnaire Answers.json``, ``Questionnaire.pdf``, and
 ``Conversion Report.md``.
 
 The answers file is the attorney's record. ``rebuild`` reads it and never
 rewrites it, so an edited answer survives the next build. A validation failure
 is an ordinary ``ok:false`` outcome with a report, not a process failure.
 
-Every build writes ``Questionnaire Validation.json`` in the questionnaire step,
+Every build writes ``Questionnaire Validation.json`` in the preparation step,
 hashing the built PDF and the answers it was validated against. Drafting reads
 that receipt as a hard gate, so a build or validation failure writes ``ok:false``
 before it returns and no earlier receipt can release answers it never saw.
@@ -88,6 +88,13 @@ def libreoffice_binary() -> str:
 	if override:
 		return override
 	return shutil.which("libreoffice") or shutil.which("soffice") or ""
+
+
+def wordcraft_binary() -> str:
+	override = os.environ.get("LILY_WORDCRAFT", "").strip()
+	if override:
+		return override
+	return shutil.which("wordcraft-cli") or ""
 
 
 class Converter:
@@ -219,8 +226,8 @@ def _absolute(path: str | Path) -> str:
 
 
 def _working_file(client: Path, name: str) -> Path:
-	"""A questionnaire working file inside the questionnaire step."""
-	return client / client_lifecycle.QUESTIONNAIRE_DIR / name
+	"""A questionnaire working file inside the preparation step."""
+	return client / client_lifecycle.PREPARATION_DIR / name
 
 
 def questionnaire_kind(inspection: dict, path: Path) -> str:
@@ -276,13 +283,40 @@ def choose_questionnaire(
 # ── Input preparation ───────────────────────────────────────────────────────
 
 
-def convert_docx_to_pdf(docx: Path, output_dir: Path) -> Path:
-	"""Convert a Word questionnaire to PDF with a headless LibreOffice."""
+def convert_docx_to_pdf(docx: Path, output_dir: Path, *, strict: bool = False) -> Path:
+	"""Convert a Word document to PDF with WordCraft, or LibreOffice as a fallback.
+
+	WordCraft's ordinary PDF export renders the document's final view, so a
+	reviewed draft's tracked changes appear as accepted text; ``--markup`` is
+	never passed. ``strict`` asks WordCraft to refuse a page whose character
+	cannot be drawn or whose picture is missing rather than write a degraded
+	PDF, which is the right choice for a signature-ready document.
+	"""
 	output_dir.mkdir(parents=True, exist_ok=True)
+	target = output_dir / f"{docx.stem}.pdf"
+	wordcraft = wordcraft_binary()
+	if wordcraft:
+		command = [wordcraft, "convert", str(docx), str(target)]
+		if strict:
+			command.append("--strict")
+		try:
+			completed = subprocess.run(
+				command, capture_output=True, text=True, timeout=DOCX_TIMEOUT
+			)
+		except FileNotFoundError as error:
+			raise QuestionnaireError(f"WordCraft could not be started: {error}") from error
+		except subprocess.TimeoutExpired as error:
+			raise QuestionnaireError(
+				f"WordCraft timed out after {DOCX_TIMEOUT} seconds converting {docx}"
+			) from error
+		if completed.returncode != 0 or not target.is_file():
+			detail = (completed.stderr or completed.stdout).strip() or f"exit {completed.returncode}"
+			raise QuestionnaireError(f"WordCraft could not convert {docx.name} to PDF: {detail}")
+		return target
 	binary = libreoffice_binary()
 	if not binary:
 		raise QuestionnaireError(
-			"LibreOffice is required to read a DOCX questionnaire; install libreoffice or set LILY_LIBREOFFICE"
+			"WordCraft or LibreOffice is required to convert a DOCX to PDF; install WordCraft or LibreOffice, or set LILY_WORDCRAFT or LILY_LIBREOFFICE"
 		)
 	profile = output_dir / "libreoffice-profile"
 	profile.mkdir(parents=True, exist_ok=True)
@@ -308,7 +342,6 @@ def convert_docx_to_pdf(docx: Path, output_dir: Path) -> Path:
 		raise QuestionnaireError(
 			f"LibreOffice timed out after {DOCX_TIMEOUT} seconds converting {docx}"
 		) from error
-	target = output_dir / f"{docx.stem}.pdf"
 	if completed.returncode != 0 or not target.is_file():
 		detail = (completed.stderr or completed.stdout).strip() or f"exit {completed.returncode}"
 		raise QuestionnaireError(f"LibreOffice could not convert {docx.name} to PDF: {detail}")

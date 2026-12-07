@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 import docx_edit
+import lily_cli
 import track_changes
 
 DOCUMENT_PREFIX = (
@@ -279,6 +283,91 @@ class TrackedChangesTests(unittest.TestCase):
 		report = self.build(paragraph(run("Same text.")), paragraph(run("Same text.")))
 		self.assertEqual({}, report["parts"])
 		self.assertTrue(report["verification"]["ok"])
+
+
+class DocxFinalTests(unittest.TestCase):
+	def tracked_docx(self, path: Path) -> None:
+		body = (
+			"<w:p><w:del w:id=\"1\" w:author=\"Lily\" w:date=\"2026-12-01T00:00:00Z\">"
+			+ run("Old text.")
+			+ "</w:del><w:ins w:id=\"2\" w:author=\"Lily\" w:date=\"2026-12-01T00:00:00Z\">"
+			+ run("New text.")
+			+ "</w:ins></w:p>"
+		)
+		make_docx(path, body)
+
+	def test_a_tracked_draft_is_accepted_before_the_pdf_is_rendered(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary)
+			draft = root / "Will - Client (review).docx"
+			output = root / "finals" / "Will - Client.pdf"
+			self.tracked_docx(draft)
+			seen: list[Path] = []
+
+			def convert(docx: Path, output_dir: Path, **kwargs) -> Path:
+				seen.append(docx)
+				self.assertEqual({"strict": True}, kwargs)
+				entries = docx_edit.read_entries(docx)
+				document = dict((info.filename, data) for info, data in entries)["word/document.xml"]
+				text = document.decode()
+				self.assertNotIn("<w:ins ", text)
+				self.assertNotIn("<w:del ", text)
+				self.assertIn("New text.", text)
+				self.assertNotIn("Old text.", text)
+				pdf = output_dir / f"{docx.stem}.pdf"
+				pdf.write_bytes(b"%PDF final")
+				return pdf
+
+			stdout = io.StringIO()
+			with (
+				patch("questionnaire_agent.convert_docx_to_pdf", side_effect=convert),
+				contextlib.redirect_stdout(stdout),
+			):
+				lily_cli.command_docx_final(
+					type(
+						"Arguments",
+						(),
+						{"docx": str(draft), "output": str(output)},
+					)()
+				)
+
+			report = json.loads(stdout.getvalue())
+			self.assertTrue(report["accepted_changes"])
+			self.assertEqual(str(output), report["pdf"])
+			self.assertEqual(b"%PDF final", output.read_bytes())
+			self.assertEqual(1, len(seen))
+			self.assertNotEqual(draft, seen[0])
+
+	def test_a_clean_draft_is_converted_without_a_copy(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary)
+			draft = root / "Will - Client.docx"
+			output = root / "finals" / "Will - Client.pdf"
+			make_docx(draft, paragraph(run("Final text.")))
+			seen: list[Path] = []
+
+			def convert(docx: Path, output_dir: Path, **kwargs) -> Path:
+				seen.append(docx)
+				self.assertEqual({"strict": True}, kwargs)
+				pdf = output_dir / f"{docx.stem}.pdf"
+				pdf.write_bytes(b"%PDF final")
+				return pdf
+
+			with patch("questionnaire_agent.convert_docx_to_pdf", side_effect=convert):
+				stdout = io.StringIO()
+				with contextlib.redirect_stdout(stdout):
+					lily_cli.command_docx_final(
+						type(
+							"Arguments",
+							(),
+							{"docx": str(draft), "output": str(output)},
+						)()
+					)
+
+			report = json.loads(stdout.getvalue())
+			self.assertFalse(report["accepted_changes"])
+			self.assertEqual(draft, seen[0])
+			self.assertEqual(b"%PDF final", output.read_bytes())
 
 
 if __name__ == "__main__":
