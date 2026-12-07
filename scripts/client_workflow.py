@@ -54,7 +54,6 @@ SIGNING_DATE_GUIDANCE = "Signing Date.md"
 RECORD_FILE = "client-record.lily"
 DEFAULT_TIMEOUT = 1800
 DRAFT_TIMEOUT_MARGIN = 300
-DRAFT_BACKEND = "ollama"
 
 
 def _resolved(path: str | Path) -> Path:
@@ -298,8 +297,6 @@ def draft_requirements(
 			str(job),
 			"--guidance",
 			str(guidance_path),
-			"--agent-backend",
-			DRAFT_BACKEND,
 			"--agent-model",
 			model,
 			"--timeout",
