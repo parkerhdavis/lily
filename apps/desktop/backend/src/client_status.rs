@@ -75,8 +75,10 @@ mod tests {
         let repository = root.join("repo");
         fs::create_dir_all(repository.join("scripts")).unwrap();
         let cli_script = repository.join("scripts/lily");
-        fs::write(&cli_script, script).unwrap();
-        fs::set_permissions(&cli_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let staging = cli_script.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+        fs::write(&staging, script).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&staging, &cli_script).unwrap();
         (root, repository)
     }
 
