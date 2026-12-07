@@ -42,6 +42,12 @@ export interface ClientEngagementStatus {
 	reasons?: string[] | null;
 }
 
+export interface ClientEngagementLetterStatus {
+	/** `missing` or `present`. */
+	state: string;
+	filename?: string | null;
+}
+
 export interface ClientDocumentCounts {
 	required: number;
 	ready: number;
@@ -58,14 +64,17 @@ export interface ClientStatusEntry {
 	organization?: string | null;
 	sync?: ClientSyncStatus | null;
 	questionnaire?: ClientQuestionnaireStatus | null;
+	engagement_letter?: ClientEngagementLetterStatus | null;
 	engagement?: ClientEngagementStatus | null;
 	documents?: ClientDocumentCounts | null;
 	signed_count?: number | null;
+	finals_count?: number | null;
+	drafts_present?: number | null;
 	lifecycle?: LifecycleStep[] | null;
 	/**
-	 * `wait_for_sync`, `signed`, `organize`, `questionnaire`,
-	 * `questionnaire_review`, `engagement`, `engagement_review`, `needs_roles`,
-	 * `draft`, `drafted`, or `review`.
+	 * `wait_for_sync`, `signed`, `organize`, `preparation`,
+	 * `preparation_review`, `prepare`, `engagement`, `engagement_review`,
+	 * `needs_roles`, `draft`, `finalize`, `signing`, `drafted`, or `review`.
 	 */
 	next_step?: string | null;
 	message?: string | null;
@@ -122,12 +131,15 @@ const NEXT_STEP_BADGES: Record<string, Badge> = {
 	wait_for_sync: { label: "Waiting for Sync", tone: "warning" },
 	signed: { label: "Signed", tone: "neutral" },
 	organize: { label: "Organize Folder", tone: "info" },
-	questionnaire: { label: "Build Questionnaire", tone: "info" },
-	questionnaire_review: { label: "Review Questionnaire", tone: "warning" },
+	preparation: { label: "Build Questionnaire", tone: "info" },
+	preparation_review: { label: "Review Questionnaire", tone: "warning" },
+	prepare: { label: "Prepare Letter", tone: "info" },
 	engagement: { label: "Read Engagement", tone: "info" },
 	engagement_review: { label: "Review Engagement", tone: "warning" },
 	needs_roles: { label: "Assign Roles", tone: "warning" },
 	draft: { label: "Draft Documents", tone: "info" },
+	finalize: { label: "Finalize PDFs", tone: "info" },
+	signing: { label: "Collect Signatures", tone: "info" },
 	drafted: { label: "Drafted", tone: "neutral" },
 	review: { label: "Review Drafts", tone: "warning" },
 };
@@ -194,10 +206,11 @@ export function lifecycleStageForStep(
 ): LifecycleStepId {
 	switch (step) {
 		case "organize":
-			return "setup";
-		case "questionnaire":
-		case "questionnaire_review":
-			return "questionnaire";
+			return "source";
+		case "preparation":
+		case "preparation_review":
+		case "prepare":
+			return "preparation";
 		case "engagement":
 		case "engagement_review":
 			return "engagement";
@@ -206,10 +219,13 @@ export function lifecycleStageForStep(
 		case "drafted":
 		case "review":
 			return "drafts";
+		case "finalize":
+			return "finals";
+		case "signing":
 		case "signed":
-			return "signings";
+			return "signed";
 		default:
-			return "setup";
+			return "source";
 	}
 }
 

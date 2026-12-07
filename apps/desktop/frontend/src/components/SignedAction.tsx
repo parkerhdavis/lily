@@ -2,15 +2,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
 
-/** The executed instruments, with the folder revealed rather than edited. */
-export default function SigningsAction({
+/** The executed PDFs, with the folder revealed rather than edited. */
+export default function SignedAction({
 	clientDir,
 	folder,
 	signedCount,
+	finalsCount,
 }: {
 	clientDir: string;
 	folder: string;
 	signedCount: number;
+	finalsCount: number;
 }) {
 	const [error, setError] = useState<string | null>(null);
 
@@ -23,13 +25,16 @@ export default function SigningsAction({
 		}
 	};
 
+	const summary =
+		signedCount > 0
+			? `${signedCount} signed PDF${signedCount === 1 ? " is" : "s are"} filed here.`
+			: finalsCount > 0
+				? `${finalsCount} final PDF${finalsCount === 1 ? " is" : "s are"} ready. File each signed PDF here once the clients sign.`
+				: "File each signed PDF here once the clients sign.";
+
 	return (
 		<div className="flex flex-col gap-4">
-			<p className="text-sm text-base-content/70">
-				{signedCount === 0
-					? "File each executed instrument here once the clients sign."
-					: `${signedCount} signed document${signedCount === 1 ? " is" : "s are"} filed here.`}
-			</p>
+			<p className="text-sm text-base-content/70">{summary}</p>
 			{error && (
 				<div className="rounded-lg border border-error/40 bg-error/10 p-3 text-sm whitespace-pre-wrap">
 					{error}
@@ -41,7 +46,7 @@ export default function SigningsAction({
 					className="btn btn-outline"
 					onClick={() => void reveal()}
 				>
-					Open Signings Folder
+					Open Signed Folder
 				</button>
 			</div>
 		</div>

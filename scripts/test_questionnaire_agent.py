@@ -994,5 +994,52 @@ class TranscriptionValidationTests(unittest.TestCase):
 			self.assertEqual("scanned", kind)
 
 
+class DocxPdfConversionTests(unittest.TestCase):
+	def test_wordcraft_is_preferred_and_strict_is_forwarded(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary)
+			docx = root / "Will - Client.docx"
+			docx.write_bytes(b"docx")
+			output_dir = root / "pdf"
+			calls = root / "calls.txt"
+			script = root / "wordcraft-cli"
+			script.write_text(
+				f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{calls}'\necho PDF > \"$3\"\n"
+			)
+			script.chmod(0o755)
+			with patch.dict(os.environ, {"LILY_WORDCRAFT": str(script)}):
+				pdf = questionnaire_agent.convert_docx_to_pdf(
+					docx, output_dir, strict=True
+				)
+
+			self.assertEqual(output_dir / "Will - Client.pdf", pdf)
+			self.assertEqual("PDF\n", pdf.read_text())
+			self.assertEqual(
+				[
+					"convert",
+					str(docx),
+					str(output_dir / "Will - Client.pdf"),
+					"--strict",
+				],
+				calls.read_text().splitlines(),
+			)
+
+	def test_a_missing_converter_names_both_options(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary)
+			docx = root / "Will - Client.docx"
+			docx.write_bytes(b"docx")
+			with (
+				patch.dict(
+					os.environ,
+					{"LILY_WORDCRAFT": "", "LILY_LIBREOFFICE": ""},
+				),
+				patch.object(questionnaire_agent.shutil, "which", return_value=None),
+			):
+				with self.assertRaises(QuestionnaireError) as context:
+					questionnaire_agent.convert_docx_to_pdf(docx, root / "pdf")
+			self.assertIn("WordCraft or LibreOffice", str(context.exception))
+
+
 if __name__ == "__main__":
 	unittest.main()

@@ -299,32 +299,14 @@ def pdf_page_images(pdf_path: Path, output_dir: Path) -> list[Path]:
 
 
 def docx_page_images(docx_path: Path, output_dir: Path) -> list[Path]:
-    """Convert a DOCX to PDF with headless LibreOffice, then render its pages."""
+    """Convert a DOCX to PDF with WordCraft or LibreOffice, then render its pages."""
+    import questionnaire_agent
+
     output_dir.mkdir(parents=True, exist_ok=True)
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
-    if not soffice:
-        raise ValueError("LibreOffice (soffice) is not on PATH, so a DOCX cannot be read")
-    profile = output_dir / "lo-profile"
-    profile.mkdir(exist_ok=True)
-    result = subprocess.run(
-        [
-            soffice,
-            "--headless",
-            f"-env:UserInstallation={profile.resolve().as_uri()}",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            str(output_dir.resolve()),
-            str(docx_path.resolve()),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise ValueError(result.stderr.strip() or f"LibreOffice exited {result.returncode}")
-    pdf_path = output_dir / f"{docx_path.stem}.pdf"
-    if not pdf_path.is_file():
-        raise ValueError(f"LibreOffice produced no PDF for {docx_path.name}")
+    try:
+        pdf_path = questionnaire_agent.convert_docx_to_pdf(docx_path, output_dir)
+    except questionnaire_agent.QuestionnaireError as error:
+        raise ValueError(str(error)) from error
     return pdf_page_images(pdf_path, output_dir / "pages")
 
 

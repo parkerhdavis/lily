@@ -53,6 +53,13 @@ HIPAA = {
 	"proposed_filename": "HIPAA - Alice Example.docx",
 	"draft_ready": True,
 }
+LETTER = {
+	"id": "doc-letter",
+	"template_rel_path": "Engagement Letter Template.docx",
+	"proposed_filename": "Engagement Letter - Alice Example.docx",
+	"draft_ready": True,
+	"stage": "preparation",
+}
 
 
 class FakeConverter:
@@ -144,6 +151,7 @@ def draft_runner(
 			)
 		output.mkdir(parents=True, exist_ok=True)
 		(output / "review-copy.docx").write_bytes(b"review")
+		(output / "candidate.docx").write_bytes(b"candidate")
 		(output / "summary.md").write_text(summary + "\n")
 		(output / "flags.json").write_text(
 			json.dumps(
@@ -163,13 +171,18 @@ class AdvanceTests(unittest.TestCase):
 		self.root = Path(self.temporary.name)
 		self.client = self.root / "Flanagan Joint Estate Planning"
 		self.client.mkdir()
-		(self.client / client_lifecycle.QUESTIONNAIRE_DIR).mkdir()
+		(self.client / client_lifecycle.PREPARATION_DIR).mkdir()
 		self.templates = self.root / "Templates"
 		project = self.templates / questionnaire_agent.QUESTIONNAIRE_PROJECT
 		(project / "scripts").mkdir(parents=True)
 		(project / "scripts" / "convert.ts").write_text("// fake converter\n")
 		(project / questionnaire_agent.CURRENT_FORM).write_bytes(b"%PDF-1.4 blank form")
-		for name in ("Will Template.docx", "GPOA Template.docx", "HIPAA Template.docx"):
+		for name in (
+			"Will Template.docx",
+			"GPOA Template.docx",
+			"HIPAA Template.docx",
+			"Engagement Letter Template.docx",
+		):
 			(self.templates / name).write_bytes(b"template")
 		self.run_root = self.root / "run"
 		self.outside_root = self.root / "No Dropbox"
@@ -722,13 +735,13 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual("needs_review", result["status"])
 		self.assertEqual("engagement", result["stage"])
 		self.assertFalse((self.client / "0 - Source Files").exists())
-		self.assertTrue((self.client / client_lifecycle.SETUP_DIR / "Old Notes.md").is_file())
+		self.assertTrue((self.client / client_lifecycle.SOURCE_DIR / "Old Notes.md").is_file())
 		self.assertFalse((self.client / "1 - Drafts").exists())
 		self.assertTrue((self.client / client_lifecycle.DRAFTS_DIR).is_dir())
 		self.assertTrue((self.client / client_lifecycle.ENGAGEMENT_DIR).is_dir())
-		self.assertTrue((self.client / client_lifecycle.SIGNINGS_DIR).is_dir())
+		self.assertTrue((self.client / client_lifecycle.SIGNED_DIR).is_dir())
 
-	def test_questionnaire_files_move_into_the_questionnaire_step(self) -> None:
+	def test_questionnaire_files_move_into_the_preparation_step(self) -> None:
 		self.ready_engagement()
 		root_answers = self.client / questionnaire_agent.ANSWERS_FILE
 		root_answers.write_text(json.dumps(ANSWERS) + "\n")
@@ -740,11 +753,103 @@ class AdvanceTests(unittest.TestCase):
 		self.assertIn(result["status"], {"ready_to_draft", "complete"})
 		self.assertFalse(root_answers.exists())
 		self.assertFalse(root_pdf.exists())
-		folder = self.client / client_lifecycle.QUESTIONNAIRE_DIR
+		folder = self.client / client_lifecycle.PREPARATION_DIR
 		self.assertTrue((folder / questionnaire_agent.ANSWERS_FILE).is_file())
 		self.assertTrue((folder / questionnaire_agent.OUTPUT_PDF).is_file())
 		self.assertTrue((folder / questionnaire_agent.VALIDATION_FILE).is_file())
 		self.assertTrue((folder / questionnaire_agent.REPORT_FILE).is_file())
+
+	def test_preparation_stage_plans_only_the_engagement_letter(self) -> None:
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(
+			json.dumps(ANSWERS) + "\n"
+		)
+		with patch.object(
+			client_workflow.engagement_agent,
+			"run_engagement_agent",
+			side_effect=AssertionError("preparation must run before the engagement stage"),
+		):
+			result = self.advance(
+				[LETTER, WILL],
+				stage="preparation",
+				converter=FakeConverter(),
+			)
+
+		self.assertEqual("ready_to_draft", result["status"])
+		self.assertTrue(result["ok"])
+		self.assertIsNone(result["engagement"])
+		self.assertEqual(["doc-letter"], [row["id"] for row in result["documents"]])
+		self.assertEqual(
+			"Engagement Letter Template.docx",
+			result["documents"][0]["template"],
+		)
+
+	def test_preparation_stage_drafts_the_clean_letter(self) -> None:
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(
+			json.dumps(ANSWERS) + "\n"
+		)
+		commands: list = []
+		with patch.object(
+			client_workflow.engagement_agent,
+			"run_engagement_agent",
+			side_effect=AssertionError("the engagement letter precedes the engagement"),
+		):
+			result = self.draft(
+				[LETTER, WILL],
+				stage="preparation",
+				commands=commands,
+				converter=FakeConverter(),
+			)
+
+		self.assertEqual("drafted", result["status"])
+		self.assertTrue(result["ok"])
+		self.assertEqual(
+			["Engagement Letter Template.docx"],
+			[Path(command[command.index("--base") + 1]).name for command in commands],
+		)
+		guidance = Path(commands[0][commands[0].index("--guidance") + 1]).read_text()
+		self.assertIn("# Letter Date", guidance)
+		self.assertNotIn("Signing Date", guidance)
+
+		letter = (
+			self.client
+			/ client_lifecycle.PREPARATION_DIR
+			/ "Engagement Letter - Alice Example.docx"
+		)
+		self.assertEqual(b"candidate", letter.read_bytes())
+		self.assertFalse(
+			(self.client / client_lifecycle.PREPARATION_DIR / "Engagement Letter - Alice Example (review).docx").exists()
+		)
+		notes = self.client / client_lifecycle.PREPARATION_DIR / client_workflow.PREPARATION_NOTES
+		self.assertTrue(notes.is_file())
+		self.assertIn("Letter date:", notes.read_text())
+		self.assertFalse(
+			(self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists()
+		)
+
+	def test_drafts_stage_excludes_the_preparation_letter(self) -> None:
+		self.ready_engagement()
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(
+			json.dumps(ANSWERS) + "\n"
+		)
+		commands: list = []
+
+		result = self.draft(
+			[LETTER, WILL],
+			commands=commands,
+			converter=FakeConverter(),
+		)
+
+		self.assertEqual("drafted", result["status"])
+		self.assertEqual(
+			["Will Template.docx"],
+			[Path(command[command.index("--base") + 1]).name for command in commands],
+		)
+		self.assertFalse(
+			(self.client / client_lifecycle.PREPARATION_DIR / "Engagement Letter - Alice Example.docx").exists()
+		)
+		self.assertTrue(
+			(self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").is_file()
+		)
 
 	def test_conflicting_stage_names_stop_with_a_readable_gate(self) -> None:
 		(self.client / "1 - Drafts").mkdir()
@@ -761,7 +866,7 @@ class AdvanceTests(unittest.TestCase):
 		self.assertIn(client_lifecycle.DRAFTS_DIR, result["message"])
 		self.assertIn("Merge them by hand", result["message"])
 		self.assertTrue((self.client / "1 - Drafts").is_dir())
-		self.assertFalse((self.client / client_lifecycle.SETUP_DIR).exists())
+		self.assertFalse((self.client / client_lifecycle.SOURCE_DIR).exists())
 
 	def test_a_record_that_cannot_be_imported_is_a_structured_failure(self) -> None:
 		self.ready_engagement()
@@ -792,6 +897,7 @@ class ClientAdvanceCliTests(unittest.TestCase):
 		self.assertIs(lily_cli.command_client_advance, parsed.func)
 		self.assertIsNone(parsed.agent_model)
 		self.assertEqual(1800, parsed.timeout)
+		self.assertEqual("drafts", parsed.stage)
 
 		result = {"status": "needs_review", "ok": False, "message": "held at the gate"}
 		stdout = io.StringIO()
@@ -830,6 +936,20 @@ class ClientDraftCliTests(unittest.TestCase):
 		self.assertIs(lily_cli.command_client_draft, parsed.func)
 		self.assertIsNone(parsed.agent_model)
 		self.assertEqual(1800, parsed.timeout)
+		self.assertEqual("drafts", parsed.stage)
+		preparation = lily_cli.build_parser().parse_args(
+			[
+				"client",
+				"draft",
+				"--client-dir",
+				"c",
+				"--templates-dir",
+				"t",
+				"--stage",
+				"preparation",
+			]
+		)
+		self.assertEqual("preparation", preparation.stage)
 
 	def test_the_command_prints_json_and_exits_nonzero_for_a_hold(self) -> None:
 		parsed = self.parse()

@@ -106,6 +106,26 @@ pub enum DocumentStatus {
     Executed,
 }
 
+/// The lifecycle stage a required document is prepared or drafted into.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentStage {
+    /// The unsigned engagement letter in `1 - Preparation`.
+    Preparation,
+    /// A review copy in `3 - Drafts`.
+    #[default]
+    Drafts,
+}
+
+impl DocumentStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Preparation => "preparation",
+            Self::Drafts => "drafts",
+        }
+    }
+}
+
 /// A document the questionnaire calls for, with its drafting state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequiredDocument {
@@ -123,6 +143,10 @@ pub struct RequiredDocument {
     pub client_key: Option<String>,
     #[serde(default = "default_true")]
     pub draft_ready: bool,
+    /// Where the document is drafted. An older record has no field, and every
+    /// document it names is a review draft.
+    #[serde(default)]
+    pub stage: DocumentStage,
 }
 
 fn default_true() -> bool {

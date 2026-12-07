@@ -6,6 +6,7 @@ mod actions;
 mod client_folders;
 mod client_status;
 mod engagement;
+mod finals;
 mod lily_file;
 mod pdf_questionnaire;
 mod provenance;
@@ -18,6 +19,7 @@ mod tidy;
 use actions::{draft_client_documents, plan_client_documents};
 use client_status::{client_library_status, client_lifecycle};
 use engagement::detect_client_engagement;
+use finals::{finalize_client_documents, plan_client_finals};
 use lily_file::open_file_in_os;
 use questionnaire::{
     convert_client_questionnaire, questionnaire_has_answers, rebuild_client_questionnaire,
@@ -108,6 +110,8 @@ fn main() {
             save_settings,
             plan_client_documents,
             draft_client_documents,
+            plan_client_finals,
+            finalize_client_documents,
             detect_client_engagement,
             plan_folder_tidy,
             apply_folder_tidy,

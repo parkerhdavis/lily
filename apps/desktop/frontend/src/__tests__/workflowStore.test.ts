@@ -9,10 +9,10 @@ describe("workflowStore", () => {
 
 	test("opening a client starts where the caller points it", () => {
 		const store = useWorkflowStore.getState();
-		store.setClientStage("signings");
+		store.setClientStage("signed");
 		store.openClient();
 		expect(useWorkflowStore.getState().step).toBe("client");
-		expect(useWorkflowStore.getState().clientStage).toBe("setup");
+		expect(useWorkflowStore.getState().clientStage).toBe("source");
 
 		store.openClient("drafts");
 		expect(useWorkflowStore.getState().clientStage).toBe("drafts");

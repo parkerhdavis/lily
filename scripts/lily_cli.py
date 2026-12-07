@@ -9,8 +9,8 @@ normalized document text; applies minimal formatting-preserving edits; and
 verifies the result.
 
 Usage:
-	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir>
-	scripts/lily client draft --client-dir <client-dir> --templates-dir <templates-dir>
+	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir> [--stage preparation|drafts]
+	scripts/lily client draft --client-dir <client-dir> --templates-dir <templates-dir> [--stage preparation|drafts]
 	scripts/lily client status <library-root> [--no-sync]
 	scripts/lily client lifecycle <client-dir> [--no-sync]
 	scripts/lily template inspect <template.docx>
@@ -19,6 +19,7 @@ Usage:
 	scripts/lily docx edit --base <base.docx> --edits <edits.json> --output <candidate.docx> --report <report.json>
 	scripts/lily docx fidelity --base <base.docx> --candidate <candidate.docx> --report <report.json>
 	scripts/lily docx tracked --base <template.docx> --candidate <draft.docx> --output <review.docx>
+	scripts/lily docx final --docx <draft.docx> --output <final.pdf>
 	scripts/lily docx draft-agent --base <template.docx> --client-dir <client-dir> --output-dir <dir>
 	scripts/lily questionnaire convert|rebuild --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily layout --docx <document.docx> --output-dir <dir>
@@ -36,6 +37,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -44,7 +46,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from docx_utils import extract_document_text, render_snapshot
+from docx_utils import extract_document_text, is_variable_part, render_snapshot
 import client_lifecycle
 import docx_edit
 import track_changes
@@ -209,6 +211,7 @@ def command_client_advance(args) -> None:
 		Path(args.templates_dir).expanduser(),
 		agent_model=args.agent_model,
 		timeout=args.timeout,
+		stage=args.stage,
 	)
 	print(json.dumps(result, indent=2))
 	if result.get("status") not in {"ready_to_draft", "complete"}:
@@ -223,6 +226,7 @@ def command_client_draft(args) -> None:
 		Path(args.templates_dir).expanduser(),
 		agent_model=args.agent_model,
 		timeout=args.timeout,
+		stage=args.stage,
 	)
 	print(json.dumps(result, indent=2))
 	if result.get("status") not in {"drafted", "complete"}:
@@ -405,8 +409,76 @@ def command_docx_tracked(args) -> None:
 	print(json.dumps(summary, indent=2))
 
 
+def command_docx_final(args) -> None:
+	"""Accept tracked changes and render a signature-ready PDF."""
+	import questionnaire_agent
+
+	docx_path = Path(args.docx).expanduser().resolve()
+	output = Path(args.output).expanduser().resolve()
+	if not docx_path.is_file():
+		fail(f"Document not found: {docx_path}")
+	if output.suffix.lower() != ".pdf":
+		fail("The final output must be a .pdf")
+	if output.resolve() == docx_path.resolve():
+		fail("The draft and the final PDF must be different files")
+	output.parent.mkdir(parents=True, exist_ok=True)
+	try:
+		entries = docx_edit.read_entries(docx_path)
+	except (OSError, zipfile.BadZipFile) as error:
+		fail(f"{docx_path} is not a readable DOCX: {error}")
+	revised = False
+	clean_entries = []
+	for info, data in entries:
+		if not info.filename.startswith("word/") or not info.filename.endswith(".xml"):
+			clean_entries.append((info, data))
+			continue
+		if not is_variable_part(info.filename):
+			clean_entries.append((info, data))
+			continue
+		try:
+			xml = data.decode("utf-8")
+		except UnicodeDecodeError:
+			clean_entries.append((info, data))
+			continue
+		if "<w:ins " not in xml and "<w:del " not in xml:
+			clean_entries.append((info, data))
+			continue
+		accepted = track_changes.accept_changes(xml)
+		try:
+			ET.fromstring(accepted)
+		except ET.ParseError as error:
+			fail(f"Accepting the changes in {info.filename} produced invalid XML: {error}")
+		clean_entries.append((info, accepted.encode("utf-8")))
+		revised = True
+	try:
+		with tempfile.TemporaryDirectory(prefix=".lily-final-", dir=output.parent) as temporary:
+			work = Path(temporary)
+			if revised:
+				source = work / f"{docx_path.stem} (clean).docx"
+				docx_edit.write_entries(source, clean_entries)
+			else:
+				source = docx_path
+			pdf = questionnaire_agent.convert_docx_to_pdf(source, work, strict=True)
+			os.replace(pdf, output)
+	except questionnaire_agent.QuestionnaireError as error:
+		fail(str(error))
+	except (OSError, ValueError) as error:
+		fail(f"The final PDF could not be written: {error}")
+	print(
+		json.dumps(
+			{
+				"ok": True,
+				"docx": str(docx_path),
+				"pdf": str(output),
+				"accepted_changes": revised,
+			},
+			indent=2,
+		)
+	)
+
+
 def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
-	"""Derive the client record from the questionnaire step's Questionnaire.pdf."""
+	"""Derive the client record from the preparation step's Questionnaire.pdf."""
 	questionnaire = client_lifecycle.questionnaire_file(client_dir, "Questionnaire.pdf")
 	if not questionnaire.is_file():
 		fail(
@@ -687,34 +759,16 @@ def document_diff(left: Path, right: Path) -> str:
 
 
 def render_pdf_pages(docx_path: Path, output_dir: Path, dpi: int) -> dict:
+	import questionnaire_agent
+
 	output_dir.mkdir(parents=True, exist_ok=True)
-	soffice = shutil.which("soffice") or shutil.which("libreoffice")
-	if not soffice:
-		fail("LibreOffice (soffice) is not on PATH")
 	pdftoppm = shutil.which("pdftoppm")
 	if not pdftoppm:
 		fail("pdftoppm is not on PATH")
-	profile = output_dir / "lo-profile"
-	profile.mkdir(exist_ok=True)
-	convert = subprocess.run(
-		[
-			soffice,
-			"--headless",
-			f"-env:UserInstallation={profile.as_uri()}",
-			"--convert-to",
-			"pdf",
-			"--outdir",
-			str(output_dir),
-			str(docx_path),
-		],
-		capture_output=True,
-		text=True,
-	)
-	if convert.returncode != 0:
-		fail(convert.stderr.strip() or f"LibreOffice exited {convert.returncode}")
-	pdf_path = output_dir / f"{docx_path.stem}.pdf"
-	if not pdf_path.is_file():
-		fail(f"LibreOffice produced no PDF for {docx_path}")
+	try:
+		pdf_path = questionnaire_agent.convert_docx_to_pdf(docx_path, output_dir)
+	except questionnaire_agent.QuestionnaireError as error:
+		fail(str(error))
 	for old in output_dir.glob("page-*.png"):
 		old.unlink()
 	prefix = output_dir / "page"
@@ -763,17 +817,27 @@ def command_layout(args) -> None:
 
 
 def command_doctor(args) -> None:
+	import questionnaire_agent
+
 	render_binary = resolve_render_binary()
 	templates = Path(
 		os.environ.get("LILY_TEMPLATES", "~/Carelaw/carelaw-lily/Templates")
 	).expanduser()
 	form = templates / "00 - Questionnaire" / "Estate Planning Questionnaire.pdf"
+	wordcraft = questionnaire_agent.wordcraft_binary()
+	libreoffice = questionnaire_agent.libreoffice_binary()
+	converter = wordcraft or libreoffice
 
 	checks = {
 		"python": {"version": sys.version.split()[0], "ok": sys.version_info >= (3, 10)},
 		"lily_render": {"path": str(render_binary), "ok": render_binary.is_file()},
 		"templates": {"path": str(templates), "ok": templates.is_dir()},
 		"questionnaire_form": {"path": str(form), "ok": form.is_file()},
+		"pdf_converter": {
+			"path": converter,
+			"backend": "wordcraft" if wordcraft else "libreoffice" if libreoffice else "",
+			"ok": bool(converter),
+		},
 	}
 	print(json.dumps({"checks": checks}, indent=2))
 	if args.strict and not all(check.get("ok") for check in checks.values()):
@@ -823,6 +887,12 @@ def build_parser() -> argparse.ArgumentParser:
 	client_advance.add_argument("--templates-dir", required=True, help="The template library")
 	client_advance.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	client_advance.add_argument("--timeout", type=int, default=1800)
+	client_advance.add_argument(
+		"--stage",
+		choices=["preparation", "drafts"],
+		default="drafts",
+		help="Which document stage to plan: the engagement letter or the review drafts",
+	)
 	client_advance.set_defaults(func=command_client_advance)
 
 	client_draft = client_sub.add_parser(
@@ -833,6 +903,12 @@ def build_parser() -> argparse.ArgumentParser:
 	client_draft.add_argument("--templates-dir", required=True, help="The template library")
 	client_draft.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	client_draft.add_argument("--timeout", type=int, default=1800)
+	client_draft.add_argument(
+		"--stage",
+		choices=["preparation", "drafts"],
+		default="drafts",
+		help="Which document stage to draft: the engagement letter or the review drafts",
+	)
 	client_draft.set_defaults(func=command_client_draft)
 
 	client_status_command = client_sub.add_parser(
@@ -914,6 +990,13 @@ def build_parser() -> argparse.ArgumentParser:
 	)
 	docx_tracked.set_defaults(func=command_docx_tracked)
 
+	docx_final = docx_sub.add_parser(
+		"final", help="Accept tracked changes and render a signature-ready PDF"
+	)
+	docx_final.add_argument("--docx", required=True, help="Reviewed draft DOCX")
+	docx_final.add_argument("--output", required=True, help="Final PDF to write")
+	docx_final.set_defaults(func=command_docx_final)
+
 	docx_draft_agent = docx_sub.add_parser(
 		"draft-agent", help="Draft and visually review a copied DOCX with an agent"
 	)
@@ -921,7 +1004,7 @@ def build_parser() -> argparse.ArgumentParser:
 	docx_draft_agent.add_argument(
 		"--client-dir",
 		required=True,
-		help="Client folder whose questionnaire step holds Questionnaire.pdf",
+		help="Client folder whose preparation step holds Questionnaire.pdf",
 	)
 	docx_draft_agent.add_argument("--output-dir", required=True, help="Candidate and review bundle directory")
 	docx_draft_agent.add_argument(
@@ -951,12 +1034,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 	questionnaire_rebuild = questionnaire_sub.add_parser(
 		"rebuild",
-		help="Build Questionnaire.pdf from the questionnaire step's answers and regenerate the report",
+		help="Build Questionnaire.pdf from the preparation step's answers and regenerate the report",
 	)
 	questionnaire_rebuild.add_argument(
 		"--client-dir",
 		required=True,
-		help="Client folder whose questionnaire step holds Questionnaire Answers.json",
+		help="Client folder whose preparation step holds Questionnaire Answers.json",
 	)
 	questionnaire_rebuild.add_argument(
 		"--templates-dir", required=True, help="Template library holding 00 - Questionnaire"

@@ -16,9 +16,9 @@ interface WorkflowState {
 
 export const useWorkflowStore = create<WorkflowState>((set) => ({
 	step: "library",
-	clientStage: "setup",
+	clientStage: "source",
 	setStep: (step) => set({ step }),
-	openClient: (stage = "setup") => set({ step: "client", clientStage: stage }),
+	openClient: (stage = "source") => set({ step: "client", clientStage: stage }),
 	goToLibrary: () => set({ step: "library" }),
 	goToSettings: () => set({ step: "app-settings" }),
 	setClientStage: (stage) => set({ clientStage: stage }),

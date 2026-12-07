@@ -14,21 +14,22 @@ import client_lifecycle
 class LifecycleTests(unittest.TestCase):
 	def test_every_step_names_its_folder_and_its_action(self) -> None:
 		self.assertEqual(
-			["setup", "questionnaire", "engagement", "drafts", "signings"],
+			["source", "preparation", "engagement", "drafts", "finals", "signed"],
 			[step["id"] for step in client_lifecycle.LIFECYCLE],
 		)
 		self.assertEqual(
 			[
-				"0 - Setup",
-				"1 - Questionnaire",
+				"0 - Source",
+				"1 - Preparation",
 				"2 - Engagement",
 				"3 - Drafts",
-				"4 - Signings",
+				"4 - Finals",
+				"5 - Signed",
 			],
 			list(client_lifecycle.STAGE_DIRS),
 		)
 		self.assertEqual(
-			["organize", "questionnaire", "engagement", "draft", "signings"],
+			["organize", "prepare", "engagement", "draft", "finalize", "signed"],
 			[step["action"] for step in client_lifecycle.LIFECYCLE],
 		)
 		for step in client_lifecycle.LIFECYCLE:
@@ -37,21 +38,42 @@ class LifecycleTests(unittest.TestCase):
 	def test_the_step_helpers_resolve_inside_the_client(self) -> None:
 		with tempfile.TemporaryDirectory() as temporary:
 			client = Path(temporary) / "Client"
-			self.assertEqual(client / "0 - Setup", client_lifecycle.step_dir(client, "setup"))
+			self.assertEqual(client / "0 - Source", client_lifecycle.step_dir(client, "source"))
 			self.assertEqual(
-				client / "1 - Questionnaire" / "Questionnaire.pdf",
+				client / "1 - Preparation" / "Questionnaire.pdf",
 				client_lifecycle.questionnaire_file(client, "Questionnaire.pdf"),
 			)
 
+	def test_the_engagement_letter_is_a_preparation_document(self) -> None:
+		self.assertEqual(
+			client_lifecycle.PREPARATION_STAGE,
+			client_lifecycle.requirement_stage({"stage": "preparation"}),
+		)
+		self.assertEqual(
+			client_lifecycle.DRAFTS_STAGE,
+			client_lifecycle.requirement_stage({}),
+		)
+		self.assertEqual(
+			client_lifecycle.DRAFTS_STAGE,
+			client_lifecycle.requirement_stage({"stage": "unknown"}),
+		)
+
 	def test_an_old_name_is_still_a_stage_name(self) -> None:
 		for name in (
+			"0 - Setup",
 			"0 - Source Files",
 			"0 - Information",
+			"1 - Questionnaire",
 			"1 - Drafts",
 			"1 - Engagement",
 			"2 - Drafts",
 			"2 - Executed Docs",
 			"3 - Signed",
+			"4 - Signings",
 		):
 			self.assertTrue(client_lifecycle.is_stage_name(name), name)
 		self.assertFalse(client_lifecycle.is_stage_name("Client.lily"))
+
+
+if __name__ == "__main__":
+	unittest.main()

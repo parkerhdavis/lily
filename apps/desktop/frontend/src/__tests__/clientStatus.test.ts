@@ -203,7 +203,7 @@ describe("client ordering", () => {
 	test("surfaces wait-for-sync first, then open work, then settled matters", () => {
 		const clients = [
 			matter({ name: "Zimmerman", next_step: "signed" }),
-			matter({ name: "bravo", next_step: "questionnaire" }),
+			matter({ name: "bravo", next_step: "preparation" }),
 			matter({ name: "Young", next_step: "wait_for_sync" }),
 			matter({ name: "Alpha", next_step: "draft" }),
 			matter({ name: "Baker", next_step: "drafted" }),
@@ -241,22 +241,27 @@ describe("client ordering", () => {
 	test("treats only signed and drafted as settled", () => {
 		expect(isSettledNextStep("signed")).toBe(true);
 		expect(isSettledNextStep("drafted")).toBe(true);
+		expect(isSettledNextStep("signing")).toBe(false);
+		expect(isSettledNextStep("finalize")).toBe(false);
 		expect(isSettledNextStep("review")).toBe(false);
 		expect(isSettledNextStep(undefined)).toBe(false);
 	});
 
 	test("opens the lifecycle step that the scan names", () => {
-		expect(lifecycleStageForStep("organize")).toBe("setup");
-		expect(lifecycleStageForStep("questionnaire")).toBe("questionnaire");
-		expect(lifecycleStageForStep("questionnaire_review")).toBe("questionnaire");
+		expect(lifecycleStageForStep("organize")).toBe("source");
+		expect(lifecycleStageForStep("preparation")).toBe("preparation");
+		expect(lifecycleStageForStep("preparation_review")).toBe("preparation");
+		expect(lifecycleStageForStep("prepare")).toBe("preparation");
 		expect(lifecycleStageForStep("engagement")).toBe("engagement");
 		expect(lifecycleStageForStep("engagement_review")).toBe("engagement");
 		expect(lifecycleStageForStep("needs_roles")).toBe("drafts");
 		expect(lifecycleStageForStep("draft")).toBe("drafts");
 		expect(lifecycleStageForStep("drafted")).toBe("drafts");
 		expect(lifecycleStageForStep("review")).toBe("drafts");
-		expect(lifecycleStageForStep("signed")).toBe("signings");
-		expect(lifecycleStageForStep("wait_for_sync")).toBe("setup");
+		expect(lifecycleStageForStep("finalize")).toBe("finals");
+		expect(lifecycleStageForStep("signing")).toBe("signed");
+		expect(lifecycleStageForStep("signed")).toBe("signed");
+		expect(lifecycleStageForStep("wait_for_sync")).toBe("source");
 	});
 });
 

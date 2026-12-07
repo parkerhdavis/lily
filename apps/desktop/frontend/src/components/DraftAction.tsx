@@ -15,6 +15,7 @@ interface PlannedDocument {
 	filename: string;
 	client_key: string | null;
 	draft_ready: boolean;
+	stage: string;
 	review_filed: boolean;
 }
 
@@ -43,10 +44,15 @@ interface DraftOutcome {
 }
 
 export default function DraftAction({
-	draftsFolder,
+	stageFolder,
+	stage,
+	reloadKey,
 	onChanged,
 }: {
-	draftsFolder: string;
+	stageFolder: string;
+	stage: "preparation" | "drafts";
+	/** Changes when an earlier step's record changes, so the plan reloads. */
+	reloadKey?: string;
 	onChanged?: () => void;
 }) {
 	const { settings, save } = useSettingsStore();
@@ -82,6 +88,7 @@ export default function DraftAction({
 				const result = await invoke<DraftPlan>("plan_client_documents", {
 					workingDir: directory,
 					templatesDir,
+					stage,
 				});
 				if (directory !== folder) return;
 				setPlan(result);
@@ -102,7 +109,7 @@ export default function DraftAction({
 				setLoading(false);
 			}
 		},
-		[folder, templatesDir],
+		[folder, reloadKey, stage, templatesDir],
 	);
 
 	const refreshPlan = useCallback(
@@ -112,6 +119,7 @@ export default function DraftAction({
 				const result = await invoke<DraftPlan>("plan_client_documents", {
 					workingDir: directory,
 					templatesDir,
+					stage,
 				});
 				if (directory !== folder) return;
 				setPlan(result);
@@ -130,7 +138,7 @@ export default function DraftAction({
 				setError(String(failure));
 			}
 		},
-		[folder, templatesDir],
+		[folder, reloadKey, stage, templatesDir],
 	);
 
 	useEffect(() => {
@@ -191,9 +199,12 @@ export default function DraftAction({
 					workingDir: folder,
 					templatesDir,
 					documents: requests,
-					apiKey,
-					agentRepoDir: settings.agent_repo_dir,
-					agentModel: settings.agent_model,
+					stage,
+					settings: {
+						api_key: apiKey,
+						agent_repo_dir: settings.agent_repo_dir,
+						agent_model: settings.agent_model,
+					},
 				});
 				setOutcomes(results);
 				await refreshPlan(folder);
@@ -216,6 +227,7 @@ export default function DraftAction({
 			settings.agent_model,
 			settings.agent_repo_dir,
 			settings.ollama_api_key,
+			stage,
 			templatesDir,
 		],
 	);
@@ -231,10 +243,10 @@ export default function DraftAction({
 		void runDocuments(documents);
 	};
 
-	const revealDrafts = async () => {
+	const revealStage = async () => {
 		if (!folder) return;
 		await invoke("open_file_in_os", {
-			filePath: `${folder}/${draftsFolder}`,
+			filePath: `${folder}/${stageFolder}`,
 		});
 	};
 
@@ -245,16 +257,17 @@ export default function DraftAction({
 
 	const documents = plan?.documents ?? [];
 	const gated = plan !== null && !plan.ready;
+	const preparation = stage === "preparation";
 
 	return (
 		<div className="flex flex-col gap-6">
 			<section className="flex flex-col gap-3 rounded-lg border border-base-300 p-4">
-				<SectionHeading>Drafting setup</SectionHeading>
+				<SectionHeading>Drafting Setup</SectionHeading>
 				<div className="flex items-center gap-3">
 					<button className="btn btn-ghost btn-xs" onClick={chooseTemplates}>
 						{templatesDir
-							? "Change template library"
-							: "Choose template library"}
+							? "Change Template Library"
+							: "Choose Template Library"}
 					</button>
 					{templatesDir && (
 						<span className="truncate text-xs text-base-content/50">
@@ -264,7 +277,7 @@ export default function DraftAction({
 				</div>
 				<label className="flex flex-col gap-1">
 					<span className="text-xs font-semibold uppercase tracking-wider text-base-content/50">
-						Ollama Cloud key
+						Ollama Cloud Key
 					</span>
 					<input
 						type="password"
@@ -290,14 +303,14 @@ export default function DraftAction({
 
 			{gated && plan && (
 				<section className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-4">
-					<SectionHeading>Drafting is held</SectionHeading>
+					<SectionHeading>Drafting Is Held</SectionHeading>
 					<p className="text-sm whitespace-pre-wrap">{plan.gate}</p>
 				</section>
 			)}
 
 			{plan?.signing_date && (
 				<p className="text-sm text-base-content/70">
-					Signing date:{" "}
+					Signing Date:{" "}
 					<span className="font-medium text-base-content">
 						{plan.signing_date}
 					</span>
@@ -307,7 +320,9 @@ export default function DraftAction({
 			{documents.length > 0 && (
 				<section className="flex flex-col gap-3">
 					<div className="flex items-baseline justify-between">
-						<SectionHeading>Documents</SectionHeading>
+						<SectionHeading>
+							{preparation ? "Engagement Letter" : "Documents"}
+						</SectionHeading>
 						<span className="text-xs text-base-content/50">
 							{selected.size} of {documents.length} selected
 						</span>
@@ -334,12 +349,12 @@ export default function DraftAction({
 											</span>
 											{!document.draft_ready && (
 												<span className="badge badge-ghost badge-xs">
-													needs role assignments
+													Needs Role Assignments
 												</span>
 											)}
 											{document.review_filed && (
 												<span className="badge badge-ghost badge-xs">
-													Already filed
+													Already Filed
 												</span>
 											)}
 										</div>
@@ -376,16 +391,18 @@ export default function DraftAction({
 				>
 					{running
 						? "Drafting..."
-						: `Draft ${selected.size} document${selected.size === 1 ? "" : "s"}`}
+						: preparation
+							? "Draft Engagement Letter"
+							: `Draft ${selected.size} Document${selected.size === 1 ? "" : "s"}`}
 				</button>
 				{folder && (
-					<button className="btn btn-ghost btn-sm" onClick={revealDrafts}>
-						Open drafts folder
+					<button className="btn btn-ghost btn-sm" onClick={revealStage}>
+						{preparation ? "Open Preparation Folder" : "Open Drafts Folder"}
 					</button>
 				)}
 				{plan?.review_notes && (
 					<button className="btn btn-ghost btn-sm" onClick={openReviewNotes}>
-						Open review notes
+						{preparation ? "Open Preparation Notes" : "Open Review Notes"}
 					</button>
 				)}
 			</div>
