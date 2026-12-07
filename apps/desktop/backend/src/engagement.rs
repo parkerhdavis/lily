@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::command;
 
 use crate::client_folders::{ENGAGEMENT_DIR, ENGAGEMENT_RECORD};
-use crate::docx_agent::repository;
+use crate::repository::repository;
 use crate::sync::SyncPolicy;
 
 /// The reading script's default budget for one model turn.

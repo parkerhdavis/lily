@@ -9,7 +9,7 @@
 use serde_json::Value;
 use tauri::command;
 
-use crate::docx_agent::repository;
+use crate::repository::repository;
 
 /// Run one `scripts/lily client` command and return its JSON report.
 fn run_client_cli(arguments: &[&str], agent_repo_dir: Option<String>) -> Result<Value, String> {

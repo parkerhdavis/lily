@@ -321,70 +321,6 @@ mod tests {
 	}
 
 	#[test]
-	fn merge_preserves_contact_ids_and_existing_document_state() {
-		let preview = synthetic_preview();
-		let mut lily = build_client_lily(&preview, "Questionnaire.pdf");
-		let jordan = lily
-			.contacts
-			.iter()
-			.find(|contact| contact.full_name == "Jordan Morgan")
-			.expect("jordan")
-			.id
-			.clone();
-		lily.required_documents[0].status = crate::lily_file::DocumentStatus::Reviewing;
-		lily.required_documents[0].document_filename = Some("Drafted.docx".to_string());
-		lily.required_documents[0].id = "existing-document".to_string();
-		let before = lily.required_documents.len();
-		let counts = merge_questionnaire(&mut lily, &preview);
-		assert_eq!(counts.documents_added, 0);
-		assert_eq!(lily.required_documents.len(), before);
-		assert_eq!(lily.required_documents[0].id, "existing-document");
-		assert_eq!(
-			lily.required_documents[0].status,
-			crate::lily_file::DocumentStatus::Reviewing
-		);
-		assert_eq!(
-			lily.required_documents[0].document_filename.as_deref(),
-			Some("Drafted.docx")
-		);
-		assert!(lily
-			.contacts
-			.iter()
-			.any(|contact| contact.id == jordan && contact.full_name == "Jordan Morgan"));
-	}
-
-	#[test]
-	fn merge_removes_an_undrafted_shared_entry_for_a_now_per_client_template() {
-		let preview = synthetic_preview();
-		let mut lily = build_client_lily(&preview, "Questionnaire.pdf");
-		lily.required_documents
-			.push(crate::lily_file::RequiredDocument {
-				id: "shared-living-will".to_string(),
-				template_rel_path: LIVING_WILL_TEMPLATE.to_string(),
-				status: crate::lily_file::DocumentStatus::NotStarted,
-				document_filename: None,
-				notes: String::new(),
-				signed_artifacts: Vec::new(),
-				client_key: None,
-				draft_ready: true,
-				proposed_filename: None,
-			});
-		let before = lily.required_documents.len();
-		let counts = merge_questionnaire(&mut lily, &preview);
-		assert_eq!(counts.documents_added, 0);
-		assert_eq!(lily.required_documents.len(), before - 1);
-		let living_wills: Vec<_> = lily
-			.required_documents
-			.iter()
-			.filter(|document| document.template_rel_path == LIVING_WILL_TEMPLATE)
-			.collect();
-		assert_eq!(living_wills.len(), 2);
-		assert!(living_wills
-			.iter()
-			.all(|document| document.client_key.is_some()));
-	}
-
-	#[test]
 	fn builds_a_joint_client_from_a_synthetic_preview() {
 		let mut preview = synthetic_preview();
 		preview.required_document_count =
@@ -491,85 +427,6 @@ mod tests {
 			.required_documents
 			.iter()
 			.all(|document| document.draft_ready));
-	}
-
-	#[test]
-	fn creates_a_client_folder_from_the_demo_questionnaire() {
-		let path = demo_path();
-		if !path.is_file() {
-			return;
-		}
-		let parent = std::env::temp_dir().join(format!("lily-pdf-client-{}", Uuid::new_v4()));
-		std::fs::create_dir_all(&parent).expect("parent");
-		let created = create_client_from_questionnaire(
-			parent.to_string_lossy().to_string(),
-			path.to_string_lossy().to_string(),
-			None,
-		)
-		.expect("create client");
-		assert_eq!(created.folder_name, "Morgan, Alexandria and Morgan, Jordan");
-		assert_eq!(created.required_document_count, 14);
-		let directory = Path::new(&created.directory);
-		assert!(directory.join("Questionnaire.pdf").is_file());
-		let lily = crate::lily_file::read_lily_file(&created.directory).expect("lily");
-		assert_eq!(lily.lily_version, crate::migrations::CURRENT_VERSION);
-		assert_eq!(lily.variables["Has Spouse"], "true");
-		assert_eq!(lily.variables["Client Spouse Name"], "Jordan Lee Morgan");
-		assert_eq!(lily.variables["Client has Children"], "true");
-		assert_eq!(lily.variables["Has Minor Children"], "true");
-		assert!(lily.questionnaire_pdf.as_ref().expect("pdf record").sha256.len() == 64);
-		std::fs::remove_dir_all(&parent).ok();
-	}
-
-	#[test]
-	fn drafts_and_renders_the_second_clients_gpoa() {
-		let demo = demo_path();
-		let templates = std::path::Path::new(
-			"/home/parker/Carelaw/carelaw-lily/Templates",
-		);
-		if !demo.is_file() || !templates.is_dir() {
-			return;
-		}
-		let parent = std::env::temp_dir().join(format!("lily-b-gpoa-{}", Uuid::new_v4()));
-		std::fs::create_dir_all(&parent).expect("parent");
-		let created = create_client_from_questionnaire(
-			parent.to_string_lossy().to_string(),
-			demo.to_string_lossy().to_string(),
-			None,
-		)
-		.expect("create client");
-		let lily = crate::lily_file::read_lily_file(&created.directory).expect("lily");
-		let requirement = lily
-			.required_documents
-			.iter()
-			.find(|document| {
-				document.client_key.as_deref() == Some("b")
-					&& document.template_rel_path.contains("GPOA Template")
-			})
-			.expect("B GPOA");
-		let filename = crate::lily_file::draft_required_document(
-			created.directory.clone(),
-			requirement.id.clone(),
-			templates.to_string_lossy().to_string(),
-		)
-		.expect("draft");
-		let document = std::path::Path::new(&created.directory).join(&filename);
-		let plan = templates
-			.join("02 - Power of Attorney and Medical Templates/Plans/GPOA.plan.json");
-		let skeleton = templates
-			.join("02 - Power of Attorney and Medical Templates/GPOA Template.docx");
-		crate::plan::render_plan_document(
-			document.to_string_lossy().to_string(),
-			plan.to_string_lossy().to_string(),
-			Some(skeleton.to_string_lossy().to_string()),
-		)
-		.expect("render");
-		let text = crate::docx_ops::document_lines(&document)
-			.expect("lines")
-			.join(" ");
-		assert!(text.contains("JORDAN MORGAN"), "{text}");
-		assert!(text.contains("ALEXANDRIA RAE MORGAN"), "{text}");
-		std::fs::remove_dir_all(&parent).ok();
 	}
 
 	#[test]
@@ -1390,100 +1247,45 @@ const POUR_OVER_TEMPLATE: &str =
 	"03 - Will Templates/Pour Over Will Template.docx";
 const TRUST_TEMPLATE: &str = "04 - Trust Templates/Trust Agreement Template.docx";
 
-/// What a successful import created.
-#[derive(Debug, Clone, Serialize)]
-pub struct CreatedQuestionnaireClient {
-	pub directory: String,
-	pub folder_name: String,
-	pub warnings: Vec<String>,
-	pub required_document_count: usize,
-}
-
-/// Create a client folder and `.lily` from a filled questionnaire.
-#[tauri::command]
-pub fn create_client_from_questionnaire(
-	parent_dir: String,
-	pdf_path: String,
-	folder_name: Option<String>,
-) -> Result<CreatedQuestionnaireClient, String> {
-	let preview = preview_questionnaire(Path::new(&pdf_path))?;
-	if preview.clients.is_empty() {
-		return Err("The questionnaire has no client name.".to_string());
-	}
-	let folder = folder_name
-		.filter(|name| !name.trim().is_empty())
-		.map(|name| sanitize_folder_name(&name))
-		.unwrap_or_else(|| suggested_folder_name(&preview));
-	let parent = Path::new(&parent_dir);
-	if !parent.is_dir() {
-		return Err(format!("Client library is not a directory: {}", parent_dir));
-	}
-	let directory = parent.join(&folder);
-	if directory.exists() {
-		return Err(format!("Client folder already exists: {}", directory.display()));
-	}
-	std::fs::create_dir(&directory)
-		.map_err(|error| format!("Failed to create {}: {}", directory.display(), error))?;
-
-	let result = (|| -> Result<CreatedQuestionnaireClient, String> {
-		let pdf_filename = "Questionnaire.pdf";
-		std::fs::copy(&pdf_path, directory.join(pdf_filename))
-			.map_err(|error| format!("Failed to store the questionnaire PDF: {}", error))?;
-		let lily = build_client_lily(&preview, pdf_filename);
-		crate::lily_file::write_client_lily(&directory.to_string_lossy(), &lily)?;
-		crate::lily_file::resolve_contact_variables(directory.to_string_lossy().to_string())?;
-		Ok(CreatedQuestionnaireClient {
-			directory: directory.to_string_lossy().to_string(),
-			folder_name: folder.clone(),
-			warnings: preview.warnings.clone(),
-			required_document_count: lily.required_documents.len(),
-		})
-	})();
-	if result.is_err() {
-		let _ = std::fs::remove_dir_all(&directory);
-	}
-	result
-}
-
 fn suggested_folder_name(preview: &QuestionnairePreview) -> String {
-	let client = |key: &str| preview.clients.iter().find(|client| client.key == key);
-	let named = |client: &PreviewClient| {
-		format!(
-			"{}, {}",
-			sanitize_folder_name(&client.last_name),
-			sanitize_folder_name(&client.first_name)
-		)
-	};
-	match (client("a"), client("b")) {
-		(Some(a), Some(b)) if !b.first_name.is_empty() && !b.last_name.is_empty() => {
-			format!("{} and {}", named(a), named(b))
-		}
-		(Some(a), _) => named(a),
-		(None, Some(b)) => named(b),
-		(None, None) => "New Client".to_string(),
-	}
+    let client = |key: &str| preview.clients.iter().find(|client| client.key == key);
+    let named = |client: &PreviewClient| {
+        format!(
+            "{}, {}",
+            sanitize_folder_name(&client.last_name),
+            sanitize_folder_name(&client.first_name)
+        )
+    };
+    match (client("a"), client("b")) {
+        (Some(a), Some(b)) if !b.first_name.is_empty() && !b.last_name.is_empty() => {
+            format!("{} and {}", named(a), named(b))
+        }
+        (Some(a), _) => named(a),
+        (None, Some(b)) => named(b),
+        (None, None) => "New Client".to_string(),
+    }
 }
 
 fn sanitize_folder_name(value: &str) -> String {
-	let mut result: String = value
-		.chars()
-		.map(|character| match character {
-			'<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '#' | '^' | '[' | ']' => '-',
-			control if control.is_control() => '-',
-			other => other,
-		})
-		.collect();
-	while result.ends_with(' ') || result.ends_with('.') {
-		result.pop();
-	}
-	if result.trim().is_empty() {
-		"New Client".to_string()
-	} else {
-		result
-	}
+    let mut result: String = value
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '#' | '^' | '[' | ']' => '-',
+            control if control.is_control() => '-',
+            other => other,
+        })
+        .collect();
+    while result.ends_with(' ') || result.ends_with('.') {
+        result.pop();
+    }
+    if result.trim().is_empty() {
+        "New Client".to_string()
+    } else {
+        result
+    }
 }
 
-/// Build the `.lily` content for a parsed questionnaire.
+/// Build the client record for a parsed questionnaire.
 pub fn build_client_lily(preview: &QuestionnairePreview, pdf_filename: &str) -> LilyFile {
 	let (contacts, roster_ids, name_ids) = build_contacts(preview);
 	let mut lily = LilyFile {
@@ -2040,234 +1842,4 @@ fn required_document(
 		client_key: client_key.map(str::to_string),
 		draft_ready,
 	}
-}
-
-// ─── Re-import ─────────────────────────────────────────────────────────────
-
-/// A preview of what re-importing would change on an existing client.
-#[derive(Debug, Clone, Serialize)]
-pub struct QuestionnaireUpdateReport {
-	pub preview: QuestionnairePreview,
-	pub variables_added: Vec<String>,
-	pub variables_changed: Vec<String>,
-	pub contacts_added: usize,
-	pub contacts_updated: usize,
-	pub documents_added: usize,
-	pub documents_updated: usize,
-}
-
-#[derive(Debug, Clone, Default)]
-struct UpdateCounts {
-	variables_added: Vec<String>,
-	variables_changed: Vec<String>,
-	contacts_added: usize,
-	contacts_updated: usize,
-	documents_added: usize,
-	documents_updated: usize,
-}
-
-/// Preview a re-import without writing anything.
-#[tauri::command]
-pub fn preview_questionnaire_update(
-	working_dir: String,
-	pdf_path: String,
-) -> Result<QuestionnaireUpdateReport, String> {
-	let preview = preview_questionnaire(Path::new(&pdf_path))?;
-	let mut lily = crate::lily_file::read_lily_file(&working_dir)?;
-	let counts = merge_questionnaire(&mut lily, &preview);
-	Ok(QuestionnaireUpdateReport {
-		preview,
-		variables_added: counts.variables_added,
-		variables_changed: counts.variables_changed,
-		contacts_added: counts.contacts_added,
-		contacts_updated: counts.contacts_updated,
-		documents_added: counts.documents_added,
-		documents_updated: counts.documents_updated,
-	})
-}
-
-/// Apply the re-import to an existing client.
-#[tauri::command]
-pub fn apply_questionnaire_update(
-	working_dir: String,
-	pdf_path: String,
-) -> Result<QuestionnaireUpdateReport, String> {
-	let preview = preview_questionnaire(Path::new(&pdf_path))?;
-	let mut lily = crate::lily_file::read_lily_file(&working_dir)?;
-	let counts = merge_questionnaire(&mut lily, &preview);
-	let destination = Path::new(&working_dir).join("Questionnaire.pdf");
-	if Path::new(&pdf_path) != destination {
-		if destination.exists() {
-			let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f");
-			let backup = destination.with_file_name(format!(
-				"Questionnaire.pdf.bak-{}",
-				stamp
-			));
-			std::fs::copy(&destination, backup).map_err(|error| {
-				format!("Failed to back up the previous questionnaire PDF: {}", error)
-			})?;
-		}
-		std::fs::copy(&pdf_path, &destination)
-			.map_err(|error| format!("Failed to store the questionnaire PDF: {}", error))?;
-	}
-	crate::lily_file::write_client_lily(&working_dir, &lily)?;
-	crate::lily_file::resolve_contact_variables(working_dir.clone())?;
-	Ok(QuestionnaireUpdateReport {
-		preview,
-		variables_added: counts.variables_added,
-		variables_changed: counts.variables_changed,
-		contacts_added: counts.contacts_added,
-		contacts_updated: counts.contacts_updated,
-		documents_added: counts.documents_added,
-		documents_updated: counts.documents_updated,
-	})
-}
-
-const MANAGED_VARIABLES: &[&str] = &[
-	"Plan Includes Trust",
-	"Pour-Over Trust Name",
-	"Trust Name",
-	"Estate Distribution Summary",
-	"Distribution Instructions",
-	"Tangible Property Recipient(s)",
-	"Additional HIPAA Releases",
-	"Has Additional HIPAA Releases",
-];
-
-fn merge_questionnaire(lily: &mut LilyFile, preview: &QuestionnairePreview) -> UpdateCounts {
-	let fresh = build_client_lily(preview, "Questionnaire.pdf");
-	let mut counts = UpdateCounts::default();
-
-	// Clear the keys this importer owns so a cleared PDF answer disappears
-	// instead of leaving the previous value behind.
-	for key in MANAGED_VARIABLES {
-		lily.variables.remove(*key);
-	}
-
-	for (key, value) in &fresh.variables {
-		match lily.variables.get(key) {
-			None => {
-				counts.variables_added.push(key.clone());
-				lily.variables.insert(key.clone(), value.clone());
-			}
-			Some(existing) if existing != value => {
-				counts.variables_changed.push(key.clone());
-				lily.variables.insert(key.clone(), value.clone());
-			}
-			Some(_) => {}
-		}
-	}
-
-	let mut id_map: HashMap<String, String> = HashMap::new();
-	for fresh_contact in &fresh.contacts {
-		let existing = lily.contacts.iter_mut().find(|contact| {
-			same_name(&contact.full_name, &fresh_contact.full_name)
-		});
-		if let Some(existing) = existing {
-			id_map.insert(fresh_contact.id.clone(), existing.id.clone());
-			let updated = crate::lily_file::Contact {
-				id: existing.id.clone(),
-				..fresh_contact.clone()
-			};
-			if *existing != updated {
-				counts.contacts_updated += 1;
-				*existing = updated;
-			}
-		} else {
-			id_map.insert(fresh_contact.id.clone(), fresh_contact.id.clone());
-			counts.contacts_added += 1;
-			lily.contacts.push(fresh_contact.clone());
-		}
-	}
-
-	lily.contact_bindings = fresh
-		.contact_bindings
-		.into_iter()
-		.map(|(role, binding)| (role, remap_binding(binding, &id_map)))
-		.collect();
-	lily.client_roles = fresh
-		.client_roles
-		.into_iter()
-		.map(|(client, roles)| {
-			(
-				client,
-				roles
-					.into_iter()
-					.map(|(role, binding)| (role, remap_binding(binding, &id_map)))
-					.collect(),
-			)
-		})
-		.collect();
-	lily.co_client = fresh.co_client;
-	lily.estate = fresh.estate;
-	lily.questionnaire_pdf = fresh.questionnaire_pdf;
-
-	// A template that has become per-client replaces an undrafted shared entry
-	// from an earlier import. A drafted shared file is kept so its work is not
-	// lost.
-	let per_client_templates: BTreeSet<String> = fresh
-		.required_documents
-		.iter()
-		.filter(|document| document.client_key.is_some())
-		.map(|document| document.template_rel_path.clone())
-		.collect();
-	lily.required_documents.retain(|document| {
-		!(document.client_key.is_none()
-			&& document.document_filename.is_none()
-			&& per_client_templates.contains(&document.template_rel_path))
-	});
-
-	for fresh_document in fresh.required_documents {
-		let existing = lily.required_documents.iter_mut().find(|document| {
-			document.template_rel_path == fresh_document.template_rel_path
-				&& document.client_key == fresh_document.client_key
-		});
-		if let Some(existing) = existing {
-			let mut changed = false;
-			if existing.proposed_filename != fresh_document.proposed_filename {
-				existing.proposed_filename = fresh_document.proposed_filename;
-				changed = true;
-			}
-			if existing.draft_ready != fresh_document.draft_ready {
-				existing.draft_ready = fresh_document.draft_ready;
-				changed = true;
-			}
-			if changed {
-				counts.documents_updated += 1;
-			}
-		} else {
-			counts.documents_added += 1;
-			lily.required_documents.push(fresh_document);
-		}
-	}
-
-	counts
-}
-
-fn remap_binding(
-	mut binding: crate::lily_file::ContactBinding,
-	ids: &HashMap<String, String>,
-) -> crate::lily_file::ContactBinding {
-	if let Some(id) = &binding.contact_id {
-		if let Some(mapped) = ids.get(id) {
-			binding.contact_id = Some(mapped.clone());
-		}
-	}
-	if let Some(contact_ids) = &mut binding.contact_ids {
-		for id in contact_ids {
-			if let Some(mapped) = ids.get(id) {
-				*id = mapped.clone();
-			}
-		}
-	}
-	if let Some(assignments) = &mut binding.assignments {
-		for assignment in assignments {
-			for id in &mut assignment.contact_ids {
-				if let Some(mapped) = ids.get(id) {
-					*id = mapped.clone();
-				}
-			}
-		}
-	}
-	binding
 }
