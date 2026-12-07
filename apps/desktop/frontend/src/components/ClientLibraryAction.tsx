@@ -17,6 +17,7 @@ import {
 	documentErrorText,
 	documentSummary,
 	engagementBadge,
+	lifecycleStageForStep,
 	nextStepBadge,
 	organizationBadge,
 	questionnaireBadge,
@@ -116,9 +117,9 @@ export default function ClientLibraryAction() {
 		setRefreshToken((token) => token + 1);
 	};
 
-	const openMatter = (path: string) => {
+	const openMatter = (path: string, nextStep: string | null | undefined) => {
 		setFolder(path);
-		openClient();
+		openClient(lifecycleStageForStep(nextStep));
 	};
 
 	return (
@@ -269,7 +270,9 @@ export default function ClientLibraryAction() {
 												<ClientRow
 													key={client.path}
 													client={client}
-													onOpen={() => openMatter(client.path)}
+													onOpen={() =>
+														openMatter(client.path, client.next_step)
+													}
 												/>
 											))}
 										</tbody>

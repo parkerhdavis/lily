@@ -56,7 +56,7 @@ The app is a GUI over one client's lifecycle. The client folder holds the record
 
 ### Browse the Client Library
 - The Client Library is the home screen. It reads every client folder under a configured library root and reports each matter's organization, Dropbox sync state, questionnaire and engagement state, filed and blocked documents, signed count, and the next step the scan names
-- The screen is read-only: it changes no client folder, and **Open Client** is its only action, selecting that folder and opening its lifecycle
+- The screen is read-only: it changes no client folder, and **Open Client** is its only action, selecting that folder and opening its lifecycle at the step the scan's next action names
 - Library roots are chosen from the list already stored in Settings, and **Add Folder** saves a new one from the same screen. An install with no root selected is prompted to choose one
 - `scripts/lily client status <library-root>` prints the same report without the app, and `scripts/lily client lifecycle <client-dir>` prints one matter's lifecycle
 

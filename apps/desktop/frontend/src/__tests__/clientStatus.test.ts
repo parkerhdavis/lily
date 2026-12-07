@@ -9,6 +9,7 @@ import {
 	documentSummary,
 	engagementBadge,
 	isSettledNextStep,
+	lifecycleStageForStep,
 	nextStepBadge,
 	organizationBadge,
 	questionnaireBadge,
@@ -242,6 +243,20 @@ describe("client ordering", () => {
 		expect(isSettledNextStep("drafted")).toBe(true);
 		expect(isSettledNextStep("review")).toBe(false);
 		expect(isSettledNextStep(undefined)).toBe(false);
+	});
+
+	test("opens the lifecycle step that the scan names", () => {
+		expect(lifecycleStageForStep("organize")).toBe("setup");
+		expect(lifecycleStageForStep("questionnaire")).toBe("questionnaire");
+		expect(lifecycleStageForStep("questionnaire_review")).toBe("questionnaire");
+		expect(lifecycleStageForStep("engagement")).toBe("engagement");
+		expect(lifecycleStageForStep("engagement_review")).toBe("engagement");
+		expect(lifecycleStageForStep("needs_roles")).toBe("drafts");
+		expect(lifecycleStageForStep("draft")).toBe("drafts");
+		expect(lifecycleStageForStep("drafted")).toBe("drafts");
+		expect(lifecycleStageForStep("review")).toBe("drafts");
+		expect(lifecycleStageForStep("signed")).toBe("signings");
+		expect(lifecycleStageForStep("wait_for_sync")).toBe("setup");
 	});
 });
 

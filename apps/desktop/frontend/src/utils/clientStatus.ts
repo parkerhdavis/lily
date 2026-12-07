@@ -8,7 +8,7 @@
  * second judgement about the folder.
  */
 
-import type { LifecycleStep } from "@/types";
+import type { LifecycleStep, LifecycleStepId } from "@/types";
 import { extractFolderName } from "@/utils/path";
 
 export type BadgeTone = "success" | "warning" | "error" | "info" | "neutral";
@@ -186,6 +186,31 @@ export function organizationBadge(
 
 export function nextStepBadge(step: string | null | undefined): Badge {
 	return badgeFor(NEXT_STEP_BADGES, step, "info");
+}
+
+/** The lifecycle step whose action the scan's next step names. */
+export function lifecycleStageForStep(
+	step: string | null | undefined,
+): LifecycleStepId {
+	switch (step) {
+		case "organize":
+			return "setup";
+		case "questionnaire":
+		case "questionnaire_review":
+			return "questionnaire";
+		case "engagement":
+		case "engagement_review":
+			return "engagement";
+		case "draft":
+		case "needs_roles":
+		case "drafted":
+		case "review":
+			return "drafts";
+		case "signed":
+			return "signings";
+		default:
+			return "setup";
+	}
 }
 
 /** The daisyUI class a badge tone renders with. */

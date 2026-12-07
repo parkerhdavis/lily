@@ -7,12 +7,15 @@ describe("workflowStore", () => {
 		expect(useWorkflowStore.getState().step).toBe("library");
 	});
 
-	test("opening a client starts at the first lifecycle step", () => {
+	test("opening a client starts where the caller points it", () => {
 		const store = useWorkflowStore.getState();
-		store.setClientStage("drafts");
+		store.setClientStage("signings");
 		store.openClient();
 		expect(useWorkflowStore.getState().step).toBe("client");
 		expect(useWorkflowStore.getState().clientStage).toBe("setup");
+
+		store.openClient("drafts");
+		expect(useWorkflowStore.getState().clientStage).toBe("drafts");
 	});
 
 	test("settings and library are reachable from the client screen", () => {
