@@ -595,8 +595,6 @@ where
 			.arg(&job)
 			.arg("--guidance")
 			.arg(&signing_guidance)
-			.arg("--agent-backend")
-			.arg("ollama")
 			.arg("--agent-model")
 			.arg(
 				settings

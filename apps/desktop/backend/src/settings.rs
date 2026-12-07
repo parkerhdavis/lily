@@ -33,9 +33,6 @@ pub struct AppSettings {
     /// Directories containing client folders (like templates_dir but for clients).
     #[serde(default)]
     pub client_library_dirs: Vec<String>,
-    /// Command that starts the external drafting agent (default: opencode).
-    #[serde(default)]
-    pub agent_command: Option<String>,
     /// Optional model passed to the drafting agent.
     #[serde(default)]
     pub agent_model: Option<String>,

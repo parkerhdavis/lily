@@ -9,7 +9,6 @@ export interface AppSettings {
 	attorney_name: string | null;
 	autosave: boolean | null;
 	client_library_dirs: string[];
-	agent_command: string | null;
 	agent_model: string | null;
 	agent_repo_dir: string | null;
 	ollama_api_key: string | null;
