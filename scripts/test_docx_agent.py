@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import client_lifecycle
 import docx_edit
 import lily_cli
 import ollama_agent
@@ -167,7 +168,9 @@ report = docx_edit.apply_edits(base, candidate, edits)
 			make_docx(base, paragraph("JOHN DOE", "00000060"))
 			client_dir = directory / "client"
 			client_dir.mkdir()
-			(client_dir / "Questionnaire.pdf").write_bytes(b"%PDF-1.4 questionnaire")
+			questionnaire = client_lifecycle.questionnaire_file(client_dir, "Questionnaire.pdf")
+			questionnaire.parent.mkdir()
+			questionnaire.write_bytes(b"%PDF-1.4 questionnaire")
 			binary = fake_render_binary(
 				directory / "lily-render",
 				{
@@ -238,7 +241,9 @@ report = docx_edit.apply_edits(base, candidate, edits)
 			make_docx(base, paragraph("JOHN DOE", "00000060"))
 			client_dir = directory / "client"
 			client_dir.mkdir()
-			(client_dir / "Questionnaire.pdf").write_bytes(b"%PDF-1.4 questionnaire")
+			questionnaire = client_lifecycle.questionnaire_file(client_dir, "Questionnaire.pdf")
+			questionnaire.parent.mkdir()
+			questionnaire.write_bytes(b"%PDF-1.4 questionnaire")
 			binary = fake_render_binary(
 				directory / "lily-render",
 				{"lily_type": "client", "lily_version": 5, "variables": {}, "contacts": []},

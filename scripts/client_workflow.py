@@ -3,15 +3,15 @@
 """Advance a client folder as far as its own files allow, without the app.
 
 ``advance`` is the file-first preparation the desktop actions perform: it puts
-the folder in its four-stage shape, validates the attorney's questionnaire
+the folder in its lifecycle shape, validates the attorney's questionnaire
 answers, reads the engagement stage, and plans the documents the record calls
 for. It never drafts. ``draft`` repeats that preparation and then, only after a
 fresh Dropbox and readiness check, drafts each ready document that is not
-already filed under ``2 - Drafts``.
+already filed under ``3 - Drafts``.
 
 Every step reads and writes files in the client folder, so running either
 command twice is safe: a rebuild never rewrites the answers, an unchanged
-engagement reading skips the model, and a review copy already in ``2 - Drafts``
+engagement reading skips the model, and a review copy already in ``3 - Drafts``
 is never drafted again. A folder inside the firm's Dropbox is changed only
 while ``dropbox filestatus`` reports it ``up to date``; see ``dropbox_sync``.
 
@@ -36,19 +36,17 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import client_lifecycle
 import dropbox_sync
 import engagement_agent
 import ollama_agent
 import questionnaire_agent
 from lily_cli import import_questionnaire_record
 
-STAGE_DIRS = ("0 - Information", "1 - Engagement", "2 - Drafts", "3 - Signed")
-LEGACY_STAGES = (
-	("0 - Source Files", "0 - Information"),
-	("1 - Drafts", "2 - Drafts"),
-	("2 - Executed Docs", "3 - Signed"),
-)
-DRAFTS_DIR = "2 - Drafts"
+STAGE_DIRS = client_lifecycle.STAGE_DIRS
+LEGACY_STAGES = client_lifecycle.LEGACY_STAGES
+DRAFTS_DIR = client_lifecycle.DRAFTS_DIR
+QUESTIONNAIRE_DIR = client_lifecycle.QUESTIONNAIRE_DIR
 ANSWERS_FILE = questionnaire_agent.ANSWERS_FILE
 REVIEW_SUFFIX = " (review)"
 REVIEW_NOTES = "Review Notes.md"
@@ -105,6 +103,34 @@ def migrate_stages(client: Path) -> str | None:
 def ensure_stage_dirs(client: Path) -> None:
 	for name in STAGE_DIRS:
 		(client / name).mkdir(parents=True, exist_ok=True)
+
+
+def migrate_questionnaire_files(client: Path) -> str | None:
+	"""Move the questionnaire working files into their lifecycle step.
+
+	A folder from before the lifecycle folders kept these at the client root.
+	The move is done only while the step folder has no file of that name, so a
+	folder holding both is a conflict the attorney settles by hand.
+	"""
+	folder = client / QUESTIONNAIRE_DIR
+	moves = [
+		(client / name, folder / name)
+		for name in client_lifecycle.QUESTIONNAIRE_FILES
+		if (client / name).is_file()
+	]
+	if not moves:
+		return None
+	for source, destination in moves:
+		if destination.exists():
+			return (
+				f"Both {source.name} at the client root and in {QUESTIONNAIRE_DIR} exist in "
+				f"{client}. Merge them by hand, then run advance again; Lily does not "
+				"guess which copy is current."
+			)
+	folder.mkdir(parents=True, exist_ok=True)
+	for source, destination in moves:
+		source.rename(destination)
+	return None
 
 
 # ── Document selection ──────────────────────────────────────────────────────
@@ -460,7 +486,7 @@ def _engagement_reasons(engagement: dict) -> list[str]:
 
 
 def _pending_reviews(client: Path) -> list[str]:
-	answers_path = client / ANSWERS_FILE
+	answers_path = client / QUESTIONNAIRE_DIR / ANSWERS_FILE
 	if not answers_path.is_file():
 		return []
 	try:
@@ -575,7 +601,7 @@ def _advance(
 		return _outcome("needs_review", "sync", sync["message"], **base)
 	run_dir = _run_directory(run_root)
 
-	# 1. The four stages exist, and an old folder is migrated in place.
+	# 1. Every lifecycle folder exists, and an old folder is migrated in place.
 	try:
 		conflict = migrate_stages(client)
 	except OSError as error:
@@ -590,6 +616,7 @@ def _advance(
 		return _outcome("needs_review", "stages", conflict, run_dir=run_dir, **base)
 	try:
 		ensure_stage_dirs(client)
+		conflict = migrate_questionnaire_files(client)
 	except OSError as error:
 		return _outcome(
 			"failed",
@@ -598,10 +625,12 @@ def _advance(
 			run_dir=run_dir,
 			**base,
 		)
+	if conflict:
+		return _outcome("needs_review", "stages", conflict, run_dir=run_dir, **base)
 
 	# 2. The questionnaire is rebuilt from the attorney's answers, or converted
 	# from the old form. Its structured result travels in the outcome.
-	answers_path = client / ANSWERS_FILE
+	answers_path = client / QUESTIONNAIRE_DIR / ANSWERS_FILE
 	questionnaire_run = run_dir / "questionnaire"
 	try:
 		if answers_path.is_file():

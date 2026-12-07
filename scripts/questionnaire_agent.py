@@ -6,17 +6,17 @@ The converter in the template library owns the form: it reads a fillable PDF's
 fields, maps a legacy form, builds and validates the current questionnaire, and
 writes the conversion report. This module adds the page-by-page transcription
 path for a scanned, flat-text, or DOCX questionnaire, then runs the same build,
-validate, and report steps so every path ends at the same three files at the
-client root: ``Questionnaire Answers.json``, ``Questionnaire.pdf``, and
+validate, and report steps so every path ends at the same three files in the
+questionnaire step: ``Questionnaire Answers.json``, ``Questionnaire.pdf``, and
 ``Conversion Report.md``.
 
 The answers file is the attorney's record. ``rebuild`` reads it and never
 rewrites it, so an edited answer survives the next build. A validation failure
 is an ordinary ``ok:false`` outcome with a report, not a process failure.
 
-Every build writes ``Questionnaire Validation.json`` at the client root, hashing
-the built PDF and the answers it was validated against. Drafting reads that
-receipt as a hard gate, so a build or validation failure writes ``ok:false``
+Every build writes ``Questionnaire Validation.json`` in the questionnaire step,
+hashing the built PDF and the answers it was validated against. Drafting reads
+that receipt as a hard gate, so a build or validation failure writes ``ok:false``
 before it returns and no earlier receipt can release answers it never saw.
 """
 
@@ -33,15 +33,16 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import client_lifecycle
 import ollama_agent
 
 QUESTIONNAIRE_PROJECT = "00 - Questionnaire"
 CONVERTER = "scripts/convert.ts"
 CURRENT_FORM = "Estate Planning Questionnaire.pdf"
-ANSWERS_FILE = "Questionnaire Answers.json"
-OUTPUT_PDF = "Questionnaire.pdf"
-REPORT_FILE = "Conversion Report.md"
-VALIDATION_FILE = "Questionnaire Validation.json"
+ANSWERS_FILE = client_lifecycle.QUESTIONNAIRE_ANSWERS
+OUTPUT_PDF = client_lifecycle.QUESTIONNAIRE_PDF
+REPORT_FILE = client_lifecycle.CONVERSION_REPORT
+VALIDATION_FILE = client_lifecycle.QUESTIONNAIRE_VALIDATION
 RECEIPT_VERSION = 1
 
 DEFAULT_DPI = 150
@@ -217,6 +218,11 @@ def _absolute(path: str | Path) -> str:
 	return str(Path(path).expanduser().resolve())
 
 
+def _working_file(client: Path, name: str) -> Path:
+	"""A questionnaire working file inside the questionnaire step."""
+	return client / client_lifecycle.QUESTIONNAIRE_DIR / name
+
+
 def questionnaire_kind(inspection: dict, path: Path) -> str:
 	resolved = _resolved(path)
 	for entry in inspection.get("files") or []:
@@ -236,7 +242,7 @@ def choose_questionnaire(
 	The converter recommends name-matched PDFs and never a DOCX, so a folder
 	holding only a Word form falls through to the file list here.
 	"""
-	output = _resolved(client_dir / OUTPUT_PDF)
+	output = _resolved(_working_file(client_dir, OUTPUT_PDF))
 	form = _resolved(current_form)
 
 	def usable(path: str | Path) -> bool:
@@ -958,8 +964,8 @@ def write_validation_receipt(
 ) -> Path:
 	"""Write the receipt the drafting gate reads, hashing the files it names."""
 	client = _resolved(client_dir)
-	answers_path = Path(answers) if answers is not None else client / ANSWERS_FILE
-	pdf_path = Path(questionnaire) if questionnaire is not None else client / OUTPUT_PDF
+	answers_path = Path(answers) if answers is not None else _working_file(client, ANSWERS_FILE)
+	pdf_path = Path(questionnaire) if questionnaire is not None else _working_file(client, OUTPUT_PDF)
 	receipt = {
 		"schema_version": RECEIPT_VERSION,
 		"generated": _timestamp(),
@@ -974,7 +980,7 @@ def write_validation_receipt(
 		"mismatches": list(mismatches or []),
 		"validator": validator if isinstance(validator, dict) else {},
 	}
-	path = client / VALIDATION_FILE
+	path = _working_file(client, VALIDATION_FILE)
 	path.parent.mkdir(parents=True, exist_ok=True)
 	temporary = path.with_name(f"{path.name}.tmp")
 	temporary.write_text(
@@ -1002,8 +1008,8 @@ def validation_receipt_problem(client_dir: Path | str) -> str | None:
 	folder rather than passing as legacy.
 	"""
 	client = _resolved(client_dir)
-	answers = client / ANSWERS_FILE
-	receipt_path = client / VALIDATION_FILE
+	answers = _working_file(client, ANSWERS_FILE)
+	receipt_path = _working_file(client, VALIDATION_FILE)
 	if not answers.is_file():
 		if receipt_path.is_file():
 			return (
@@ -1032,7 +1038,7 @@ def validation_receipt_problem(client_dir: Path | str) -> str | None:
 			f"The questionnaire did not validate: {detail}. "
 			"Fix Questionnaire Answers.json and rebuild before drafting."
 		)
-	pdf = client / OUTPUT_PDF
+	pdf = _working_file(client, OUTPUT_PDF)
 	if not pdf.is_file():
 		return f"No {OUTPUT_PDF} in {client}; rebuild the questionnaire before drafting"
 	if receipt.get("answers_sha256") != _file_hash(answers):
@@ -1195,7 +1201,7 @@ def _failed(
 			existing = read_answers(answers)
 		except QuestionnaireError:
 			existing = None
-	report_path = report or (client_dir / REPORT_FILE)
+	report_path = report or _working_file(client_dir, REPORT_FILE)
 	try:
 		write_report_fallback(
 			report_path,
@@ -1415,8 +1421,8 @@ def convert(
 	"""Convert the folder's old questionnaire into the current form."""
 	client = _resolved(client_dir)
 	templates = _resolved(templates_dir)
-	answers_path = client / ANSWERS_FILE
-	report_path = client / REPORT_FILE
+	answers_path = _working_file(client, ANSWERS_FILE)
+	report_path = _working_file(client, REPORT_FILE)
 	try:
 		project, _, form = _questionnaire_project(templates)
 	except QuestionnaireError as error:
@@ -1479,7 +1485,14 @@ def convert(
 			run_dir=run_dir,
 		)
 	return _finish(
-		active, answers_path, client / OUTPUT_PDF, report_path, client, str(source), kind, run_dir
+		active,
+		answers_path,
+		_working_file(client, OUTPUT_PDF),
+		report_path,
+		client,
+		str(source),
+		kind,
+		run_dir,
 	)
 
 
@@ -1550,8 +1563,8 @@ def rebuild(
 	"""Rebuild the questionnaire PDF from the attorney-edited root answers."""
 	client = _resolved(client_dir)
 	templates = _resolved(templates_dir)
-	answers_path = client / ANSWERS_FILE
-	report_path = client / REPORT_FILE
+	answers_path = _working_file(client, ANSWERS_FILE)
+	report_path = _working_file(client, REPORT_FILE)
 	try:
 		project, _, form = _questionnaire_project(templates)
 	except QuestionnaireError as error:
@@ -1577,7 +1590,7 @@ def rebuild(
 	return _finish(
 		active,
 		answers_path,
-		client / OUTPUT_PDF,
+		_working_file(client, OUTPUT_PDF),
 		report_path,
 		client,
 		questionnaire,

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import client_lifecycle
 import client_workflow
 import dropbox_sync
 import lily_cli
@@ -90,9 +91,10 @@ def questionnaire_result(status: str = "converted", ok: bool = True, **extra) ->
 
 def write_questionnaire(client: Path, review: list | None = None) -> Path:
 	"""Write the answers, the built PDF, and a receipt the gate accepts."""
-	answers = client / questionnaire_agent.ANSWERS_FILE
+	answers = client_lifecycle.questionnaire_file(client, questionnaire_agent.ANSWERS_FILE)
+	answers.parent.mkdir(parents=True, exist_ok=True)
 	answers.write_text(json.dumps({**ANSWERS, "review": review or []}) + "\n")
-	pdf = client / questionnaire_agent.OUTPUT_PDF
+	pdf = client_lifecycle.questionnaire_file(client, questionnaire_agent.OUTPUT_PDF)
 	pdf.write_bytes(b"%PDF-1.4 built")
 	questionnaire_agent.write_validation_receipt(
 		client,
@@ -161,6 +163,7 @@ class AdvanceTests(unittest.TestCase):
 		self.root = Path(self.temporary.name)
 		self.client = self.root / "Flanagan Joint Estate Planning"
 		self.client.mkdir()
+		(self.client / client_lifecycle.QUESTIONNAIRE_DIR).mkdir()
 		self.templates = self.root / "Templates"
 		project = self.templates / questionnaire_agent.QUESTIONNAIRE_PROJECT
 		(project / "scripts").mkdir(parents=True)
@@ -175,7 +178,7 @@ class AdvanceTests(unittest.TestCase):
 		self.temporary.cleanup()
 
 	def ready_engagement(self) -> None:
-		engagement = self.client / "1 - Engagement"
+		engagement = self.client / client_lifecycle.ENGAGEMENT_DIR
 		engagement.mkdir(parents=True, exist_ok=True)
 		(engagement / "Engagement.json").write_text(
 			json.dumps(
@@ -266,11 +269,11 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual(1, len(converted))
 		self.assertEqual("test-model", converted[0]["agent_model"])
 		self.assertEqual("converted", result["questionnaire"]["status"])
-		self.assertTrue((self.client / questionnaire_agent.VALIDATION_FILE).is_file())
+		self.assertTrue((client_lifecycle.questionnaire_file(self.client, questionnaire_agent.VALIDATION_FILE)).is_file())
 
 	def test_existing_answers_are_rebuilt_without_being_rewritten(self) -> None:
 		self.ready_engagement()
-		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers = client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text(json.dumps(ANSWERS) + "\n")
 		before = answers.read_bytes()
 		converter = FakeConverter()
@@ -296,14 +299,14 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual("ready_to_draft", result["status"])
 		self.assertTrue(result["ok"])
 		self.assertEqual("ready", result["stage"])
-		self.assertTrue((self.client / "Questionnaire.pdf").is_file())
-		self.assertTrue((self.client / questionnaire_agent.VALIDATION_FILE).is_file())
+		self.assertTrue((client_lifecycle.questionnaire_file(self.client, "Questionnaire.pdf")).is_file())
+		self.assertTrue((client_lifecycle.questionnaire_file(self.client, questionnaire_agent.VALIDATION_FILE)).is_file())
 		self.assertEqual([], commands)
 		self.assertEqual(["ready"], [row["status"] for row in result["documents"]])
-		self.assertFalse((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").exists())
+		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists())
 
 	def test_a_validation_failure_stops_before_the_engagement(self) -> None:
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		converter = FakeConverter(
 			{
 				"ok": False,
@@ -332,10 +335,10 @@ class AdvanceTests(unittest.TestCase):
 		self.assertIn("did not validate", result["message"])
 		self.assertIsNone(result["engagement"])
 		self.assertEqual([], result["documents"])
-		self.assertEqual([], list((self.client / "2 - Drafts").iterdir()))
+		self.assertEqual([], list((self.client / client_lifecycle.DRAFTS_DIR).iterdir()))
 
 	def test_an_unresolved_review_item_stops_before_the_engagement(self) -> None:
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(
 			json.dumps(
 				{
 					**ANSWERS,
@@ -362,7 +365,7 @@ class AdvanceTests(unittest.TestCase):
 		self.assertIsNone(result["engagement"])
 
 	def test_an_engagement_that_is_not_ready_stops_before_drafting(self) -> None:
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		with (
 			patch.object(
 				client_workflow,
@@ -385,8 +388,8 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_every_ready_unfiled_document_is_drafted_and_filed(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
-		drafts = self.client / "2 - Drafts"
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
+		drafts = self.client / client_lifecycle.DRAFTS_DIR
 		drafts.mkdir()
 		filed = drafts / "HIPAA - Alice Example (review).docx"
 		filed.write_bytes(b"filed earlier")
@@ -434,7 +437,7 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_a_failed_document_still_drafts_the_ones_after_it(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		commands: list = []
 
 		result = self.draft(
@@ -452,7 +455,7 @@ class AdvanceTests(unittest.TestCase):
 		self.assertIn("the drafting agent failed", rows["doc-will"]["message"])
 		self.assertEqual("drafted", rows["doc-gpoa"]["status"])
 		self.assertTrue(
-			(self.client / "2 - Drafts" / "GPOA Template (review).docx").is_file()
+			(self.client / client_lifecycle.DRAFTS_DIR / "GPOA Template (review).docx").is_file()
 		)
 
 		notes = Path(result["review_notes"]).read_text()
@@ -463,8 +466,8 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_advance_prepares_the_plan_and_never_drafts(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
-		drafts = self.client / "2 - Drafts"
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
+		drafts = self.client / client_lifecycle.DRAFTS_DIR
 		drafts.mkdir()
 		filed = drafts / "HIPAA - Alice Example (review).docx"
 		filed.write_bytes(b"filed earlier")
@@ -497,10 +500,10 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_repeat_draft_is_idempotent(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		first = self.draft([WILL, GPOA], converter=FakeConverter())
 		self.assertEqual("drafted", first["status"])
-		answers_before = (self.client / questionnaire_agent.ANSWERS_FILE).read_bytes()
+		answers_before = (client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).read_bytes()
 		notes_before = Path(first["review_notes"]).read_bytes()
 
 		with patch.object(
@@ -514,14 +517,14 @@ class AdvanceTests(unittest.TestCase):
 		self.assertTrue(second["ok"])
 		self.assertEqual(
 			answers_before,
-			(self.client / questionnaire_agent.ANSWERS_FILE).read_bytes(),
+			(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).read_bytes(),
 		)
 		self.assertEqual(notes_before, Path(first["review_notes"]).read_bytes())
 		self.assertTrue(all(row["status"] == "filed" for row in second["documents"]))
 
 	def test_a_later_draft_retries_a_failed_row_without_touching_a_filed_one(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		first_commands: list = []
 		first = self.draft(
 			[WILL, GPOA],
@@ -530,7 +533,7 @@ class AdvanceTests(unittest.TestCase):
 			converter=FakeConverter(),
 		)
 		self.assertEqual("failed", first["status"])
-		filed = self.client / "2 - Drafts" / "GPOA Template (review).docx"
+		filed = self.client / client_lifecycle.DRAFTS_DIR / "GPOA Template (review).docx"
 		self.assertTrue(filed.is_file())
 		filed_before = filed.read_bytes()
 
@@ -553,7 +556,7 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_a_folder_outside_dropbox_never_runs_the_cli(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 
 		with patch.object(
 			client_workflow.dropbox_sync,
@@ -570,7 +573,7 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_up_to_date_is_the_only_release_and_the_run_continues(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		cli = self.fake_dropbox("/client: Up-to-Date")
 
 		check = dropbox_sync.check(self.client, root=self.root, cli=str(cli))
@@ -587,7 +590,7 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_every_non_ready_answer_holds_before_any_client_mutation(self) -> None:
 		self.ready_engagement()
-		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers = client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text(json.dumps(ANSWERS) + "\n")
 		answers_before = answers.read_bytes()
 		cases = [
@@ -618,13 +621,13 @@ class AdvanceTests(unittest.TestCase):
 					self.assertFalse((self.client / stage).exists(), stage)
 				self.assertEqual(
 					["Engagement.json"],
-					[path.name for path in (self.client / "1 - Engagement").iterdir()],
+					[path.name for path in (self.client / client_lifecycle.ENGAGEMENT_DIR).iterdir()],
 				)
-				self.assertFalse((self.client / questionnaire_agent.OUTPUT_PDF).exists())
+				self.assertFalse((client_lifecycle.questionnaire_file(self.client, questionnaire_agent.OUTPUT_PDF)).exists())
 
 	def test_a_failed_or_unreadable_or_missing_cli_holds_the_folder(self) -> None:
 		self.ready_engagement()
-		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers = client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text(json.dumps(ANSWERS) + "\n")
 		answers_before = answers.read_bytes()
 
@@ -659,7 +662,7 @@ class AdvanceTests(unittest.TestCase):
 					self.assertFalse((self.client / stage).exists(), stage)
 				self.assertEqual(
 					["Engagement.json"],
-					[path.name for path in (self.client / "1 - Engagement").iterdir()],
+					[path.name for path in (self.client / client_lifecycle.ENGAGEMENT_DIR).iterdir()],
 				)
 
 		missing_folder = self.root / "Not Created"
@@ -671,7 +674,7 @@ class AdvanceTests(unittest.TestCase):
 
 	def test_draft_is_required_and_rechecks_dropbox_before_drafting(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		ready_cli = self.fake_dropbox("/client: up to date", name="fake-dropbox-ready")
 		commands: list = []
 
@@ -680,7 +683,7 @@ class AdvanceTests(unittest.TestCase):
 		)
 		self.assertEqual("ready_to_draft", prepared["status"])
 		self.assertEqual([], commands)
-		self.assertFalse((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").exists())
+		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists())
 
 		syncing_cli = self.fake_dropbox("/client: syncing", name="fake-dropbox-syncing")
 		held = self.draft(
@@ -694,7 +697,7 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual("sync", held["stage"])
 		self.assertIn("syncing", held["message"])
 		self.assertEqual([], commands)
-		self.assertFalse((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").exists())
+		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists())
 
 		drafted = self.draft(
 			[WILL],
@@ -705,13 +708,13 @@ class AdvanceTests(unittest.TestCase):
 		)
 		self.assertEqual("drafted", drafted["status"])
 		self.assertEqual(1, len(commands))
-		self.assertTrue((self.client / "2 - Drafts" / "Will - Alice Example (review).docx").is_file())
+		self.assertTrue((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").is_file())
 
 	def test_old_stage_names_are_renamed_in_place(self) -> None:
 		(self.client / "0 - Source Files").mkdir()
 		(self.client / "0 - Source Files" / "Old Notes.md").write_text("client material")
 		(self.client / "1 - Drafts").mkdir()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 
 		result = client_workflow.advance(
 			self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root, converter=FakeConverter()
@@ -720,15 +723,33 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual("needs_review", result["status"])
 		self.assertEqual("engagement", result["stage"])
 		self.assertFalse((self.client / "0 - Source Files").exists())
-		self.assertTrue((self.client / "0 - Information" / "Old Notes.md").is_file())
+		self.assertTrue((self.client / client_lifecycle.SETUP_DIR / "Old Notes.md").is_file())
 		self.assertFalse((self.client / "1 - Drafts").exists())
-		self.assertTrue((self.client / "2 - Drafts").is_dir())
-		self.assertTrue((self.client / "1 - Engagement").is_dir())
-		self.assertTrue((self.client / "3 - Signed").is_dir())
+		self.assertTrue((self.client / client_lifecycle.DRAFTS_DIR).is_dir())
+		self.assertTrue((self.client / client_lifecycle.ENGAGEMENT_DIR).is_dir())
+		self.assertTrue((self.client / client_lifecycle.SIGNINGS_DIR).is_dir())
+
+	def test_questionnaire_files_move_into_the_questionnaire_step(self) -> None:
+		self.ready_engagement()
+		root_answers = self.client / questionnaire_agent.ANSWERS_FILE
+		root_answers.write_text(json.dumps(ANSWERS) + "\n")
+		root_pdf = self.client / questionnaire_agent.OUTPUT_PDF
+		root_pdf.write_bytes(b"%PDF-1.4 old")
+
+		result = self.advance([WILL], converter=FakeConverter())
+
+		self.assertIn(result["status"], {"ready_to_draft", "complete"})
+		self.assertFalse(root_answers.exists())
+		self.assertFalse(root_pdf.exists())
+		folder = self.client / client_lifecycle.QUESTIONNAIRE_DIR
+		self.assertTrue((folder / questionnaire_agent.ANSWERS_FILE).is_file())
+		self.assertTrue((folder / questionnaire_agent.OUTPUT_PDF).is_file())
+		self.assertTrue((folder / questionnaire_agent.VALIDATION_FILE).is_file())
+		self.assertTrue((folder / questionnaire_agent.REPORT_FILE).is_file())
 
 	def test_conflicting_stage_names_stop_with_a_readable_gate(self) -> None:
 		(self.client / "1 - Drafts").mkdir()
-		(self.client / "2 - Drafts").mkdir()
+		(self.client / client_lifecycle.DRAFTS_DIR).mkdir()
 
 		result = client_workflow.advance(
 			self.client, self.templates, run_root=self.run_root, sync_root=self.outside_root
@@ -738,14 +759,14 @@ class AdvanceTests(unittest.TestCase):
 		self.assertFalse(result["ok"])
 		self.assertEqual("stages", result["stage"])
 		self.assertIn("1 - Drafts", result["message"])
-		self.assertIn("2 - Drafts", result["message"])
+		self.assertIn(client_lifecycle.DRAFTS_DIR, result["message"])
 		self.assertIn("Merge them by hand", result["message"])
 		self.assertTrue((self.client / "1 - Drafts").is_dir())
-		self.assertFalse((self.client / "0 - Information").exists())
+		self.assertFalse((self.client / client_lifecycle.SETUP_DIR).exists())
 
 	def test_a_record_that_cannot_be_imported_is_a_structured_failure(self) -> None:
 		self.ready_engagement()
-		(self.client / questionnaire_agent.ANSWERS_FILE).write_text(json.dumps(ANSWERS) + "\n")
+		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 
 		def fail_import(client_dir: Path, output_dir: Path) -> Path:
 			print(
@@ -843,7 +864,8 @@ class QuestionnaireRecordImportTests(unittest.TestCase):
 			root = Path(temporary)
 			client = root / "Client"
 			client.mkdir()
-			questionnaire = client / "Questionnaire.pdf"
+			questionnaire = client_lifecycle.questionnaire_file(client, "Questionnaire.pdf")
+			questionnaire.parent.mkdir(parents=True)
 			questionnaire.write_bytes(b"%PDF-1.4 questionnaire")
 			binary = root / "bin" / "lily-render"
 			binary.parent.mkdir()

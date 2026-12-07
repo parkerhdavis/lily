@@ -9,7 +9,7 @@ client folder, never renames a stage folder, never reads a ``.lily`` file, and
 never runs the questionnaire or engagement agents. The one expensive step is
 planning the documents a completed questionnaire calls for, which imports
 ``Questionnaire.pdf`` through ``lily-render`` into a scratch folder under the
-repository's ``.tmp/`` and compares the plan with ``2 - Drafts``.
+repository's ``.tmp/`` and compares the plan with ``3 - Drafts``.
 
 Every matter carries a ``next_step`` — one word the desktop can branch on —
 with a short ``message`` naming the reason. The scan is bounded: at most two
@@ -35,6 +35,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import client_lifecycle
 import dropbox_sync
 import engagement_agent
 import questionnaire_agent
@@ -47,18 +48,18 @@ CANONICAL_STAGES = STAGE_DIRS
 STAGE_NAMES = frozenset(STAGE_DIRS) | frozenset(
 	legacy for legacy, _ in LEGACY_STAGES
 )
-SIGNED_DIRECTORIES = ("3 - Signed", "2 - Executed Docs")
+SIGNED_DIRECTORIES = (
+	client_lifecycle.SIGNINGS_DIR,
+	"3 - Signed",
+	"2 - Executed Docs",
+)
 SIGNED_SUFFIXES = {".pdf", ".docx"}
 SIGNED_NOTES = re.compile(r"notes|guidance", re.IGNORECASE)
-ROOT_FILES = (
-	"Questionnaire.pdf",
-	"Questionnaire Answers.json",
-	"Questionnaire Validation.json",
-	"Conversion Report.md",
-)
+ROOT_FILES = client_lifecycle.QUESTIONNAIRE_FILES
+QUESTIONNAIRE_DIRECTORY = client_lifecycle.QUESTIONNAIRE_DIR
 ENGAGEMENT_DIRECTORY = engagement_agent.ENGAGEMENT_DIRECTORY
 ENGAGEMENT_FILE = engagement_agent.ENGAGEMENT_JSON
-DRAFTS_DIRECTORY = STAGE_DIRS[2]
+DRAFTS_DIRECTORY = client_lifecycle.DRAFTS_DIR
 MAX_DEPTH = 2
 DETAIL_LIMIT = 400
 PERSON_NAME = re.compile(r"^[A-Za-z][A-Za-z .'\-]*,\s*\S")
@@ -239,23 +240,29 @@ class _Scan:
 	def _inspect(self, folder: Path) -> None:
 		"""One client folder's readiness, read without changing the folder."""
 		self.scanned_directories += 1
-		kinds = _entries(folder)
-		questionnaire = _questionnaire(folder)
-		documents = _documents(folder, questionnaire["present"], self.run_root)
-		self.matters.append(
-			{
-				"path": str(folder),
-				"name": folder.name,
-				"organization": _organization(kinds),
-				"sync": {},
-				"questionnaire": _intake_state(questionnaire, documents),
-				"engagement": _engagement(folder),
-				"documents": documents,
-				"signed_count": _signed_count(folder),
-				"next_step": "",
-				"message": "",
-			}
-		)
+		self.matters.append(inspect_matter(folder, self.run_root))
+
+
+def inspect_matter(folder: Path, run_root: Path | str | None = None) -> dict:
+	"""One client folder's readiness, read without changing the folder."""
+	kinds = _entries(folder)
+	questionnaire = _questionnaire(folder)
+	documents = _documents(folder, questionnaire["present"], run_root)
+	matter = {
+		"path": str(folder),
+		"name": folder.name,
+		"organization": _organization(kinds),
+		"sync": {},
+		"questionnaire": _intake_state(questionnaire, documents),
+		"engagement": _engagement(folder),
+		"documents": documents,
+		"signed_count": _signed_count(folder),
+		"lifecycle": [],
+		"next_step": "",
+		"message": "",
+	}
+	matter["lifecycle"] = _lifecycle(matter)
+	return matter
 
 
 # ── What each folder holds ──────────────────────────────────────────────────
@@ -267,6 +274,11 @@ def _organization(kinds: dict[str, str]) -> str:
 	for legacy, canonical in LEGACY_STAGES:
 		if legacy in directories and canonical in directories:
 			return "conflict"
+	root_questionnaire = any(name in kinds for name in ROOT_FILES)
+	if QUESTIONNAIRE_DIRECTORY in directories and root_questionnaire:
+		return "conflict"
+	if root_questionnaire:
+		return "legacy"
 	if any(name in directories for name in CANONICAL_STAGES):
 		return "canonical"
 	return "legacy"
@@ -274,14 +286,15 @@ def _organization(kinds: dict[str, str]) -> str:
 
 def _questionnaire(client: Path) -> dict:
 	"""The intake state, read without writing a receipt or an answer."""
-	answers = client / questionnaire_agent.ANSWERS_FILE
-	present = (client / questionnaire_agent.OUTPUT_PDF).is_file()
+	folder = client / QUESTIONNAIRE_DIRECTORY
+	answers = folder / questionnaire_agent.ANSWERS_FILE
+	present = (folder / questionnaire_agent.OUTPUT_PDF).is_file()
 	if not present:
 		return {
 			"state": "missing",
 			"present": False,
 			"review_count": 0,
-			"problem": "No Questionnaire.pdf at the client root.",
+			"problem": f"No {questionnaire_agent.OUTPUT_PDF} in {QUESTIONNAIRE_DIRECTORY}.",
 		}
 	problem = questionnaire_agent.validation_receipt_problem(client)
 	if problem:
@@ -486,6 +499,100 @@ def _signed_count(client: Path) -> int:
 	return total
 
 
+# ── The lifecycle ───────────────────────────────────────────────────────────
+
+
+def _lifecycle(matter: dict) -> list[dict]:
+	"""The five lifecycle steps, each in the state its folder's files prove.
+
+	The library, the client screen, and the command line all render this one
+	list. A step's ``action`` names the operation that advances it, so the
+	folder list and the actions cannot drift apart.
+	"""
+	states = {
+		"setup": _setup_step(matter["organization"]),
+		"questionnaire": _questionnaire_step(matter["questionnaire"]),
+		"engagement": _engagement_step(matter["engagement"]),
+		"drafts": _drafts_step(matter["documents"]),
+		"signings": _signings_step(matter["signed_count"]),
+	}
+	return [
+		{
+			**step,
+			"state": states[step["id"]][0],
+			"detail": states[step["id"]][1],
+		}
+		for step in client_lifecycle.LIFECYCLE
+	]
+
+
+def _setup_step(organization: str) -> tuple[str, str]:
+	if organization == "conflict":
+		return (
+			"review",
+			"Old and current folder names both exist; merge them by hand before working the matter.",
+		)
+	if organization == "legacy":
+		return (
+			"review",
+			"The folder is not in the lifecycle shape yet; organize it to settle the step folders.",
+		)
+	return "ready", "The lifecycle folders are in place."
+
+
+def _questionnaire_step(questionnaire: dict) -> tuple[str, str]:
+	if questionnaire["state"] == "missing":
+		return "missing", questionnaire["problem"]
+	if questionnaire["state"] == "ready":
+		return (
+			"ready",
+			"The questionnaire is validated and its answers have no open review items.",
+		)
+	return "review", questionnaire["problem"] or "The questionnaire needs review."
+
+
+def _engagement_step(engagement: dict) -> tuple[str, str]:
+	if engagement["state"] == "missing":
+		return (
+			"missing",
+			"No engagement record yet; read the signed letter, payment, and scheduling files.",
+		)
+	if engagement["state"] == "ready":
+		return "ready", "The engagement record releases drafting."
+	return "review", " ".join(engagement["reasons"]) or "The engagement record needs review."
+
+
+def _drafts_step(documents: dict) -> tuple[str, str]:
+	error = documents.get("error")
+	if error:
+		return "review", str(error.get("message") or "The document plan could not be read.")
+	if documents["required"] == 0:
+		return "waiting", "The questionnaire calls for no documents yet."
+	if documents["blocked"] > 0 and documents["ready"] == 0:
+		return (
+			"review",
+			f"{documents['blocked']} document(s) are blocked until the questionnaire record assigns their roles.",
+		)
+	parts = []
+	if documents["ready"]:
+		parts.append(f"{documents['ready']} document(s) are ready to draft")
+	if documents["filed"]:
+		parts.append(
+			f"{documents['filed']} of {documents['required']} review copies are filed"
+		)
+	if not parts:
+		parts.append("No document is ready to draft yet")
+	if documents["filed"] == documents["required"]:
+		return "complete", f"Every document the questionnaire calls for is filed in {DRAFTS_DIRECTORY}."
+	return "ready", "; ".join(parts) + "."
+
+
+def _signings_step(signed_count: int) -> tuple[str, str]:
+	if signed_count:
+		return "complete", f"{signed_count} signed document(s) are filed."
+	return "waiting", "No signed documents are filed yet."
+
+
 # ── Sync, next step, and the report ─────────────────────────────────────────
 
 
@@ -536,6 +643,28 @@ def _add_sync(
 			matter["sync"] = _sync_state(reading)
 
 
+def inspect_client(
+	client_dir: str | Path,
+	*,
+	check_sync: bool = True,
+	sync_root: str | Path | None = None,
+	sync_cli: str | None = None,
+	run_root: str | Path | None = None,
+) -> dict:
+	"""One client folder's lifecycle report, read without changing the folder.
+
+	This is the per-matter half of ``scan_library``, so the client screen and
+	the library list render the same state machine.
+	"""
+	folder = _resolved(client_dir)
+	if not folder.is_dir():
+		raise ValueError(f"Client folder not found: {folder}")
+	matter = inspect_matter(folder, run_root)
+	_add_sync([matter], enabled=check_sync, root=sync_root, cli=sync_cli)
+	matter["next_step"], matter["message"] = _next_step(matter)
+	return matter
+
+
 def _sentence(reason: str, action: str = "") -> str:
 	"""A reason and an action as one readable message, each closed with a period."""
 	cleaned = (reason or "").strip()
@@ -570,7 +699,7 @@ def _next_step(matter: dict) -> tuple[str, str]:
 	if matter["organization"] == "legacy":
 		return (
 			"organize",
-			"This folder is not in the four-stage layout yet; organize it before "
+			"This folder is not in the lifecycle layout yet; organize it before "
 			"working it.",
 		)
 	questionnaire = matter["questionnaire"]
