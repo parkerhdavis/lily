@@ -21,7 +21,7 @@ mod sync;
 mod tidy;
 
 use actions::{draft_client_documents, plan_client_documents};
-use client_status::client_library_status;
+use client_status::{client_library_status, client_lifecycle};
 use docx_agent::{approve_docx_agent_candidate, discard_docx_agent_candidate, run_docx_agent};
 use docx_ops::{get_document_html, load_template_schema, load_template_variables, rename_document};
 use engagement::detect_client_engagement;
@@ -185,6 +185,7 @@ fn main() {
             remove_required_document,
             detect_document_statuses,
             load_client_summaries,
+            client_lifecycle,
             list_clients_in_library,
             list_library_tree,
             set_variable_overrides,

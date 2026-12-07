@@ -5,27 +5,10 @@ use std::path::PathBuf;
 
 use crate::lily_file::atomic_write;
 
-/// A navigation entry persisted across sessions for the "recent pages" list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PersistedNavEntry {
-    pub step: String,
-    pub working_dir: Option<String>,
-    pub document_path: Option<String>,
-    pub template_rel_path: Option<String>,
-    pub label: String,
-    /// Unix timestamp in milliseconds when this page was visited.
-    pub visited_at: i64,
-}
-
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct AppSettings {
     /// Path to the directory containing template .docx files.
     pub templates_dir: Option<String>,
-    /// Last-used working directory.
-    pub last_working_dir: Option<String>,
-    /// Recently-used working directories (most-recent first).
-    #[serde(default)]
-    pub recent_directories: Vec<String>,
     /// Remembered window width from last session.
     #[serde(default)]
     pub window_width: Option<u32>,
@@ -41,9 +24,6 @@ pub struct AppSettings {
     /// Status bar size: "small", "medium", or "large".
     #[serde(default)]
     pub footer_size: Option<String>,
-    /// Last workflow step the user was on (for "pick up where you left off").
-    #[serde(default)]
-    pub last_step: Option<String>,
     /// Attorney whose approvals are recorded on drafts.
     #[serde(default)]
     pub attorney_name: Option<String>,
@@ -53,9 +33,6 @@ pub struct AppSettings {
     /// Directories containing client folders (like templates_dir but for clients).
     #[serde(default)]
     pub client_library_dirs: Vec<String>,
-    /// Persisted navigation history for "recent pages" on the hub.
-    #[serde(default)]
-    pub navigation_history: Vec<PersistedNavEntry>,
     /// Command that starts the external drafting agent (default: opencode).
     #[serde(default)]
     pub agent_command: Option<String>,

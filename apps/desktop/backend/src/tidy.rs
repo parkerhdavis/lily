@@ -14,8 +14,10 @@ use tauri::command;
 use zip::ZipArchive;
 
 use crate::client_folders::{
-    is_root_file, is_stage_name, DRAFTS_DIR, ENGAGEMENT_DIR, INFORMATION_DIR, LEGACY_DRAFTS_DIR,
-    LEGACY_EXECUTED_DIR, LEGACY_SOURCE_DIR, REVIEW_SUFFIX, SIGNED_DIR, STAGE_DIRS,
+    is_root_file, is_stage_name, DRAFTS_DIR, ENGAGEMENT_DIR, LEGACY_CANONICAL_DRAFTS_DIR,
+    LEGACY_DRAFTS_DIR, LEGACY_ENGAGEMENT_DIR, LEGACY_EXECUTED_DIR, LEGACY_INFORMATION_DIR,
+    LEGACY_SIGNED_DIR, LEGACY_SOURCE_DIR, QUESTIONNAIRE_DIR, QUESTIONNAIRE_FILES, REVIEW_SUFFIX,
+    SETUP_DIR, SIGNINGS_DIR, STAGE_DIRS,
 };
 use crate::sync::SyncPolicy;
 
@@ -46,24 +48,51 @@ struct StageMigration {
     merge_reason: &'static str,
 }
 
-const STAGE_MIGRATIONS: [StageMigration; 3] = [
+/// Highest slot first, so a rename never lands on a folder that is itself
+/// waiting to move. A later legacy whose destination an earlier rename will
+/// create is merged into that folder instead of renamed over it.
+const STAGE_MIGRATIONS: [StageMigration; 7] = [
     StageMigration {
-        legacy: LEGACY_SOURCE_DIR,
-        canonical: INFORMATION_DIR,
-        rename_reason: "the old source folder is the information stage",
-        merge_reason: "an earlier migration left client material in the old source folder",
+        legacy: LEGACY_SIGNED_DIR,
+        canonical: SIGNINGS_DIR,
+        rename_reason: "the old signed folder is the signings stage",
+        merge_reason: "an earlier migration left signed documents in the old signed folder",
     },
     StageMigration {
-        legacy: LEGACY_DRAFTS_DIR,
+        legacy: LEGACY_EXECUTED_DIR,
+        canonical: SIGNINGS_DIR,
+        rename_reason: "the executed documents folder is the signings stage",
+        merge_reason: "an earlier migration left documents in the old executed folder",
+    },
+    StageMigration {
+        legacy: LEGACY_CANONICAL_DRAFTS_DIR,
         canonical: DRAFTS_DIR,
         rename_reason: "the old drafts folder is the drafts stage",
         merge_reason: "an earlier migration left drafts in the old drafts folder",
     },
     StageMigration {
-        legacy: LEGACY_EXECUTED_DIR,
-        canonical: SIGNED_DIR,
-        rename_reason: "the executed documents folder is the signed stage",
-        merge_reason: "an earlier migration left documents in the old executed folder",
+        legacy: LEGACY_DRAFTS_DIR,
+        canonical: DRAFTS_DIR,
+        rename_reason: "an earlier drafts folder is the drafts stage",
+        merge_reason: "an earlier migration left drafts in an older drafts folder",
+    },
+    StageMigration {
+        legacy: LEGACY_ENGAGEMENT_DIR,
+        canonical: ENGAGEMENT_DIR,
+        rename_reason: "the old engagement folder is the engagement stage",
+        merge_reason: "an earlier migration left engagement files in the old engagement folder",
+    },
+    StageMigration {
+        legacy: LEGACY_INFORMATION_DIR,
+        canonical: SETUP_DIR,
+        rename_reason: "the old information folder is the setup stage",
+        merge_reason: "an earlier migration left client material in the old information folder",
+    },
+    StageMigration {
+        legacy: LEGACY_SOURCE_DIR,
+        canonical: SETUP_DIR,
+        rename_reason: "the old source folder is the setup stage",
+        merge_reason: "an earlier migration left client material in the old source folder",
     },
 ];
 
@@ -160,11 +189,12 @@ fn plan_stage_migrations(
     let mut scheduled = Vec::new();
     for migration in STAGE_MIGRATIONS {
         let legacy = folder.join(migration.legacy);
-        let canonical = folder.join(migration.canonical);
         if !legacy.is_dir() {
             continue;
         }
-        if !canonical.exists() {
+        let canonical = folder.join(migration.canonical);
+        let will_exist = canonical.exists() || scheduled.contains(&migration.canonical);
+        if !will_exist {
             operations.push(operation(
                 "rename",
                 &legacy,
@@ -189,13 +219,16 @@ fn plan_stage_migrations(
             &legacy,
             "the old stage folder leaves once its files have moved",
         ));
+        if !scheduled.contains(&migration.canonical) {
+            scheduled.push(migration.canonical);
+        }
     }
     Ok(scheduled)
 }
 
 fn plan_root(
     working_dir: &Path,
-    information: &Path,
+    setup: &Path,
     operations: &mut Vec<TidyOperation>,
 ) -> Result<(), String> {
     for entry in sorted_entries(working_dir)? {
@@ -213,7 +246,7 @@ fn plan_root(
                 operations.push(operation(
                     "move",
                     &staged.path(),
-                    &information.join(&staged_name),
+                    &setup.join(&staged_name),
                     "a staged SOURCE folder holds client material",
                 ));
             }
@@ -228,18 +261,18 @@ fn plan_root(
         operations.push(operation(
             "move",
             &path,
-            &information.join(&name),
-            "loose material belongs in the information stage",
+            &setup.join(&name),
+            "loose material belongs in the setup stage",
         ));
     }
     Ok(())
 }
 
-fn plan_categories(information: &Path, operations: &mut Vec<TidyOperation>) -> Result<(), String> {
-    if !information.is_dir() {
+fn plan_categories(setup: &Path, operations: &mut Vec<TidyOperation>) -> Result<(), String> {
+    if !setup.is_dir() {
         return Ok(());
     }
-    for entry in sorted_entries(information)? {
+    for entry in sorted_entries(setup)? {
         if !entry.path().is_dir() {
             continue;
         }
@@ -252,13 +285,33 @@ fn plan_categories(information: &Path, operations: &mut Vec<TidyOperation>) -> R
                 operations.push(operation(
                     "rename",
                     &entry.path(),
-                    &information.join(canonical),
+                    &setup.join(canonical),
                     "the category folder has one standard name",
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// Move the questionnaire working files from the client root into their step.
+fn plan_questionnaire_files(
+    folder: &Path,
+    questionnaire: &Path,
+    operations: &mut Vec<TidyOperation>,
+) {
+    for name in QUESTIONNAIRE_FILES {
+        let from = folder.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        operations.push(operation(
+            "move",
+            &from,
+            &questionnaire.join(name),
+            "the questionnaire step owns the current form and its answers",
+        ));
+    }
 }
 
 fn plan_draft_names(drafts: &Path, operations: &mut Vec<TidyOperation>) -> Result<(), String> {
@@ -299,7 +352,8 @@ pub fn plan_folder_tidy(working_dir: String) -> Result<Vec<TidyOperation>, Strin
     if !folder.is_dir() {
         return Err(format!("Client folder not found: {}", working_dir));
     }
-    let information = folder.join(INFORMATION_DIR);
+    let setup = folder.join(SETUP_DIR);
+    let questionnaire = folder.join(QUESTIONNAIRE_DIR);
     let drafts = folder.join(DRAFTS_DIR);
     let mut operations = Vec::new();
     let migrated = plan_stage_migrations(&folder, &mut operations)?;
@@ -313,15 +367,17 @@ pub fn plan_folder_tidy(working_dir: String) -> Result<Vec<TidyOperation>, Strin
             &path,
             &path,
             match stage {
-                INFORMATION_DIR => "every client folder holds an information stage",
+                SETUP_DIR => "every client folder holds a setup stage",
+                QUESTIONNAIRE_DIR => "every client folder holds a questionnaire stage",
                 ENGAGEMENT_DIR => "every client folder holds an engagement stage",
                 DRAFTS_DIR => "every client folder holds a drafts stage",
-                _ => "every client folder holds a signed stage",
+                _ => "every client folder holds a signings stage",
             },
         ));
     }
-    plan_root(&folder, &information, &mut operations)?;
-    plan_categories(&information, &mut operations)?;
+    plan_questionnaire_files(&folder, &questionnaire, &mut operations);
+    plan_root(&folder, &setup, &mut operations)?;
+    plan_categories(&setup, &mut operations)?;
     plan_draft_names(&drafts, &mut operations)?;
     Ok(operations)
 }
@@ -485,10 +541,10 @@ mod tests {
         let folder = temp_folder("structure");
         fs::write(folder.join("Questionnaire.pdf"), b"%PDF").unwrap();
         fs::write(folder.join("notes.txt"), b"note").unwrap();
-        fs::create_dir_all(folder.join(INFORMATION_DIR).join("Prior Docs")).unwrap();
+        fs::create_dir_all(folder.join(SETUP_DIR).join("Prior Docs")).unwrap();
         fs::create_dir_all(
             folder
-                .join(INFORMATION_DIR)
+                .join(SETUP_DIR)
                 .join("Notes and Correspondence"),
         )
         .unwrap();
@@ -498,14 +554,19 @@ mod tests {
 
         assert!(kinds.contains(&("create-folder", DRAFTS_DIR.to_string())));
         assert!(kinds.contains(&("move", "notes.txt".to_string())));
-        assert!(!kinds.iter().any(|(_, name)| name == "Questionnaire.pdf"));
+        assert!(operations.iter().any(|operation| {
+            operation.kind == "move"
+                && operation
+                    .to
+                    .ends_with(&format!("{QUESTIONNAIRE_DIR}/Questionnaire.pdf"))
+        }));
         assert!(kinds.contains(&("rename", "Prior Documents".to_string())));
         assert!(kinds.contains(&("rename", "Correspondence and Notes".to_string())));
         let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]
-    fn every_clients_folder_earns_the_four_stages() {
+    fn every_client_folder_earns_the_five_lifecycle_stages() {
         let folder = temp_folder("stages");
         fs::write(folder.join("Questionnaire.pdf"), b"%PDF").unwrap();
 
@@ -525,10 +586,11 @@ mod tests {
         assert_eq!(
             created,
             vec![
-                INFORMATION_DIR.to_string(),
+                SETUP_DIR.to_string(),
+                QUESTIONNAIRE_DIR.to_string(),
                 ENGAGEMENT_DIR.to_string(),
                 DRAFTS_DIR.to_string(),
-                SIGNED_DIR.to_string(),
+                SIGNINGS_DIR.to_string(),
             ]
         );
         let _ = fs::remove_dir_all(&folder);
@@ -570,9 +632,9 @@ mod tests {
         let results = apply_folder_tidy(display(&folder), operations).unwrap();
         assert!(results.iter().all(|result| result.ok), "{:?}", results);
 
-        assert!(folder.join(INFORMATION_DIR).join("old.pdf").is_file());
+        assert!(folder.join(SETUP_DIR).join("old.pdf").is_file());
         assert!(folder.join(DRAFTS_DIR).join("Will - Client.docx").is_file());
-        assert!(folder.join(SIGNED_DIR).join("Signed Will.pdf").is_file());
+        assert!(folder.join(SIGNINGS_DIR).join("Signed Will.pdf").is_file());
         for legacy in [LEGACY_SOURCE_DIR, LEGACY_DRAFTS_DIR, LEGACY_EXECUTED_DIR] {
             assert!(!folder.join(legacy).exists(), "{} still exists", legacy);
         }
@@ -606,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn working_files_stay_at_the_root_while_loose_material_moves() {
+    fn questionnaire_files_move_into_their_step_while_loose_material_moves() {
         let folder = temp_folder("root-files");
         for name in [
             "Questionnaire.pdf",
@@ -633,12 +695,22 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(moved, vec!["loose.txt".to_string()]);
+        for name in QUESTIONNAIRE_FILES {
+            assert!(moved.contains(&name.to_string()), "{} did not move", name);
+            assert!(operations.iter().any(|operation| operation.kind == "move"
+                && operation.from.ends_with(name)
+                && operation
+                    .to
+                    .ends_with(&format!("{QUESTIONNAIRE_DIR}/{name}"))));
+        }
+        assert!(moved.contains(&"loose.txt".to_string()));
+        assert!(!moved.contains(&"Questionnaire Review.md".to_string()));
+        assert!(!moved.contains(&"Questionnaire Review Notes.md".to_string()));
         let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]
-    fn a_stage_folder_is_never_moved_into_the_information_stage() {
+    fn a_stage_folder_is_never_moved_into_the_setup_stage() {
         let folder = temp_folder("no-nesting");
         for stage in STAGE_DIRS {
             fs::create_dir_all(folder.join(stage)).unwrap();
@@ -647,16 +719,16 @@ mod tests {
         fs::write(folder.join("loose.txt"), b"note").unwrap();
 
         let operations = plan_folder_tidy(display(&folder)).unwrap();
-        let information = folder.join(INFORMATION_DIR);
+        let setup = folder.join(SETUP_DIR);
         for operation in operations
             .iter()
             .filter(|operation| operation.kind == "move")
         {
             let destination = PathBuf::from(&operation.to);
             assert!(
-                !destination.starts_with(&information)
+                !destination.starts_with(&setup)
                     || !is_stage_name(destination.file_name().unwrap().to_str().unwrap()),
-                "a stage folder was nested inside Information: {:?}",
+                "a stage folder was nested inside Setup: {:?}",
                 operation
             );
         }
@@ -671,10 +743,10 @@ mod tests {
         let folder = temp_folder("apply");
         fs::write(folder.join("Questionnaire.pdf"), b"%PDF").unwrap();
         fs::write(folder.join("loose.txt"), b"note").unwrap();
-        fs::create_dir_all(folder.join(INFORMATION_DIR).join("Prior Docs")).unwrap();
+        fs::create_dir_all(folder.join(SETUP_DIR).join("Prior Docs")).unwrap();
         fs::write(
             folder
-                .join(INFORMATION_DIR)
+                .join(SETUP_DIR)
                 .join("Prior Docs")
                 .join("old.pdf"),
             b"old",
@@ -691,13 +763,13 @@ mod tests {
         let results = apply_folder_tidy(display(&folder), operations).unwrap();
         assert!(results.iter().all(|result| result.ok), "{:?}", results);
 
-        assert!(folder.join(INFORMATION_DIR).join("loose.txt").is_file());
+        assert!(folder.join(SETUP_DIR).join("loose.txt").is_file());
         assert!(folder
-            .join(INFORMATION_DIR)
+            .join(SETUP_DIR)
             .join("Prior Documents")
             .join("old.pdf")
             .is_file());
-        assert!(!folder.join(INFORMATION_DIR).join("Prior Docs").exists());
+        assert!(!folder.join(SETUP_DIR).join("Prior Docs").exists());
         assert!(folder
             .join(DRAFTS_DIR)
             .join("Will - Client (review).docx")
@@ -718,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_source_folder_is_emptied_into_the_information_stage() {
+    fn a_staged_source_folder_is_emptied_into_the_setup_stage() {
         let folder = temp_folder("staged");
         fs::create_dir_all(folder.join(SOURCE_STAGING_DIR)).unwrap();
         fs::write(folder.join(SOURCE_STAGING_DIR).join("scan.pdf"), b"scan").unwrap();
@@ -729,7 +801,7 @@ mod tests {
             .any(|operation| { operation.kind == "move" && operation.from.ends_with("scan.pdf") }));
         let results = apply_folder_tidy(display(&folder), operations).unwrap();
         assert!(results.iter().all(|result| result.ok), "{:?}", results);
-        assert!(folder.join(INFORMATION_DIR).join("scan.pdf").is_file());
+        assert!(folder.join(SETUP_DIR).join("scan.pdf").is_file());
         assert!(!folder.join(SOURCE_STAGING_DIR).exists());
         let _ = fs::remove_dir_all(&folder);
     }
@@ -748,7 +820,7 @@ mod tests {
         let error = apply_folder_tidy_with(display(&folder), operations, &policy).unwrap_err();
         assert!(error.contains("Dropbox reports \"syncing\""), "{}", error);
         assert!(folder.join("loose.txt").is_file());
-        assert!(!folder.join(INFORMATION_DIR).exists());
+        assert!(!folder.join(SETUP_DIR).exists());
         let _ = fs::remove_dir_all(&folder);
     }
 }
