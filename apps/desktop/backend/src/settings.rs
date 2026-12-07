@@ -36,9 +36,6 @@ pub struct AppSettings {
     /// Root whose client folders wait for Dropbox to report them up to date.
     #[serde(default)]
     pub dropbox_root: Option<String>,
-    /// Command that starts the external drafting agent (default: opencode).
-    #[serde(default)]
-    pub agent_command: Option<String>,
     /// Optional model passed to the drafting agent.
     #[serde(default)]
     pub agent_model: Option<String>,

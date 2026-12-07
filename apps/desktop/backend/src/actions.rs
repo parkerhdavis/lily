@@ -20,7 +20,7 @@ use crate::client_folders::{
 	DRAFTS_DIR, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_DIR, QUESTIONNAIRE_PDF,
 	QUESTIONNAIRE_VALIDATION, REVIEW_NOTES, REVIEW_SUFFIX, SIGNING_DATE_GUIDANCE,
 };
-use crate::docx_agent::repository;
+use crate::repository::repository;
 use crate::engagement;
 use crate::lily_file::LilyFile;
 use crate::pdf_questionnaire::{build_client_lily, preview_pdf_questionnaire};
@@ -595,8 +595,6 @@ where
 			.arg(&job)
 			.arg("--guidance")
 			.arg(&signing_guidance)
-			.arg("--agent-backend")
-			.arg("ollama")
 			.arg("--agent-model")
 			.arg(
 				settings

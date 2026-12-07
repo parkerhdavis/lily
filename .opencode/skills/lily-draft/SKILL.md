@@ -12,13 +12,13 @@ The deterministic editing tool owns DOCX manipulation and formatting preservatio
 ## Inputs
 
 - The base DOCX: a pristine template for a new draft or the existing document for a revision.
-- The client directory containing `Questionnaire.pdf`. The Ollama backend derives its record directly from the current PDF; the older OpenCode backend still reads the client `.lily`.
+- The client directory containing `1 - Questionnaire/Questionnaire.pdf`. The drafting run derives its record directly from the current PDF.
 - Written drafting guidance and approved DOCX snippets, when supplied.
 - An output directory for the candidate and review bundle. Keep client data in the task's `.tmp/` directory.
 
 ## Agent Loop
 
-1. **Inspect.** Read the client with `scripts/lily client show <client-dir>` and the base with `scripts/lily template inspect <base.docx>` and `scripts/lily docx text <base.docx>`. Read every guidance document.
+1. **Inspect.** Read the client's `1 - Questionnaire/Questionnaire Answers.json` and questionnaire PDF, use `scripts/lily client lifecycle <client-dir>` to see which steps are settled, and inspect the base with `scripts/lily template inspect <base.docx>` and `scripts/lily docx text <base.docx>`. Read every guidance document.
 2. **Write `edits.json`.** Use only the four operations below. Do not edit OOXML, unzip and repack the document by hand, or use a DOCX library to regenerate it.
 3. **Apply.** Run `scripts/lily docx edit --base <base.docx> --edits <out>/edits.json --output <out>/candidate.docx --report <out>/edit-report.json`.
 4. **Compare.** Run `scripts/lily docx diff <base.docx> <out>/candidate.docx`. Its exit 1 means a text difference exists, not that drafting failed. Confirm every difference is intended.
@@ -107,7 +107,7 @@ scripts/lily docx draft-agent \
 
 The command runs the agent, independently reapplies the edits, verifies the candidate and review hash, reruns the fidelity gate, and renders the verified pages. It reports `approvable: false` when the review is incomplete or an `error` or `gap` remains.
 
-The default backend calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions` and does not start an OpenCode session. It uses `deepseek-v4.1-flash:1017#low` for incremental tool calls: each edit is validated on its own, the accumulated operations are reproduced from the base, and a fresh reviewer inspects every page. `OLLAMA_API_KEY` is the required credential source; `--agent-backend opencode` retains the older session-based path.
+The command calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions` and does not start an OpenCode session. It uses `deepseek-v4.1-flash:1017#low` for incremental tool calls: each edit is validated on its own, the accumulated operations are reproduced from the base, and a fresh reviewer inspects every page. `OLLAMA_API_KEY` is the required credential source.
 
 ## Rules
 
@@ -120,7 +120,7 @@ The default backend calls Ollama Cloud directly at `https://ollama.com/v1/chat/c
 - Preserve formatting through the tool. Never repair formatting by editing XML directly.
 - Review the actual pages, not only extracted text or an HTML preview.
 - Keep client data local and out of commits.
-- Do not overwrite the base, edit the client `.lily`, or approve the candidate yourself. Attorney approval is the final gate.
+- Do not overwrite the base or approve the candidate yourself. Attorney approval is the final gate.
 
 ## Review Checklist
 

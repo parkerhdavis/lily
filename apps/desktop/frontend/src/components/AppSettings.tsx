@@ -315,22 +315,6 @@ export default function AppSettings() {
 						<div className="p-4 rounded-xl border border-base-300 bg-base-100 space-y-3">
 							<div>
 								<label className="text-sm font-medium mb-1 block">
-									Agent Command
-								</label>
-								<input
-									type="text"
-									className="input input-bordered input-sm w-full font-mono"
-									defaultValue={settings.agent_command ?? "opencode"}
-									onBlur={(event) =>
-										void save({ agent_command: event.target.value || null })
-									}
-								/>
-								<p className="text-xs text-base-content/40 mt-1">
-									The command that starts the external drafting agent.
-								</p>
-							</div>
-							<div>
-								<label className="text-sm font-medium mb-1 block">
 									Agent Model
 								</label>
 								<input

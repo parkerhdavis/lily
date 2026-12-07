@@ -5,45 +5,20 @@
 mod actions;
 mod client_folders;
 mod client_status;
-mod docx_agent;
-mod docx_ops;
-mod draft_spec;
 mod engagement;
-mod history;
 mod lily_file;
-mod migrations;
 mod pdf_questionnaire;
-mod plan;
 mod provenance;
 mod questionnaire;
+mod repository;
 mod settings;
 mod sync;
 mod tidy;
 
 use actions::{draft_client_documents, plan_client_documents};
 use client_status::{client_library_status, client_lifecycle};
-use docx_agent::{approve_docx_agent_candidate, discard_docx_agent_candidate, run_docx_agent};
-use docx_ops::{get_document_html, load_template_schema, load_template_variables, rename_document};
 use engagement::detect_client_engagement;
-use history::{
-    diff_document_versions, list_document_versions, restore_document_version, snapshot_document,
-};
-use lily_file::{
-    add_client_variable, add_contact, add_required_document, attach_signed_document,
-    backfill_required_documents, check_document_consistency, copy_from_spouse_lily,
-    create_lily_file, delete_contact, delete_document, detect_document_statuses,
-    ensure_required_document, export_client_archive, export_client_data, has_lily_file,
-    import_client_data, list_clients_in_library, list_library_tree, load_client_summaries,
-    load_lily_file_cmd, new_version_document, open_file_in_os, remove_client_variable,
-    remove_required_document, resolve_contact_variables, save_client_variables,
-    save_contact_bindings, save_variables, set_document_variables, set_role_override,
-    set_variable_overrides, set_workflow_stage, set_workflow_waiting_on, update_contact,
-    update_required_document_notes, update_required_document_status,
-};
-use pdf_questionnaire::{
-    apply_questionnaire_update, create_client_from_questionnaire, preview_pdf_questionnaire,
-    preview_questionnaire_update,
-};
+use lily_file::open_file_in_os;
 use questionnaire::{
     convert_client_questionnaire, questionnaire_has_answers, rebuild_client_questionnaire,
 };
@@ -129,19 +104,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             show_main_window,
-            rename_document,
-            get_document_html,
-            load_template_schema,
-            load_template_variables,
             load_settings,
             save_settings,
-            list_templates,
-            preview_pdf_questionnaire,
-            create_client_from_questionnaire,
-            preview_questionnaire_update,
-            apply_questionnaire_update,
-            list_reference_documents,
-            run_docx_agent,
             plan_client_documents,
             draft_client_documents,
             detect_client_engagement,
@@ -150,49 +114,8 @@ fn main() {
             convert_client_questionnaire,
             rebuild_client_questionnaire,
             questionnaire_has_answers,
-            approve_docx_agent_candidate,
-            discard_docx_agent_candidate,
-            snapshot_document,
-            list_document_versions,
-            restore_document_version,
-            diff_document_versions,
-            load_lily_file_cmd,
-            save_variables,
-            save_client_variables,
-            add_client_variable,
-            remove_client_variable,
-            set_document_variables,
-            delete_document,
-            new_version_document,
             open_file_in_os,
-            add_contact,
-            update_contact,
-            delete_contact,
-            save_contact_bindings,
-            resolve_contact_variables,
-            set_role_override,
-            export_client_data,
-            export_client_archive,
-            import_client_data,
-            add_required_document,
-            attach_signed_document,
-            backfill_required_documents,
-            ensure_required_document,
-            set_workflow_stage,
-            set_workflow_waiting_on,
-            update_required_document_status,
-            update_required_document_notes,
-            remove_required_document,
-            detect_document_statuses,
-            load_client_summaries,
             client_lifecycle,
-            list_clients_in_library,
-            list_library_tree,
-            set_variable_overrides,
-            check_document_consistency,
-            has_lily_file,
-            create_lily_file,
-            copy_from_spouse_lily,
             client_library_status,
         ])
         .run(tauri::generate_context!())
@@ -210,145 +133,5 @@ fn show_main_window(app: tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
-    }
-}
-
-/// List all .docx and .dotx template files in a given directory, recursively.
-#[tauri::command]
-fn list_templates(templates_dir: String) -> Result<Vec<String>, String> {
-    let path = std::path::Path::new(&templates_dir);
-    if !path.exists() {
-        return Err(format!(
-            "Templates directory does not exist: {}",
-            templates_dir
-        ));
-    }
-    let mut results = Vec::new();
-    collect_template_files(path, path, &mut results)?;
-    results.sort();
-    Ok(results)
-}
-
-fn collect_template_files(
-    base: &std::path::Path,
-    dir: &std::path::Path,
-    results: &mut Vec<String>,
-) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("Failed to read directory: {}", e))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-        let path = entry.path();
-        if path.is_dir() {
-            if dir == base && entry.file_name() == "00 - Archive" {
-                continue;
-            }
-            collect_template_files(base, &path, results)?;
-        } else if let Some(ext) = path.extension() {
-            if ext.eq_ignore_ascii_case("docx") || ext.eq_ignore_ascii_case("dotx") {
-                // Store the path relative to the templates base directory
-                if let Ok(relative) = path.strip_prefix(base) {
-                    results.push(relative.to_string_lossy().to_string());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A non-template file the library keeps for reference, such as a state PDF
-/// form the app opens but does not fill.
-#[derive(Debug, serde::Serialize)]
-pub struct ReferenceDocument {
-    /// Display name (file stem with extension).
-    pub name: String,
-    /// Path relative to the templates directory.
-    pub rel_path: String,
-}
-
-#[tauri::command]
-fn list_reference_documents(templates_dir: String) -> Result<Vec<ReferenceDocument>, String> {
-    let path = std::path::Path::new(&templates_dir);
-    if !path.exists() {
-        return Err(format!(
-            "Templates directory does not exist: {}",
-            templates_dir
-        ));
-    }
-    let mut results = Vec::new();
-    collect_reference_files(path, path, &mut results)?;
-    results.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
-    Ok(results)
-}
-
-fn collect_reference_files(
-    base: &std::path::Path,
-    dir: &std::path::Path,
-    results: &mut Vec<ReferenceDocument>,
-) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("Failed to read directory: {}", e))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-        let path = entry.path();
-        if path.is_dir() {
-            if dir == base && entry.file_name() == "00 - Archive" {
-                continue;
-            }
-            collect_reference_files(base, &path, results)?;
-        } else if let Some(ext) = path.extension() {
-            if ext.eq_ignore_ascii_case("pdf") {
-                if let Ok(relative) = path.strip_prefix(base) {
-                    results.push(ReferenceDocument {
-                        name: path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                        rel_path: relative.to_string_lossy().to_string(),
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod template_listing_tests {
-    use super::{collect_reference_files, collect_template_files};
-
-    #[test]
-    fn archive_folder_is_not_listed() {
-        let root = std::env::temp_dir().join(format!("lily-template-list-{}", std::process::id()));
-        let live = root.join("01 - Live");
-        let archive = root.join("00 - Archive");
-        std::fs::create_dir_all(&live).unwrap();
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::write(live.join("Live.docx"), b"").unwrap();
-        std::fs::write(archive.join("Retired.dotx"), b"").unwrap();
-
-        let mut results = Vec::new();
-        collect_template_files(&root, &root, &mut results).unwrap();
-        assert_eq!(results, vec!["01 - Live/Live.docx".to_string()]);
-
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn reference_listing_keeps_pdfs_and_skips_the_archive() {
-        let root = std::env::temp_dir().join(format!("lily-reference-list-{}", std::process::id()));
-        let live = root.join("05 - Deed Templates");
-        let archive = root.join("00 - Archive");
-        std::fs::create_dir_all(&live).unwrap();
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::write(live.join("Deed of Trust.pdf"), b"").unwrap();
-        std::fs::write(live.join("Deed.docx"), b"").unwrap();
-        std::fs::write(archive.join("Retired.pdf"), b"").unwrap();
-
-        let mut results = Vec::new();
-        collect_reference_files(&root, &root, &mut results).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].rel_path, "05 - Deed Templates/Deed of Trust.pdf");
-        assert_eq!(results[0].name, "Deed of Trust.pdf");
-
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

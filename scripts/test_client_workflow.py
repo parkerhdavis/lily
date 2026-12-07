@@ -425,7 +425,6 @@ class AdvanceTests(unittest.TestCase):
 			self.assertEqual(
 				ollama_agent.DEFAULT_MODEL, command[command.index("--agent-model") + 1]
 			)
-			self.assertEqual("ollama", command[command.index("--agent-backend") + 1])
 
 		notes = Path(result["review_notes"]).read_text()
 		self.assertIn("## Will - Alice Example.docx", notes)

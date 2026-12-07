@@ -26,7 +26,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 		autosave: null,
 		client_library_dirs: [],
 		dropbox_root: null,
-		agent_command: null,
 		agent_model: null,
 		agent_repo_dir: null,
 		ollama_api_key: null,

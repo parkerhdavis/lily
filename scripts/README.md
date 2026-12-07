@@ -1,14 +1,10 @@
 # Lily Agent Tool Layer
 
-`scripts/lily` is the command line over the client, template, and document primitives that agent workflows need. It reads `.lily` client files and template libraries, inspects a `.docx` without the UI, extracts and diffs normalized document text, applies minimal formatting-preserving edits, and produces independently verified agent review bundles. Legacy plan rendering remains available for old material; new drafting starts from a copied DOCX rather than a document plan. The CLI prints JSON unless a command is explicitly a text diff.
+`scripts/lily` is the command line over the client, template, and document primitives that agent workflows need. It reads a client folder, its questionnaire PDF, and the template library; inspects a `.docx` without the UI; extracts and diffs normalized document text; applies minimal formatting-preserving edits; and produces independently verified agent review bundles. Drafting starts from a copied DOCX and its `.instructions.md` sidecar rather than a document plan. The CLI prints JSON unless a command is explicitly a text diff.
 
 ## Commands
 
 ```bash
-# Client data and a read-only derived summary
-scripts/lily client show "/path/to/client/Client.lily"
-scripts/lily client show "/path/to/client-folder"
-
 # Prepare the folder's file-first workflow and plan its documents (never drafts)
 scripts/lily client advance --client-dir "/path/to/client" \
   --templates-dir "/path/to/Templates"
@@ -25,9 +21,6 @@ scripts/lily client lifecycle "/path/to/client" [--no-sync]
 
 # Every paragraph and SDT, including headers, footers, tables, and text boxes
 scripts/lily template inspect "/path/to/Template.docx"
-
-# A template's schema and plan path
-scripts/lily template schema "/path/to/Templates" "03 - Will Templates/Last Will and Testament Template.docx"
 
 # Normalized text and paragraph styles
 scripts/lily docx text "/path/to/draft.docx"
@@ -58,28 +51,8 @@ scripts/lily questionnaire rebuild --client-dir "/path/to/client" \
 scripts/lily docx tracked --base "/path/to/Template.docx" \
   --candidate ".tmp/draft/candidate.docx" --output ".tmp/draft/review.docx"
 
-# Render and audit a legacy document plan
-scripts/lily plan render --plan "/path/to/plan.json" --client-dir "/path/to/client" \
-  --output "/path/to/rendered.docx"
-scripts/lily plan audit --plan "/path/to/plan.json" --client-dir "/path/to/client" --json
-
-# Compile a template into a document plan
-scripts/lily compile --templates-dir "/path/to/Templates" \
-  --template-rel-path "03 - Will Templates/Last Will and Testament Template.docx" \
-  --output "/path/to/plan.json" --json
-
-# Produce a draft review bundle, or render pages for a layout check
-scripts/lily draft --plan "/path/to/plan.json" --client-dir "/path/to/client" \
-  --output-dir ".tmp/draft/review" --json
+# Render a document to PDF pages for a layout check
 scripts/lily layout --docx "/path/to/draft.docx" --output-dir ".tmp/draft/pages"
-
-# Render, audit, and compare a plan against its template and a reference draft
-scripts/lily review --plan "/path/to/plan.json" --client-dir "/path/to/client" \
-  --output-dir ".tmp/draft/review" \
-  --reference "/path/to/as-drafted.docx" --json
-
-# Run the LLM reviewer over an existing review bundle
-scripts/lily review-agent --bundle ".tmp/draft/review" --json
 
 # Check the environment
 scripts/lily doctor
@@ -92,17 +65,17 @@ The drafted document is described by a small `docx-edit-script` with `replace_te
 
 Ordered people lists are never capped, whether they are assignment chains or rosters of children, beneficiaries, recipients, grantors, or grantees. The written guidance and its sidecars define each list's grammar, its recurrence, and any compound or co-assigned tier, and the editor trims unused rows or extends the list until every person the facts name is represented. `repeat_paragraph` adds an arbitrary number of rows: it clones a plain-text paragraph's formatting, inserts the copy after a unique anchor, and sets the row's complete final text in one operation.
 
-`docx edit` writes a candidate and a receipt. `docx fidelity` independently compares the base and candidate: retained paragraph formatting XML, non-paragraph XML, and untouched package entries must remain identical, and every inserted or deleted paragraph must match the receipt. The agent must also inspect every rendered page and bind its review to the candidate hash. `docx draft-agent` independently reapplies the final script and requires a byte-identical candidate before reporting it as reviewable. See `prompts/docx-drafting-agent.md` for the edit schema and review contract, and the `lily-draft` skill for the drafting procedure.
+`docx edit` writes a candidate and a receipt. `docx fidelity` independently compares the base and candidate: retained paragraph formatting XML, non-paragraph XML, and untouched package entries must remain identical, and every inserted or deleted paragraph must match the receipt. The agent must also inspect every rendered page and bind its review to the candidate hash. `docx draft-agent` independently reapplies the final script and requires a byte-identical candidate before reporting it as reviewable. See the `lily-draft` skill for the edit schema, review contract, and drafting procedure.
 
 `docx tracked` rebuilds a finished draft as a Word revision document against the template it came from, and `docx draft-agent` writes one into every bundle it completes as `review-copy.docx` beside the verified candidate. A `{{PLACEHOLDER}}` is cleared without a revision mark and its value arrives as an insertion, which is what a hand edit looks like when tracking is switched off to delete the placeholder and back on to type the value; the substitution is listed under `fills` in the receipt. Every other change becomes a deleted run holding the template's words beside an inserted run holding the draft's, and a paragraph that exists on only one side is inserted or deleted whole with its paragraph mark. The copy opens in Word's All Markup view, and LibreOffice renders the same deletions, insertions, and change bars, so the review bundle shows the legal text the drafting run changed without burying it in struck-through placeholders.
 
 The revision copy is verified before it is written: accepting every change must reproduce the draft's visible text and run formatting, and rejecting every change must reproduce the template's text with each recorded placeholder site left as a gap. Paragraphs whose XML differs only in serialization keep the draft's own bytes and are compared by text, so a template and a draft last saved by different versions of Word do not produce false revisions. Headers and footers that draw a rule, frame, or text box cannot hold a revision safely, so those parts are carried from the draft unchanged and listed under `unrevised_parts` in the report. The clean draft stays the deliverable; the revision copy is the attorney's review file.
 
-The default `--agent-backend ollama` calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions`; it does not start an OpenCode session. The editor drafts through incremental tool calls (`replace_text`, `delete_range`, `insert_snippet`, `repeat_paragraph`, `read_candidate`, `read_snippet`, `finish_drafting`), so each operation is validated against the current candidate and a rejected call is corrected from its own tool response instead of by regenerating a script. The run starts from the base document, proves the accumulated operations reproduce its candidate byte for byte, then hands the rendered result to a fresh reviewer that inspects every page and submits its findings through `submit_review`; a revision resumes the same tool loop.
+The editor calls Ollama Cloud directly at `https://ollama.com/v1/chat/completions`; it does not start an OpenCode session. It drafts through incremental tool calls (`replace_text`, `delete_range`, `insert_snippet`, `repeat_paragraph`, `read_candidate`, `read_snippet`, `finish_drafting`), so each operation is validated against the current candidate and a rejected call is corrected from its own tool response instead of by regenerating a script. The run starts from the base document, proves the accumulated operations reproduce its candidate byte for byte, then hands the rendered result to a fresh reviewer that inspects every page and submits its findings through `submit_review`; a revision resumes the same tool loop.
 
-`--agent-model deepseek-v4.1-flash:1017#low` is the default, where `#low` selects the `low` reasoning effort. `OLLAMA_API_KEY` is the only credential source, and a missing key fails the draft. Use `--agent-backend opencode` only for the older session-based path.
+`--agent-model deepseek-v4.1-flash:1017#low` is the default, where `#low` selects the `low` reasoning effort. `OLLAMA_API_KEY` is the only credential source, and a missing key fails the draft.
 
-Drafting inputs come from the client folder, the template, and the template's own sidecars. The Ollama path imports the folder's `Questionnaire.pdf` through `lily-render --questionnaire`, so the client record is current and no `.lily` file is needed; the opencode path still reads one. Only drafting-relevant client fields are sent. A template's optional `<name>.instructions.md` sidecar is read automatically beside `--guidance` files, and approved snippets resolve only inside the sibling `<name> Snippets/` directory.
+Drafting inputs come from the client folder, the template, and the template's own sidecars. The run imports the folder's `1 - Questionnaire/Questionnaire.pdf` through `lily-render --questionnaire`, so the client record is current and no `.lily` file is needed. Only drafting-relevant client fields are sent. A template's optional `<name>.instructions.md` sidecar is read automatically beside `--guidance` files, and approved snippets resolve only inside the sibling `<name> Snippets/` directory.
 
 ## Questionnaire Conversion and Rebuild
 
@@ -156,17 +129,16 @@ The command prints one JSON report (`root`, `scanned_directories`, `skipped_non_
 
 ## Environment
 
-- `LILY_RENDER_BIN` overrides the `lily-render` path. The default is `target/debug/lily-render` at the repository root. `docx draft-agent` uses it to import the client questionnaire, and `plan render`, `draft`, `review`, and `doctor --strict` use it to render plans.
+- `LILY_RENDER_BIN` overrides the `lily-render` path. The default is `target/debug/lily-render` at the repository root. `docx draft-agent` uses it to import the client questionnaire, `layout` uses it to render pages, and `doctor --strict` checks it.
 - `LILY_TEMPLATES` overrides the template library path.
 - `LILY_BUN` overrides the Bun binary the questionnaire converter runs through. `LILY_LIBREOFFICE` overrides LibreOffice for a DOCX questionnaire.
 - `LILY_ADVANCE_WORK_DIR` overrides where `client advance` and `client draft` keep their run bundles; the default is `.tmp/client-advance` at the repository root.
 - `LILY_CLIENT_STATUS_WORK_DIR` overrides where `client status` stages the questionnaire record it imports for a matter; the default is `.tmp/client-status` at the repository root.
 - `LILY_DROPBOX_ROOT` overrides the Dropbox root from the app settings; with neither set, no folder is Dropbox-backed. `LILY_DROPBOX_CLI` overrides the `dropbox` command, for a different install location or a test stand-in.
-- `OLLAMA_API_KEY` supplies the Ollama Cloud key for the drafting run and for questionnaire transcription. `LILY_AGENT_BACKEND` selects `ollama` or `opencode`, and `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
-- `review` also needs `pdftotext` for page text statistics; `layout` and `review` need LibreOffice and `pdftoppm`. `questionnaire convert` needs `pdftoppm` for every transcribed form, `pdftotext` when the PDF carries text, and LibreOffice for a DOCX.
-- `review-agent` runs `opencode` by default, or `LILY_AGENT_COMMAND`, and writes `agent-flags.json` and `agent-summary.md` into the bundle.
+- `OLLAMA_API_KEY` supplies the Ollama Cloud key for the drafting run and for questionnaire transcription. `LILY_AGENT_MODEL` overrides the model when a different variant is wanted.
+- `layout` needs LibreOffice and `pdftoppm`; `docx draft-agent` needs `pdftoppm` for page review. `questionnaire convert` needs `pdftoppm` for every transcribed form, `pdftotext` when the PDF carries text, and LibreOffice for a DOCX.
 
-Build the renderer before using `docx draft-agent`, `plan render`, `draft`, `review`, or `doctor --strict`:
+Build the renderer before using `docx draft-agent`, `layout`, or `doctor --strict`:
 
 ```bash
 cd apps/desktop/backend
@@ -176,6 +148,5 @@ cargo build --bin lily-render
 ## Notes
 
 - `template inspect` traverses the whole document tree, so it finds content inside footer text boxes that a body-only map would miss.
-- `client show` derives spouse, children, minor-children, and role assignments for the agent's benefit. It does not write the resolved values back to the `.lily` file; that remains the app's job.
 - The templates live in a private repository because they carry the firm's legal text. The CLI is safe to run against synthetic fixtures; do not point it at a real client folder while testing.
 - The old SDT tooling and corpus were retired. Their archive lives at `Archive/SDT Tooling/` and in the template repository's `Archive/SDT Golden Corpus/`.
