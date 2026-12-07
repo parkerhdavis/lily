@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import type { ReactNode } from "react";
-import AppSwitcher from "@/components/ui/AppSwitcher";
 
 interface PageHeaderProps {
 	title: ReactNode;
@@ -8,14 +7,11 @@ interface PageHeaderProps {
 	onBack?: () => void;
 	backLabel?: string;
 	children?: ReactNode;
-	/** Show the app switcher in the header. Defaults to true. */
-	showAppSwitcher?: boolean;
 }
 
 /**
- * Consistent header bar used across all workflow screens.
- * Provides back navigation, title/subtitle, a slot for right-side actions,
- * and the app switcher for branch navigation.
+ * Consistent header bar used across the app's screens.
+ * Provides back navigation, title/subtitle, and a slot for right-side actions.
  */
 export default function PageHeader({
 	title,
@@ -23,7 +19,6 @@ export default function PageHeader({
 	onBack,
 	backLabel = "Back",
 	children,
-	showAppSwitcher = true,
 }: PageHeaderProps) {
 	return (
 		<header className="flex items-center gap-4 px-5 py-3 border-b border-base-300 bg-base-100">
@@ -58,7 +53,6 @@ export default function PageHeader({
 			{children && (
 				<div className="flex items-center gap-2 shrink-0">{children}</div>
 			)}
-			{showAppSwitcher && <AppSwitcher />}
 		</header>
 	);
 }

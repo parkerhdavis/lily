@@ -426,7 +426,7 @@ record = {
     "review": [],
     "source_files": [],
 }
-(folder / "1 - Engagement" / "Engagement.json").write_text(json.dumps(record))
+(folder / "2 - Engagement" / "Engagement.json").write_text(json.dumps(record))
 print(json.dumps({"status": "read", "ready": True}))
 "#,
         )

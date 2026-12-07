@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import client_lifecycle
 import lily_cli
 import ollama_agent
 import questionnaire_agent
@@ -62,7 +63,12 @@ def make_project(templates: Path) -> Path:
 def make_client(directory: Path, name: str = "client") -> Path:
 	client = directory / name
 	client.mkdir(parents=True)
+	client_lifecycle.questionnaire_file(client, "placeholder").parent.mkdir()
 	return client
+
+
+def questionnaire_path(client: Path, name: str) -> Path:
+	return client_lifecycle.questionnaire_file(client, name)
 
 
 def inspection(*files: dict, recommended: str | None = None, candidates=None) -> dict:
@@ -268,8 +274,8 @@ class QuestionnaireAgentTests(unittest.TestCase):
 		self.assertEqual(str(self.client), answers["source"])
 		self.assertEqual(str(source), answers["questionnaire"])
 		self.assertEqual("Bob Example", answers["values"]["people.01.name"])
-		self.assertTrue((self.client / "Questionnaire.pdf").is_file())
-		self.assertTrue((self.client / "Conversion Report.md").is_file())
+		self.assertTrue((questionnaire_path(self.client, "Questionnaire.pdf")).is_file())
+		self.assertTrue((questionnaire_path(self.client, "Conversion Report.md")).is_file())
 		kinds = [call[0] for call in fake.calls]
 		self.assertEqual(["inspect", "read", "map-legacy", "build", "validate", "report"], kinds)
 		self.assertIn("people.01.name: Confirm the roster row.", result["review"])
@@ -519,10 +525,10 @@ class QuestionnaireAgentTests(unittest.TestCase):
 		self.assertIn("single page", result["message"])
 		self.assertTrue(Path(result["report"]).is_file())
 		self.assertIn("Conversion Failed", Path(result["report"]).read_text())
-		self.assertFalse((self.client / questionnaire_agent.ANSWERS_FILE).exists())
+		self.assertFalse((questionnaire_path(self.client, questionnaire_agent.ANSWERS_FILE)).exists())
 
 	def test_convert_refuses_to_overwrite_an_existing_answers_file(self) -> None:
-		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers = questionnaire_path(self.client, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text(json.dumps({"values": {}, "checks": {}, "review": []}))
 		result = convert(
 			self.client, self.templates, converter=FakeConverter(inspection()), run_root=self.run_root
@@ -532,7 +538,7 @@ class QuestionnaireAgentTests(unittest.TestCase):
 		self.assertEqual({"values": {}, "checks": {}, "review": []}, json.loads(answers.read_text()))
 
 	def test_rebuild_preserves_attorney_edited_answers(self) -> None:
-		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers = questionnaire_path(self.client, questionnaire_agent.ANSWERS_FILE)
 		original = {
 			"client": "Alice Example",
 			"source": str(self.client),
@@ -551,12 +557,12 @@ class QuestionnaireAgentTests(unittest.TestCase):
 		self.assertEqual(before, answers.read_bytes())
 		self.assertIn(("build", str(answers)), fake.calls)
 		self.assertNotIn("inspect", [call[0] for call in fake.calls])
-		self.assertTrue((self.client / "Questionnaire.pdf").is_file())
+		self.assertTrue((questionnaire_path(self.client, "Questionnaire.pdf")).is_file())
 		report = Path(result["report"]).read_text()
 		self.assertIn("Confirm the date.", report)
 
 	def test_rebuild_validation_failure_is_a_structured_needs_review_outcome(self) -> None:
-		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers = questionnaire_path(self.client, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text(
 			json.dumps(
 				{
@@ -610,8 +616,8 @@ class QuestionnaireAgentTests(unittest.TestCase):
 			"status": "needs_review",
 			"questionnaire": None,
 			"kind": "scanned",
-			"report": str(self.client / "Conversion Report.md"),
-			"answers": str(self.client / questionnaire_agent.ANSWERS_FILE),
+			"report": str(questionnaire_path(self.client, "Conversion Report.md")),
+			"answers": str(questionnaire_path(self.client, questionnaire_agent.ANSWERS_FILE)),
 			"page_count": 13,
 			"ok": False,
 			"review": [],
@@ -647,7 +653,7 @@ class ValidationReceiptTests(unittest.TestCase):
 		self.temporary.cleanup()
 
 	def write_answers(self, review: list | None = None) -> Path:
-		answers = self.client / questionnaire_agent.ANSWERS_FILE
+		answers = questionnaire_path(self.client, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text(
 			json.dumps(
 				{
@@ -662,7 +668,7 @@ class ValidationReceiptTests(unittest.TestCase):
 		return answers
 
 	def receipt(self) -> dict:
-		return json.loads((self.client / questionnaire_agent.VALIDATION_FILE).read_text())
+		return json.loads((questionnaire_path(self.client, questionnaire_agent.VALIDATION_FILE)).read_text())
 
 	def test_a_successful_rebuild_writes_a_receipt_bound_to_both_files(self) -> None:
 		answers = self.write_answers()
@@ -681,7 +687,7 @@ class ValidationReceiptTests(unittest.TestCase):
 			questionnaire_agent.sha256_file(answers), receipt["answers_sha256"]
 		)
 		self.assertEqual(
-			questionnaire_agent.sha256_file(self.client / questionnaire_agent.OUTPUT_PDF),
+			questionnaire_agent.sha256_file(questionnaire_path(self.client, questionnaire_agent.OUTPUT_PDF)),
 			receipt["questionnaire_sha256"],
 		)
 		self.assertEqual(OK_VALIDATION, receipt["validator"])
@@ -728,8 +734,8 @@ class ValidationReceiptTests(unittest.TestCase):
 			status="converted",
 			message="An earlier build validated.",
 			page_count=13,
-			answers=self.client / questionnaire_agent.ANSWERS_FILE,
-			questionnaire=self.client / questionnaire_agent.OUTPUT_PDF,
+			answers=questionnaire_path(self.client, questionnaire_agent.ANSWERS_FILE),
+			questionnaire=questionnaire_path(self.client, questionnaire_agent.OUTPUT_PDF),
 		)
 		# The earlier receipt is bound to the answers, but no PDF exists yet, so
 		# the gate holds; the point is that the failure must not leave it true.
@@ -747,11 +753,11 @@ class ValidationReceiptTests(unittest.TestCase):
 		self.assertIn("could not build", validation_receipt_problem(self.client))
 
 	def test_a_legacy_folder_with_no_answers_keeps_the_engagement_only_gate(self) -> None:
-		(self.client / questionnaire_agent.OUTPUT_PDF).write_bytes(b"%PDF-1.4")
+		(questionnaire_path(self.client, questionnaire_agent.OUTPUT_PDF)).write_bytes(b"%PDF-1.4")
 		self.assertIsNone(validation_receipt_problem(self.client))
 
 	def test_a_receipt_without_answers_holds_instead_of_passing_as_legacy(self) -> None:
-		pdf = self.client / questionnaire_agent.OUTPUT_PDF
+		pdf = questionnaire_path(self.client, questionnaire_agent.OUTPUT_PDF)
 		pdf.write_bytes(b"%PDF-1.4")
 		self.assertIsNone(validation_receipt_problem(self.client))
 
@@ -767,19 +773,19 @@ class ValidationReceiptTests(unittest.TestCase):
 		self.assertIn("Questionnaire Answers.json is missing", problem)
 		self.assertIn("rebuild", problem)
 
-		(self.client / questionnaire_agent.VALIDATION_FILE).unlink()
+		(questionnaire_path(self.client, questionnaire_agent.VALIDATION_FILE)).unlink()
 		self.assertIsNone(validation_receipt_problem(self.client))
 
 	def test_missing_invalid_and_stale_receipts_each_explain_themselves(self) -> None:
 		answers = self.write_answers()
-		pdf = self.client / questionnaire_agent.OUTPUT_PDF
+		pdf = questionnaire_path(self.client, questionnaire_agent.OUTPUT_PDF)
 		pdf.write_bytes(b"%PDF-1.4 built")
 
 		problem = validation_receipt_problem(self.client)
 		self.assertIn(questionnaire_agent.VALIDATION_FILE, problem)
 		self.assertIn("rebuild", problem)
 
-		(self.client / questionnaire_agent.VALIDATION_FILE).write_text("{not json")
+		(questionnaire_path(self.client, questionnaire_agent.VALIDATION_FILE)).write_text("{not json")
 		problem = validation_receipt_problem(self.client)
 		self.assertIn("not readable", problem)
 

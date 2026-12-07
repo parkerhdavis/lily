@@ -3,18 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import AppSettings from "@/components/AppSettings";
 import ClientLibraryAction from "@/components/ClientLibraryAction";
-import DraftAction from "@/components/DraftAction";
-import LilyHub from "@/components/LilyHub";
-import PipelineHub from "@/components/PipelineHub";
-import QuestionnaireAction from "@/components/QuestionnaireAction";
-import TemplatePicker from "@/components/TemplatePicker";
-import TidyAction from "@/components/TidyAction";
+import ClientLifecycle from "@/components/ClientLifecycle";
 import ErrorBoundary from "@/components/ui/ErrorBoundary";
 import KeyboardShortcutsModal from "@/components/ui/KeyboardShortcutsModal";
 import StatusBar from "@/components/ui/StatusBar";
 import ToastContainer from "@/components/ui/ToastContainer";
 import { useLilyIcon } from "@/hooks/useLilyIcon";
-import { useNavigationStore } from "@/stores/navigationStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkflowStore } from "@/stores/workflowStore";
 
@@ -49,13 +43,6 @@ export default function App() {
 		return () => clearTimeout(t);
 	}, []);
 
-	// Track the current step in settings so LilyHub can offer "pick up where you left off"
-	// Only save non-hub steps — landing on hub at startup should not clear the previous value.
-	useEffect(() => {
-		if (!loaded || step === "hub") return;
-		useSettingsStore.getState().save({ last_step: step });
-	}, [step, loaded]);
-
 	// Global zoom keyboard shortcuts: Ctrl+= / Ctrl+- / Ctrl+0
 	useEffect(() => {
 		const handleZoom = (e: KeyboardEvent) => {
@@ -74,24 +61,6 @@ export default function App() {
 		window.addEventListener("keydown", handleZoom);
 		return () => window.removeEventListener("keydown", handleZoom);
 	}, [zoomIn, zoomOut, zoomReset]);
-
-	// Global navigation shortcuts: Alt+Left / Alt+Right
-	useEffect(() => {
-		const handleNav = (e: KeyboardEvent) => {
-			if (!e.altKey) return;
-			if (e.key === "ArrowLeft") {
-				e.preventDefault();
-				const entry = useNavigationStore.getState().goBack();
-				if (entry) useWorkflowStore.getState().restoreNavigationEntry(entry);
-			} else if (e.key === "ArrowRight") {
-				e.preventDefault();
-				const entry = useNavigationStore.getState().goForward();
-				if (entry) useWorkflowStore.getState().restoreNavigationEntry(entry);
-			}
-		};
-		window.addEventListener("keydown", handleNav);
-		return () => window.removeEventListener("keydown", handleNav);
-	}, []);
 
 	// Splash: hold until settings have loaded AND the window is actually on-screen,
 	// then run the minimum display time before fading out. Gating on `revealed`
@@ -126,22 +95,12 @@ export default function App() {
 
 	const page = (() => {
 		switch (step) {
-			case "organize":
-				return <TidyAction />;
-			case "questionnaire":
-				return <QuestionnaireAction />;
-			case "drafting":
-				return <DraftAction />;
-			case "hub":
-				return <LilyHub />;
-			case "library":
-				return <ClientLibraryAction />;
-			case "select-template":
-				return <TemplatePicker />;
+			case "client":
+				return <ClientLifecycle />;
 			case "app-settings":
 				return <AppSettings />;
-			case "pipeline":
-				return <PipelineHub />;
+			default:
+				return <ClientLibraryAction />;
 		}
 	})();
 

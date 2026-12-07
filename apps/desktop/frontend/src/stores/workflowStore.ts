@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { create } from "zustand";
-import { createDocumentSlice } from "./workflowStore/documentSlice";
-import { createNavigationSlice } from "./workflowStore/navigationSlice";
-import { createProjectSlice } from "./workflowStore/projectSlice";
-import type { WorkflowState } from "./workflowStore/types";
+import type { LifecycleStepId, WorkflowStep } from "@/types";
 
-export type { WorkflowState } from "./workflowStore/types";
+interface WorkflowState {
+	/** The screen: the client library, one client's lifecycle, or settings. */
+	step: WorkflowStep;
+	/** Which lifecycle step is open on the client screen. */
+	clientStage: LifecycleStepId;
+	setStep: (step: WorkflowStep) => void;
+	openClient: (stage?: LifecycleStepId) => void;
+	goToLibrary: () => void;
+	goToSettings: () => void;
+	setClientStage: (stage: LifecycleStepId) => void;
+}
 
-export const useWorkflowStore = create<WorkflowState>((...a) => {
-	const [set, get] = a;
-	return {
-		// Initial state
-		step: "library",
-		workingDir: null,
-		templates: [],
-		lilyFile: null,
-		loading: false,
-		error: null,
-
-		// Compose slices — each provides a subset of actions
-		...createNavigationSlice(set, get),
-		...createDocumentSlice(set, get),
-		...createProjectSlice(set, get),
-	} as WorkflowState;
-});
+export const useWorkflowStore = create<WorkflowState>((set) => ({
+	step: "library",
+	clientStage: "setup",
+	setStep: (step) => set({ step }),
+	openClient: (stage = "setup") => set({ step: "client", clientStage: stage }),
+	goToLibrary: () => set({ step: "library" }),
+	goToSettings: () => set({ step: "app-settings" }),
+	setClientStage: (stage) => set({ clientStage: stage }),
+}));

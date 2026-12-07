@@ -13,6 +13,7 @@ Usage:
 	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily client draft --client-dir <client-dir> --templates-dir <templates-dir>
 	scripts/lily client status <library-root> [--no-sync]
+	scripts/lily client lifecycle <client-dir> [--no-sync]
 	scripts/lily template inspect <template.docx>
 	scripts/lily template schema <templates-dir> <relative-path>
 	scripts/lily docx text <document.docx>
@@ -43,6 +44,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from docx_utils import extract_document_text, render_snapshot
+import client_lifecycle
 import docx_edit
 import lily_compile
 import track_changes
@@ -310,6 +312,19 @@ def command_client_status(args) -> None:
 	print(json.dumps(report, indent=2))
 
 
+def command_client_lifecycle(args) -> None:
+	import client_status
+
+	try:
+		matter = client_status.inspect_client(
+			Path(args.client_dir).expanduser(),
+			check_sync=not args.no_sync,
+		)
+	except ValueError as error:
+		fail(str(error))
+	print(json.dumps(matter, indent=2))
+
+
 def command_template_inspect(args) -> None:
 	docx_path = Path(args.template).expanduser().resolve()
 	if not docx_path.is_file():
@@ -491,10 +506,13 @@ def command_docx_tracked(args) -> None:
 
 
 def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
-	"""Derive the client record from the folder's canonical Questionnaire.pdf."""
-	questionnaire = client_dir / "Questionnaire.pdf"
+	"""Derive the client record from the questionnaire step's Questionnaire.pdf."""
+	questionnaire = client_lifecycle.questionnaire_file(client_dir, "Questionnaire.pdf")
 	if not questionnaire.is_file():
-		fail(f"No Questionnaire.pdf in {client_dir}; the drafting run imports the completed questionnaire")
+		fail(
+			f"No Questionnaire.pdf in {questionnaire.parent}; "
+			"the drafting run imports the completed questionnaire"
+		)
 	binary = resolve_render_binary()
 	if not binary.is_file():
 		fail(
@@ -2017,6 +2035,18 @@ def build_parser() -> argparse.ArgumentParser:
 	)
 	client_status_command.set_defaults(func=command_client_status)
 
+	client_lifecycle = client_sub.add_parser(
+		"lifecycle",
+		help="Report one client folder's lifecycle steps and available action",
+	)
+	client_lifecycle.add_argument("client_dir", help="The client folder")
+	client_lifecycle.add_argument(
+		"--no-sync",
+		action="store_true",
+		help="Skip the Dropbox check",
+	)
+	client_lifecycle.set_defaults(func=command_client_lifecycle)
+
 	template = subparsers.add_parser("template", help="Inspect templates and template schemas")
 	template_sub = template.add_subparsers(dest="template_command", required=True)
 	template_inspect = template_sub.add_parser(
@@ -2128,10 +2158,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 	questionnaire_rebuild = questionnaire_sub.add_parser(
 		"rebuild",
-		help="Build Questionnaire.pdf from the root answers and regenerate the report",
+		help="Build Questionnaire.pdf from the questionnaire step's answers and regenerate the report",
 	)
 	questionnaire_rebuild.add_argument(
-		"--client-dir", required=True, help="Client folder holding Questionnaire Answers.json"
+		"--client-dir",
+		required=True,
+		help="Client folder whose questionnaire step holds Questionnaire Answers.json",
 	)
 	questionnaire_rebuild.add_argument(
 		"--templates-dir", required=True, help="Template library holding 00 - Questionnaire"

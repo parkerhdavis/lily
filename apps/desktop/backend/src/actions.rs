@@ -17,8 +17,8 @@ use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 use crate::client_folders::{
-	DRAFTS_DIR, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_PDF, QUESTIONNAIRE_VALIDATION, REVIEW_NOTES,
-	REVIEW_SUFFIX, SIGNING_DATE_GUIDANCE,
+	DRAFTS_DIR, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_DIR, QUESTIONNAIRE_PDF,
+	QUESTIONNAIRE_VALIDATION, REVIEW_NOTES, REVIEW_SUFFIX, SIGNING_DATE_GUIDANCE,
 };
 use crate::docx_agent::repository;
 use crate::engagement;
@@ -176,7 +176,7 @@ fn review_item_resolved(item: &Value) -> bool {
 
 /// The questionnaire answers' unresolved review items, if the answers exist.
 fn questionnaire_reviews(folder: &Path) -> Result<Vec<String>, String> {
-	let path = folder.join(QUESTIONNAIRE_ANSWERS);
+	let path = folder.join(QUESTIONNAIRE_DIR).join(QUESTIONNAIRE_ANSWERS);
 	if !path.is_file() {
 		return Ok(Vec::new());
 	}
@@ -225,8 +225,9 @@ fn file_sha256(path: &Path) -> Result<String, String> {
 /// gate; a receipt without its answers holds drafting rather than passing as
 /// legacy.
 fn questionnaire_validation(folder: &Path) -> Option<String> {
-	let answers = folder.join(QUESTIONNAIRE_ANSWERS);
-	let receipt_path = folder.join(QUESTIONNAIRE_VALIDATION);
+	let questionnaire = folder.join(QUESTIONNAIRE_DIR);
+	let answers = questionnaire.join(QUESTIONNAIRE_ANSWERS);
+	let receipt_path = questionnaire.join(QUESTIONNAIRE_VALIDATION);
 	if !answers.is_file() {
 		if receipt_path.is_file() {
 			return Some(format!(
@@ -279,12 +280,12 @@ fn questionnaire_validation(folder: &Path) -> Option<String> {
 			detail
 		));
 	}
-	let pdf = folder.join(QUESTIONNAIRE_PDF);
+	let pdf = questionnaire.join(QUESTIONNAIRE_PDF);
 	if !pdf.is_file() {
 		return Some(format!(
 			"No {} in {}; rebuild the questionnaire before drafting",
 			QUESTIONNAIRE_PDF,
-			folder.display()
+			questionnaire.display()
 		));
 	}
 	let answers_hash = match file_sha256(&answers) {
@@ -407,9 +408,14 @@ pub fn plan_client_documents(
 	if !folder.is_dir() {
 		return Err(format!("Client folder not found: {}", working_dir));
 	}
-	let questionnaire = folder.join(QUESTIONNAIRE_PDF);
+	let questionnaire_dir = folder.join(QUESTIONNAIRE_DIR);
+	let questionnaire = questionnaire_dir.join(QUESTIONNAIRE_PDF);
 	if !questionnaire.is_file() {
-		return Err(format!("No {} in {}", QUESTIONNAIRE_PDF, folder.display()));
+		return Err(format!(
+			"No {} in {}",
+			QUESTIONNAIRE_PDF,
+			questionnaire_dir.display()
+		));
 	}
 	let templates = PathBuf::from(&templates_dir);
 	if !templates.is_dir() {
@@ -492,8 +498,13 @@ where
 	if !folder.is_dir() {
 		return Err(format!("Client folder not found: {}", working_dir));
 	}
-	if !folder.join(QUESTIONNAIRE_PDF).is_file() {
-		return Err(format!("No {} in {}", QUESTIONNAIRE_PDF, folder.display()));
+	let questionnaire_dir = folder.join(QUESTIONNAIRE_DIR);
+	if !questionnaire_dir.join(QUESTIONNAIRE_PDF).is_file() {
+		return Err(format!(
+			"No {} in {}",
+			QUESTIONNAIRE_PDF,
+			questionnaire_dir.display()
+		));
 	}
 	// The runner is independently invokable, so it re-checks the gate rather
 	// than trusting the screen that called it.
@@ -811,8 +822,14 @@ mod tests {
 		root
 	}
 
+	fn questionnaire_dir(folder: &Path) -> PathBuf {
+		let dir = folder.join(QUESTIONNAIRE_DIR);
+		fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
 	fn ready_engagement(folder: &Path, signing_date: &str) {
-		let engagement = folder.join("1 - Engagement");
+		let engagement = folder.join(crate::client_folders::ENGAGEMENT_DIR);
 		fs::create_dir_all(&engagement).unwrap();
 		fs::write(
 			engagement.join("Engagement.json"),
@@ -826,12 +843,13 @@ mod tests {
 
 	/// The converter's receipt, bound to the folder's current answers and PDF.
 	fn write_receipt(folder: &Path, ok: bool) {
-		let answers = folder.join(QUESTIONNAIRE_ANSWERS);
-		let pdf = folder.join(QUESTIONNAIRE_PDF);
+		let questionnaire = questionnaire_dir(folder);
+		let answers = questionnaire.join(QUESTIONNAIRE_ANSWERS);
+		let pdf = questionnaire.join(QUESTIONNAIRE_PDF);
 		let answers_hash = crate::provenance::sha256_hex(&fs::read(&answers).unwrap());
 		let questionnaire_hash = crate::provenance::sha256_hex(&fs::read(&pdf).unwrap());
 		fs::write(
-			folder.join(QUESTIONNAIRE_VALIDATION),
+			questionnaire.join(QUESTIONNAIRE_VALIDATION),
 			format!(
 				r#"{{"schema_version":1,"ok":{},"status":"converted","page_count":13,"mismatches":[],"answers_sha256":"{}","questionnaire_sha256":"{}"}}"#,
 				ok, answers_hash, questionnaire_hash
@@ -841,9 +859,10 @@ mod tests {
 	}
 
 	fn validated_questionnaire(folder: &Path) {
-		fs::write(folder.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
+		let questionnaire = questionnaire_dir(folder);
+		fs::write(questionnaire.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
 		fs::write(
-			folder.join(QUESTIONNAIRE_ANSWERS),
+			questionnaire.join(QUESTIONNAIRE_ANSWERS),
 			r#"{"values":{},"checks":{},"review":[]}"#,
 		)
 		.unwrap();
@@ -968,9 +987,9 @@ mod tests {
 		let client = root.join("client");
 		fs::create_dir_all(&client).unwrap();
 		ready_engagement(&client, "2026-12-02");
-		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
 		fs::write(
-			client.join(QUESTIONNAIRE_ANSWERS),
+			questionnaire_dir(&client).join(QUESTIONNAIRE_ANSWERS),
 			r#"{"review":[{"field":"household.trust_name","note":"Confirm whether the plan includes a trust."}]}"#,
 		)
 		.unwrap();
@@ -984,7 +1003,7 @@ mod tests {
 		// Settling the review item still requires the receipt to cover the
 		// edited answers, so the receipt is rewritten with the new hash.
 		fs::write(
-			client.join(QUESTIONNAIRE_ANSWERS),
+			questionnaire_dir(&client).join(QUESTIONNAIRE_ANSWERS),
 			r#"{"review":[{"field":"household.trust_name","note":"Settled with the client.","resolved":true}]}"#,
 		)
 		.unwrap();
@@ -1000,8 +1019,8 @@ mod tests {
 		let client = root.join("client");
 		fs::create_dir_all(&client).unwrap();
 		ready_engagement(&client, "2026-12-02");
-		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
-		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
 		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
@@ -1023,7 +1042,7 @@ mod tests {
 		ready_engagement(&client, "2026-12-02");
 		validated_questionnaire(&client);
 		fs::write(
-			client.join(QUESTIONNAIRE_VALIDATION),
+			questionnaire_dir(&client).join(QUESTIONNAIRE_VALIDATION),
 			r#"{"ok":false,"status":"needs_review","mismatches":["a.client.first_name: expected \"Alice\", read \"Alicia\""],"answers_sha256":"","questionnaire_sha256":""}"#,
 		)
 		.unwrap();
@@ -1045,7 +1064,7 @@ mod tests {
 		validated_questionnaire(&client);
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[],"values":{"a":1}}"#).unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_ANSWERS), r#"{"review":[],"values":{"a":1}}"#).unwrap();
 		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(
@@ -1065,7 +1084,7 @@ mod tests {
 		validated_questionnaire(&client);
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
-		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 rebuilt").unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_PDF), b"%PDF-1.4 rebuilt").unwrap();
 		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(!plan.ready);
 		assert!(
@@ -1082,7 +1101,7 @@ mod tests {
 		let client = root.join("client");
 		fs::create_dir_all(&client).unwrap();
 		ready_engagement(&client, "2026-12-02");
-		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 legacy").unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_PDF), b"%PDF-1.4 legacy").unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
 		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
@@ -1097,7 +1116,7 @@ mod tests {
 		let client = root.join("client");
 		fs::create_dir_all(&client).unwrap();
 		ready_engagement(&client, "2026-12-02");
-		fs::write(client.join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_PDF), b"%PDF-1.4 questionnaire").unwrap();
 		let lily = lily_with_documents(vec![("Will Template.docx", "Will - Client.docx")]);
 
 		// Neither answers nor a receipt is the legacy shape, so it is ready.
@@ -1105,7 +1124,7 @@ mod tests {
 		assert!(plan.ready, "{}", plan.gate);
 
 		fs::write(
-			client.join(QUESTIONNAIRE_VALIDATION),
+			questionnaire_dir(&client).join(QUESTIONNAIRE_VALIDATION),
 			r#"{"ok":true,"page_count":13,"mismatches":[],"answers_sha256":null,"questionnaire_sha256":null}"#,
 		)
 		.unwrap();
@@ -1118,7 +1137,7 @@ mod tests {
 		);
 		assert!(plan.gate.contains("rebuild"), "{}", plan.gate);
 
-		fs::remove_file(client.join(QUESTIONNAIRE_VALIDATION)).unwrap();
+		fs::remove_file(questionnaire_dir(&client).join(QUESTIONNAIRE_VALIDATION)).unwrap();
 		let plan = build_draft_plan(&client, &lily, &no_dropbox()).unwrap();
 		assert!(plan.ready, "{}", plan.gate);
 		let _ = fs::remove_dir_all(&root);
@@ -1154,7 +1173,7 @@ mod tests {
 		let repository = root.join("repo");
 		fs::create_dir_all(&client).unwrap();
 		fs::create_dir_all(&templates).unwrap();
-		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(questionnaire_dir(&client).join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
 		fs::write(templates.join("Will Template.docx"), b"template").unwrap();
 		ready_engagement(&client, "2026-12-02");
 		write_fake_cli(
@@ -1230,7 +1249,7 @@ out.mkdir(parents=True, exist_ok=True)
 		let repository = root.join("repo");
 		fs::create_dir_all(&client).unwrap();
 		fs::create_dir_all(&templates).unwrap();
-		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(questionnaire_dir(&client).join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
 		ready_engagement(&client, "2026-12-02");
 		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
 
@@ -1267,7 +1286,7 @@ out.mkdir(parents=True, exist_ok=True)
 		let repository = root.join("repo");
 		fs::create_dir_all(client.join(DRAFTS_DIR)).unwrap();
 		fs::create_dir_all(&templates).unwrap();
-		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(questionnaire_dir(&client).join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
 		fs::write(templates.join("Will Template.docx"), b"template").unwrap();
 		fs::write(
 			client
@@ -1322,7 +1341,7 @@ out.mkdir(parents=True, exist_ok=True)
 		let repository = root.join("repo");
 		fs::create_dir_all(&client).unwrap();
 		fs::create_dir_all(&templates).unwrap();
-		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(questionnaire_dir(&client).join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
 		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
 
 		let error = run_drafts_with(
@@ -1355,7 +1374,7 @@ out.mkdir(parents=True, exist_ok=True)
 		let repository = root.join("repo");
 		fs::create_dir_all(&client).unwrap();
 		fs::create_dir_all(&templates).unwrap();
-		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(questionnaire_dir(&client).join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
 		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
 		let syncing = dropbox_policy(&root, "syncing", &client);
 
@@ -1390,8 +1409,8 @@ out.mkdir(parents=True, exist_ok=True)
 		let repository = root.join("repo");
 		fs::create_dir_all(&client).unwrap();
 		fs::create_dir_all(&templates).unwrap();
-		fs::write(client.join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
-		fs::write(client.join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
+		fs::write(questionnaire_dir(&client).join("Questionnaire.pdf"), b"%PDF-1.4").unwrap();
+		fs::write(questionnaire_dir(&client).join(QUESTIONNAIRE_ANSWERS), r#"{"review":[]}"#).unwrap();
 		write_fake_cli(&repository, "#!/bin/sh\nexit 0\n");
 
 		let error = run_drafts_with(

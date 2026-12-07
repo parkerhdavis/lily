@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import client_lifecycle
 import client_status
 import dropbox_sync
 import engagement_agent
@@ -49,16 +50,12 @@ BLOCKED = {
 	"draft_ready": False,
 	"notes": "The trust needs a named trustee.",
 }
-STAGES = (
-	"0 - Information",
-	"1 - Engagement",
-	"2 - Drafts",
-	"3 - Signed",
-)
+STAGES = client_lifecycle.STAGE_DIRS
 
 
 def write_answers(client: Path, review: list | None = None) -> Path:
-	path = client / questionnaire_agent.ANSWERS_FILE
+	path = client_lifecycle.questionnaire_file(client, questionnaire_agent.ANSWERS_FILE)
+	path.parent.mkdir(parents=True, exist_ok=True)
 	path.write_text(json.dumps({**ANSWERS, "review": review or []}) + "\n")
 	return path
 
@@ -66,7 +63,7 @@ def write_answers(client: Path, review: list | None = None) -> Path:
 def write_validated_questionnaire(client: Path, review: list | None = None) -> Path:
 	"""The answers, the built PDF, and a receipt the gate accepts."""
 	answers = write_answers(client, review)
-	pdf = client / questionnaire_agent.OUTPUT_PDF
+	pdf = client_lifecycle.questionnaire_file(client, questionnaire_agent.OUTPUT_PDF)
 	pdf.write_bytes(b"%PDF-1.4 built")
 	questionnaire_agent.write_validation_receipt(
 		client,
@@ -82,7 +79,7 @@ def write_validated_questionnaire(client: Path, review: list | None = None) -> P
 
 
 def write_engagement(client: Path, **fields) -> Path:
-	directory = client / "1 - Engagement"
+	directory = client / client_lifecycle.ENGAGEMENT_DIR
 	directory.mkdir(parents=True, exist_ok=True)
 	record = {
 		"schema_version": 1,
@@ -227,12 +224,14 @@ class BoundedScanTests(StatusTestCase):
 		self.assertGreaterEqual(report["skipped_non_matters"], 1)
 
 	def test_generic_root_recognizes_markers_and_person_names(self) -> None:
-		self.matter("Clients/Marked Matter", stages=("0 - Information",))
+		self.matter("Clients/Marked Matter", stages=(client_lifecycle.SETUP_DIR,))
 		self.matter("Clients/Adams, Geraldine and Schrandt, Donald", stages=())
 		legacy = self.matter("Clients/Legacy Matter", stages=())
 		(legacy / "Client.lily").write_text("{}")
 		with_pdf = self.matter("Clients/Only Questionnaire", stages=())
-		(with_pdf / questionnaire_agent.OUTPUT_PDF).write_bytes(b"%PDF-1.4 blank")
+		pdf = client_lifecycle.questionnaire_file(with_pdf, questionnaire_agent.OUTPUT_PDF)
+		pdf.parent.mkdir(parents=True)
+		pdf.write_bytes(b"%PDF-1.4 blank")
 		self.matter("Clients/Notes", stages=())
 
 		report = self.scan()
@@ -569,7 +568,9 @@ class QuestionnaireTests(StatusTestCase):
 
 	def test_a_pdf_without_answers_or_a_receipt_is_a_valid_legacy_questionnaire(self) -> None:
 		client = self.matter("Clients/Legacy")
-		(client / questionnaire_agent.OUTPUT_PDF).write_bytes(b"%PDF-1.4 legacy")
+		pdf = client_lifecycle.questionnaire_file(client, questionnaire_agent.OUTPUT_PDF)
+		pdf.parent.mkdir(parents=True, exist_ok=True)
+		pdf.write_bytes(b"%PDF-1.4 legacy")
 		state = self.questionnaire(client)
 		self.assertEqual("ready", state["state"])
 		self.assertTrue(state["present"])
@@ -577,7 +578,9 @@ class QuestionnaireTests(StatusTestCase):
 
 	def test_answers_without_a_receipt_are_unvalidated(self) -> None:
 		client = self.matter("Clients/Unvalidated")
-		(client / questionnaire_agent.OUTPUT_PDF).write_bytes(b"%PDF-1.4 built")
+		pdf = client_lifecycle.questionnaire_file(client, questionnaire_agent.OUTPUT_PDF)
+		pdf.parent.mkdir(parents=True, exist_ok=True)
+		pdf.write_bytes(b"%PDF-1.4 built")
 		write_answers(client)
 		state = self.questionnaire(client)
 		self.assertEqual("unvalidated", state["state"])
@@ -599,9 +602,10 @@ class QuestionnaireTests(StatusTestCase):
 
 	def test_unreadable_answers_never_abort_the_scan(self) -> None:
 		broken = self.matter("Clients/Broken")
-		pdf = broken / questionnaire_agent.OUTPUT_PDF
+		pdf = client_lifecycle.questionnaire_file(broken, questionnaire_agent.OUTPUT_PDF)
+		pdf.parent.mkdir(parents=True, exist_ok=True)
 		pdf.write_bytes(b"%PDF-1.4 built")
-		answers = broken / questionnaire_agent.ANSWERS_FILE
+		answers = client_lifecycle.questionnaire_file(broken, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text("not json")
 		questionnaire_agent.write_validation_receipt(
 			broken,
@@ -624,7 +628,7 @@ class QuestionnaireTests(StatusTestCase):
 	def test_a_stale_receipt_is_unvalidated(self) -> None:
 		client = self.matter("Clients/Stale")
 		write_validated_questionnaire(client)
-		answers = client / questionnaire_agent.ANSWERS_FILE
+		answers = client_lifecycle.questionnaire_file(client, questionnaire_agent.ANSWERS_FILE)
 		answers.write_text(answers.read_text().replace('"Alice"', '"Alicia"'))
 		state = self.questionnaire(client)
 		self.assertEqual("unvalidated", state["state"])
@@ -646,7 +650,8 @@ class EngagementTests(StatusTestCase):
 
 	def test_unreadable(self) -> None:
 		client = self.matter("Flanagan, Timothy and Jessie")
-		directory = client / "1 - Engagement"
+		directory = client / client_lifecycle.ENGAGEMENT_DIR
+		directory.mkdir(parents=True, exist_ok=True)
 		(directory / engagement_agent.ENGAGEMENT_JSON).write_text("not json")
 		state = self.engagement(client)
 		self.assertEqual("unreadable", state["state"])
@@ -673,12 +678,15 @@ class EngagementTests(StatusTestCase):
 class DocumentsTests(StatusTestCase):
 	def matter_with_pdf(self, relative: str) -> Path:
 		client = self.matter(relative)
-		(client / questionnaire_agent.OUTPUT_PDF).write_bytes(b"%PDF-1.4 built")
+		pdf = client_lifecycle.questionnaire_file(client, questionnaire_agent.OUTPUT_PDF)
+		pdf.parent.mkdir(parents=True, exist_ok=True)
+		pdf.write_bytes(b"%PDF-1.4 built")
 		return client
 
 	def test_counts_come_from_the_plan(self) -> None:
 		client = self.matter_with_pdf("Flanagan, Timothy and Jessie")
-		drafts = client / "2 - Drafts"
+		drafts = client / client_lifecycle.DRAFTS_DIR
+		drafts.mkdir(parents=True, exist_ok=True)
 		(drafts / "HIPAA - Alice Example (review).docx").write_bytes(b"filed")
 		report = self.scan(importer=record_importer([WILL, HIPAA, BLOCKED]))
 		documents = self.only_matter(report)["documents"]
@@ -794,7 +802,8 @@ class DocumentsTests(StatusTestCase):
 class SignedCountTests(StatusTestCase):
 	def test_signed_documents_are_counted_and_notes_are_not(self) -> None:
 		client = self.matter("Flanagan, Timothy and Jessie")
-		signed = client / "3 - Signed"
+		signed = client / client_lifecycle.SIGNINGS_DIR
+		signed.mkdir(parents=True, exist_ok=True)
 		(signed / "Will - Alice Example.pdf").write_bytes(b"%PDF")
 		(signed / "HIPAA - Alice Example.docx").write_bytes(b"docx")
 		(signed / "Review Notes.md").write_text("# Review Notes\n")
@@ -814,7 +823,9 @@ class SignedCountTests(StatusTestCase):
 
 	def test_a_folder_is_never_a_signed_document(self) -> None:
 		client = self.matter("Flanagan, Timothy and Jessie")
-		(client / "3 - Signed" / "Will.pdf").mkdir()
+		signed = client / client_lifecycle.SIGNINGS_DIR
+		signed.mkdir(parents=True, exist_ok=True)
+		(signed / "Will.pdf").mkdir()
 		self.assertEqual(0, self.only_matter(self.scan())["signed_count"])
 
 
@@ -838,11 +849,84 @@ class OrganizationTests(StatusTestCase):
 	def test_legacy_when_no_stage_folder_exists(self) -> None:
 		self.assertEqual("legacy", self.organization((), ("Client.lily",)))
 
+	def test_legacy_when_questionnaire_files_stay_at_the_root(self) -> None:
+		self.assertEqual(
+			"legacy",
+			self.organization((client_lifecycle.SETUP_DIR,), ("Questionnaire.pdf",)),
+		)
+
+	def test_conflict_when_the_questionnaire_files_exist_in_both_places(self) -> None:
+		self.assertEqual(
+			"conflict",
+			self.organization(
+				(client_lifecycle.SETUP_DIR, client_lifecycle.QUESTIONNAIRE_DIR),
+				("Questionnaire.pdf",),
+			),
+		)
+
 	def test_conflict_when_both_names_of_one_stage_exist(self) -> None:
 		self.assertEqual(
 			"conflict",
-			self.organization(("0 - Source Files", "0 - Information", "1 - Engagement")),
+			self.organization(("0 - Source Files", "0 - Setup", "1 - Engagement")),
 		)
+
+
+# ── The lifecycle ───────────────────────────────────────────────────────────
+
+
+class LifecycleTests(StatusTestCase):
+	def lifecycle(self, client: Path) -> list[dict]:
+		report = self.scan()
+		matter = next(item for item in report["matters"] if item["path"] == str(client))
+		return matter["lifecycle"]
+
+	def test_a_fresh_matter_names_each_step_and_its_action(self) -> None:
+		client = self.matter("Flanagan, Timothy and Jessie")
+		steps = {step["id"]: step for step in self.lifecycle(client)}
+		self.assertEqual("ready", steps["setup"]["state"])
+		self.assertEqual("organize", steps["setup"]["action"])
+		self.assertEqual("missing", steps["questionnaire"]["state"])
+		self.assertEqual("questionnaire", steps["questionnaire"]["action"])
+		self.assertEqual("missing", steps["engagement"]["state"])
+		self.assertEqual("engagement", steps["engagement"]["action"])
+		self.assertEqual("waiting", steps["drafts"]["state"])
+		self.assertEqual("draft", steps["drafts"]["action"])
+		self.assertEqual("waiting", steps["signings"]["state"])
+		self.assertEqual("signings", steps["signings"]["action"])
+
+	def test_a_folder_missing_a_step_is_organized_first(self) -> None:
+		client = self.matter("Flanagan, Timothy and Jessie", stages=("0 - Setup",))
+		steps = {step["id"]: step for step in self.lifecycle(client)}
+		self.assertEqual("review", steps["setup"]["state"])
+		self.assertIn("1 - Questionnaire", steps["setup"]["detail"])
+
+	def test_a_complete_matter_marks_each_step(self) -> None:
+		client = self.matter("Flanagan, Timothy and Jessie")
+		write_validated_questionnaire(client)
+		write_engagement(client)
+		drafts = client / client_lifecycle.DRAFTS_DIR
+		(drafts / "Will - Alice Example (review).docx").write_bytes(b"review")
+		signed = client / client_lifecycle.SIGNINGS_DIR
+		(signed / "Will - Alice Example.pdf").write_bytes(b"%PDF")
+		report = self.scan(importer=record_importer([WILL]))
+		steps = {
+			step["id"]: step
+			for step in next(
+				item for item in report["matters"] if item["path"] == str(client)
+			)["lifecycle"]
+		}
+		self.assertEqual("ready", steps["setup"]["state"])
+		self.assertEqual("ready", steps["questionnaire"]["state"])
+		self.assertEqual("ready", steps["engagement"]["state"])
+		self.assertEqual("complete", steps["drafts"]["state"])
+		self.assertEqual("complete", steps["signings"]["state"])
+
+	def test_one_client_can_be_read_without_a_library_scan(self) -> None:
+		client = self.matter("Flanagan, Timothy and Jessie")
+		matter = client_status.inspect_client(client, check_sync=False)
+		self.assertEqual(str(client), matter["path"])
+		self.assertEqual(5, len(matter["lifecycle"]))
+		self.assertEqual("setup", matter["lifecycle"][0]["id"])
 
 
 # ── Next-step precedence ────────────────────────────────────────────────────
@@ -1041,10 +1125,25 @@ class ReportShapeTests(StatusTestCase):
 				"engagement",
 				"documents",
 				"signed_count",
+				"lifecycle",
 				"next_step",
 				"message",
 			],
 			list(matter),
+		)
+		self.assertEqual(
+			["id", "folder", "label", "action", "purpose", "state", "detail"],
+			list(matter["lifecycle"][0]),
+		)
+		self.assertEqual(
+			[
+				client_lifecycle.SETUP_DIR,
+				client_lifecycle.QUESTIONNAIRE_DIR,
+				client_lifecycle.ENGAGEMENT_DIR,
+				client_lifecycle.DRAFTS_DIR,
+				client_lifecycle.SIGNINGS_DIR,
+			],
+			[step["folder"] for step in matter["lifecycle"]],
 		)
 		self.assertEqual(["state", "status", "message"], list(matter["sync"]))
 		self.assertEqual(
@@ -1070,8 +1169,12 @@ class ReadOnlyTests(StatusTestCase):
 		client = self.matter("Flanagan, Timothy and Jessie")
 		write_validated_questionnaire(client)
 		write_engagement(client)
-		(client / "3 - Signed" / "Will - Alice Example.pdf").write_bytes(b"%PDF")
-		(client / "Questionnaire Answers.json").chmod(0o640)
+		signed = client / client_lifecycle.SIGNINGS_DIR
+		signed.mkdir(parents=True, exist_ok=True)
+		(signed / "Will - Alice Example.pdf").write_bytes(b"%PDF")
+		client_lifecycle.questionnaire_file(
+			client, questionnaire_agent.ANSWERS_FILE
+		).chmod(0o640)
 		before = snapshot(self.library)
 
 		report = self.scan(importer=record_importer([WILL]))
@@ -1117,6 +1220,26 @@ class CliTests(StatusTestCase):
 		self.assertEqual(0, completed.returncode, completed.stderr)
 		matter = json.loads(completed.stdout)["matters"][0]
 		self.assertEqual("not_applicable", matter["sync"]["state"])
+
+	def test_lifecycle_prints_one_matter(self) -> None:
+		client = self.matter("Estate Planning Open/Flanagan, Timothy and Jessie")
+
+		completed = self.run_cli("client", "lifecycle", str(client), "--no-sync")
+
+		self.assertEqual(0, completed.returncode, completed.stderr)
+		matter = json.loads(completed.stdout)
+		self.assertEqual(str(client), matter["path"])
+		self.assertEqual(5, len(matter["lifecycle"]))
+		self.assertEqual("not_checked", matter["sync"]["state"])
+
+	def test_a_missing_client_folder_is_an_error(self) -> None:
+		completed = self.run_cli(
+			"client", "lifecycle", str(self.root / "Missing"), "--no-sync"
+		)
+
+		self.assertEqual(1, completed.returncode)
+		self.assertIn("Client folder not found", completed.stderr)
+		self.assertEqual("", completed.stdout.strip())
 
 	def test_a_missing_library_root_is_an_error(self) -> None:
 		completed = self.run_cli("client", "status", str(self.root / "Missing"), "--no-sync")

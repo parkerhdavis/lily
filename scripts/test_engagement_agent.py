@@ -273,12 +273,12 @@ class AgentRunTests(unittest.TestCase):
 			self.assertEqual("no_evidence", result["status"])
 			self.assertFalse(result["ready"])
 			record = json.loads(
-				(client / "1 - Engagement" / "Engagement.json").read_text()
+				(client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement.json").read_text()
 			)
 			self.assertEqual(1, record["schema_version"])
 			self.assertTrue(record["review"])
 			self.assertEqual([], record["source_files"])
-			view = (client / "1 - Engagement" / "Engagement Review.md").read_text()
+			view = (client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement Review.md").read_text()
 			self.assertIn("Ready to draft: No", view)
 
 	def test_missing_and_ambiguous_evidence_stays_in_review(self):
@@ -309,14 +309,14 @@ class AgentRunTests(unittest.TestCase):
 			self.assertEqual(1, chat.call_count)
 			self.assertFalse(result["ready"])
 			record = json.loads(
-				(client / "1 - Engagement" / "Engagement.json").read_text()
+				(client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement.json").read_text()
 			)
 			self.assertEqual(3, len(record["review"]))
 			fields = {item["field"] for item in record["review"]}
 			self.assertEqual(
 				{"signed_engagement", "payment_received", "signing_date"}, fields
 			)
-			view = (client / "1 - Engagement" / "Engagement Review.md").read_text()
+			view = (client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement Review.md").read_text()
 			self.assertIn("No scheduling or logistics evidence", view)
 
 	def test_a_complete_reading_writes_a_ready_record_and_view(self):
@@ -327,11 +327,11 @@ class AgentRunTests(unittest.TestCase):
 			self.assertEqual(1, chat.call_count)
 			self.assertTrue(result["ready"])
 			record = json.loads(
-				(client / "1 - Engagement" / "Engagement.json").read_text()
+				(client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement.json").read_text()
 			)
 			self.assertEqual(3, len(record["source_files"]))
 			self.assertEqual("2026-12-02", record["signing_date"])
-			view = (client / "1 - Engagement" / "Engagement Review.md").read_text()
+			view = (client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement Review.md").read_text()
 			self.assertIn("Ready to draft: Yes", view)
 			self.assertIn("December 2, 2026", view)
 			self.assertIn("Signed by Jessie Flanagan", view)
@@ -341,7 +341,7 @@ class AgentRunTests(unittest.TestCase):
 			client = make_client(Path(root))
 			write_evidence_set(client)
 			run_with([model_response(valid_submission())], client)
-			record_path = client / "1 - Engagement" / "Engagement.json"
+			record_path = client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement.json"
 			edited = json.loads(record_path.read_text())
 			edited["payment_received"] = False
 			edited["review"] = [
@@ -363,7 +363,7 @@ class AgentRunTests(unittest.TestCase):
 			self.assertEqual("unchanged", result["status"])
 			self.assertFalse(result["ready"])
 			self.assertEqual(before, record_path.read_bytes())
-			view = (client / "1 - Engagement" / "Engagement Review.md").read_text()
+			view = (client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement Review.md").read_text()
 			self.assertIn("Payment received: No", view)
 			self.assertIn("The firm has no receipt on file.", view)
 
@@ -372,7 +372,7 @@ class AgentRunTests(unittest.TestCase):
 			client = make_client(Path(root))
 			write_evidence_set(client)
 			run_with([model_response(valid_submission())], client)
-			record_path = client / "1 - Engagement" / "Engagement.json"
+			record_path = client / engagement_agent.ENGAGEMENT_DIRECTORY / "Engagement.json"
 			first = json.loads(record_path.read_text())
 			first_sha = {
 				item["path"]: item["sha256"] for item in first["source_files"]
@@ -402,7 +402,7 @@ class AgentRunTests(unittest.TestCase):
 	def test_an_image_reading_records_no_image_in_the_log(self):
 		with tempfile.TemporaryDirectory() as root:
 			client = make_client(Path(root))
-			scan = client / "1 - Engagement" / "Signed Letter.png"
+			scan = client / engagement_agent.ENGAGEMENT_DIRECTORY / "Signed Letter.png"
 			scan.write_bytes(PNG_1X1)
 			submission = {
 				"signed_engagement": True,
@@ -426,7 +426,7 @@ class AgentRunTests(unittest.TestCase):
 			}
 			run_with([model_response(submission)], client)
 			logs = list(
-				(client / "1 - Engagement" / ".agent-calls").glob(
+				(client / engagement_agent.ENGAGEMENT_DIRECTORY / ".agent-calls").glob(
 					"ollama-engagement-01-request.json"
 				)
 			)
@@ -438,7 +438,7 @@ class AgentRunTests(unittest.TestCase):
 	def test_generated_files_and_the_call_log_are_not_evidence(self):
 		with tempfile.TemporaryDirectory() as root:
 			client = make_client(Path(root))
-			engagement = client / "1 - Engagement"
+			engagement = client / engagement_agent.ENGAGEMENT_DIRECTORY
 			write_evidence(client, "Engagement Letter.md", "An unsigned letter.\n")
 			(engagement / engagement_agent.ENGAGEMENT_JSON).write_text("{}")
 			(engagement / engagement_agent.ENGAGEMENT_REVIEW).write_text("# Review\n")

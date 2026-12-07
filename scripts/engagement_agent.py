@@ -26,9 +26,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import client_lifecycle
 import ollama_agent
 
-ENGAGEMENT_DIRECTORY = "1 - Engagement"
+ENGAGEMENT_DIRECTORY = client_lifecycle.ENGAGEMENT_DIR
 ENGAGEMENT_JSON = "Engagement.json"
 ENGAGEMENT_REVIEW = "Engagement Review.md"
 CALL_LOG_DIRECTORY = ".agent-calls"
