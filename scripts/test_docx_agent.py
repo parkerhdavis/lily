@@ -164,7 +164,7 @@ class DocxAgentTests(unittest.TestCase):
 			with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
 				with self.assertRaises(SystemExit):
 					lily_cli.command_docx_draft_agent(self.ollama_args(base, client_dir, directory / "output"))
-			self.assertIn("No Questionnaire.pdf", stderr.getvalue())
+			self.assertIn("No questionnaire", stderr.getvalue())
 
 	def test_ollama_backend_guards_its_generated_client_record(self) -> None:
 		with tempfile.TemporaryDirectory() as temporary:

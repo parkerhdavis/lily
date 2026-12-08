@@ -8,6 +8,12 @@
 // questionnaire importer.
 #![allow(dead_code)]
 
+#[path = "../client_folders.rs"]
+mod client_folders;
+
+#[path = "../client_names.rs"]
+mod client_names;
+
 #[path = "../lily_file.rs"]
 mod lily_file;
 

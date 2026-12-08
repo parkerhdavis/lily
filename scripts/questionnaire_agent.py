@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import client_lifecycle
+import client_names
 import ollama_agent
 
 QUESTIONNAIRE_PROJECT = "00 - Questionnaire"
@@ -230,6 +231,26 @@ def _working_file(client: Path, name: str) -> Path:
 	return client / client_lifecycle.PREPARATION_DIR / name
 
 
+def _answer_values(answers: dict | None) -> dict:
+	"""The values object inside an answers record, or the mapping itself."""
+	if not isinstance(answers, dict):
+		return {}
+	values = answers.get("values")
+	return values if isinstance(values, dict) else answers
+
+
+def questionnaire_target(client: Path, answers: dict | None = None) -> Path:
+	"""The current questionnaire's path, client-qualified when the name is known."""
+	name = client_names.questionnaire_filename(_answer_values(answers), client)
+	return _working_file(client, name)
+
+
+def report_target(client: Path, answers: dict | None = None) -> Path:
+	"""The conversion report's path, client-qualified when the name is known."""
+	name = client_names.report_filename(_answer_values(answers), client)
+	return _working_file(client, name)
+
+
 def questionnaire_kind(inspection: dict, path: Path) -> str:
 	resolved = _resolved(path)
 	for entry in inspection.get("files") or []:
@@ -241,6 +262,49 @@ def questionnaire_kind(inspection: dict, path: Path) -> str:
 	return {".pdf": "unknown", ".docx": "docx"}.get(resolved.suffix.lower(), "unknown")
 
 
+def _is_source_path(client: Path, path: str | Path) -> bool:
+	"""Whether a questionnaire candidate sits where source material belongs.
+
+	The converter inspects the whole client folder. A current form, a final PDF,
+	or a signed letter is not source material, so the conversion must choose
+	only from `0 - Source` or from a folder outside the lifecycle stages.
+	"""
+	try:
+		relative = Path(path).resolve().relative_to(client.resolve())
+	except ValueError:
+		return False
+	parts = relative.parts
+	if not parts:
+		return False
+	if client_lifecycle.is_stage_name(parts[0]):
+		return parts[0] == client_lifecycle.SOURCE_DIR
+	return True
+
+
+def _source_inspection(inspection: dict, client: Path) -> dict:
+	"""The converter's inspection with every non-source candidate removed."""
+	filtered = dict(inspection)
+	filtered["files"] = [
+		entry
+		for entry in inspection.get("files") or []
+		if isinstance(entry, dict)
+		and entry.get("path")
+		and _is_source_path(client, str(entry["path"]))
+	]
+	filtered["questionnaire_candidates"] = [
+		path
+		for path in inspection.get("questionnaire_candidates") or []
+		if isinstance(path, str) and _is_source_path(client, path)
+	]
+	recommended = inspection.get("recommended")
+	filtered["recommended"] = (
+		recommended
+		if isinstance(recommended, str) and _is_source_path(client, recommended)
+		else None
+	)
+	return filtered
+
+
 def choose_questionnaire(
 	inspection: dict, client_dir: Path, current_form: Path
 ) -> tuple[Path, str]:
@@ -249,12 +313,15 @@ def choose_questionnaire(
 	The converter recommends name-matched PDFs and never a DOCX, so a folder
 	holding only a Word form falls through to the file list here.
 	"""
-	output = _resolved(_working_file(client_dir, OUTPUT_PDF))
 	form = _resolved(current_form)
 
 	def usable(path: str | Path) -> bool:
 		candidate = _resolved(path)
-		return candidate.exists() and candidate != output and candidate != form
+		return (
+			candidate.exists()
+			and candidate != form
+			and not client_names.is_questionnaire_name(candidate.name)
+		)
 
 	recommended = inspection.get("recommended")
 	if isinstance(recommended, str) and usable(recommended):
@@ -998,7 +1065,7 @@ def write_validation_receipt(
 	"""Write the receipt the drafting gate reads, hashing the files it names."""
 	client = _resolved(client_dir)
 	answers_path = Path(answers) if answers is not None else _working_file(client, ANSWERS_FILE)
-	pdf_path = Path(questionnaire) if questionnaire is not None else _working_file(client, OUTPUT_PDF)
+	pdf_path = Path(questionnaire) if questionnaire is not None else questionnaire_target(client)
 	receipt = {
 		"schema_version": RECEIPT_VERSION,
 		"generated": _timestamp(),
@@ -1035,10 +1102,11 @@ def _write_receipt(client_dir: Path, **fields) -> bool:
 def validation_receipt_problem(client_dir: Path | str) -> str | None:
 	"""Why the folder's questionnaire does not release drafting, or ``None``.
 
-	A folder with ``Questionnaire.pdf`` and neither answers nor a receipt is a
-	legacy folder: it keeps the engagement-only gate. A receipt without the
-	answers it hashes cannot release anything, so it holds as a missing-answers
-	folder rather than passing as legacy.
+	A folder holding a current questionnaire with neither answers nor a receipt
+	is a legacy folder: it keeps the engagement-only gate. The current form may
+	be ``Questionnaire.pdf`` or a client-qualified ``Questionnaire - <Name>.pdf``.
+	A receipt without the answers it hashes cannot release anything, so it holds
+	as a missing-answers folder rather than passing as legacy.
 	"""
 	client = _resolved(client_dir)
 	answers = _working_file(client, ANSWERS_FILE)
@@ -1071,9 +1139,10 @@ def validation_receipt_problem(client_dir: Path | str) -> str | None:
 			f"The questionnaire did not validate: {detail}. "
 			"Fix Questionnaire Answers.json and rebuild before drafting."
 		)
-	pdf = _working_file(client, OUTPUT_PDF)
-	if not pdf.is_file():
-		return f"No {OUTPUT_PDF} in {client}; rebuild the questionnaire before drafting"
+	current = client_lifecycle.current_questionnaire(client)
+	pdf = current.path
+	if pdf is None:
+		return current.problem or f"No questionnaire in {client}"
 	if receipt.get("answers_sha256") != _file_hash(answers):
 		return (
 			"Questionnaire Answers.json changed since the questionnaire was last "
@@ -1081,7 +1150,7 @@ def validation_receipt_problem(client_dir: Path | str) -> str | None:
 		)
 	if receipt.get("questionnaire_sha256") != _file_hash(pdf):
 		return (
-			f"{OUTPUT_PDF} changed since it was last validated; rebuild it before drafting"
+			f"{pdf.name} changed since it was last validated; rebuild it before drafting"
 		)
 	return None
 
@@ -1234,7 +1303,7 @@ def _failed(
 			existing = read_answers(answers)
 		except QuestionnaireError:
 			existing = None
-	report_path = report or _working_file(client_dir, REPORT_FILE)
+	report_path = report or report_target(client_dir, existing)
 	try:
 		write_report_fallback(
 			report_path,
@@ -1455,7 +1524,7 @@ def convert(
 	client = _resolved(client_dir)
 	templates = _resolved(templates_dir)
 	answers_path = _working_file(client, ANSWERS_FILE)
-	report_path = _working_file(client, REPORT_FILE)
+	report_path = report_target(client)
 	try:
 		project, _, form = _questionnaire_project(templates)
 	except QuestionnaireError as error:
@@ -1488,7 +1557,7 @@ def convert(
 	run_dir = _run_directory(client, Path(run_root).expanduser() if run_root else None)
 	active = converter or Converter(project)
 	try:
-		inspection = active.inspect(client)
+		inspection = _source_inspection(active.inspect(client), client)
 		source, kind = choose_questionnaire(inspection, client, form)
 	except QuestionnaireError as error:
 		return _failed(client, str(error), run_dir=run_dir)
@@ -1517,10 +1586,12 @@ def convert(
 			kind=kind,
 			run_dir=run_dir,
 		)
+	questionnaire_path = questionnaire_target(client, answers)
+	report_path = report_target(client, answers)
 	return _finish(
 		active,
 		answers_path,
-		_working_file(client, OUTPUT_PDF),
+		questionnaire_path,
 		report_path,
 		client,
 		str(source),
@@ -1597,7 +1668,7 @@ def rebuild(
 	client = _resolved(client_dir)
 	templates = _resolved(templates_dir)
 	answers_path = _working_file(client, ANSWERS_FILE)
-	report_path = _working_file(client, REPORT_FILE)
+	report_path = report_target(client)
 	try:
 		project, _, form = _questionnaire_project(templates)
 	except QuestionnaireError as error:
@@ -1620,10 +1691,12 @@ def rebuild(
 	questionnaire = answers.get("questionnaire")
 	if not isinstance(questionnaire, str) or not questionnaire.strip():
 		questionnaire = str(form)
+	questionnaire_path = questionnaire_target(client, answers)
+	report_path = report_target(client, answers)
 	return _finish(
 		active,
 		answers_path,
-		_working_file(client, OUTPUT_PDF),
+		questionnaire_path,
 		report_path,
 		client,
 		questionnaire,

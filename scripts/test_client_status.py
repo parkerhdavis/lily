@@ -564,7 +564,7 @@ class QuestionnaireTests(StatusTestCase):
 		state = self.questionnaire(client)
 		self.assertEqual("missing", state["state"])
 		self.assertFalse(state["present"])
-		self.assertIn("No Questionnaire.pdf", state["problem"])
+		self.assertIn("No questionnaire", state["problem"])
 
 	def test_a_pdf_without_answers_or_a_receipt_is_a_valid_legacy_questionnaire(self) -> None:
 		client = self.matter("Clients/Legacy")
@@ -687,7 +687,7 @@ class DocumentsTests(StatusTestCase):
 		client = self.matter_with_pdf("Flanagan, Timothy and Jessie")
 		drafts = client / client_lifecycle.DRAFTS_DIR
 		drafts.mkdir(parents=True, exist_ok=True)
-		(drafts / "HIPAA - Alice Example (review).docx").write_bytes(b"filed")
+		(drafts / "HIPAA - Alice Example (draft).docx").write_bytes(b"filed")
 		report = self.scan(importer=record_importer([WILL, HIPAA, BLOCKED]))
 		documents = self.only_matter(report)["documents"]
 		self.assertEqual(3, documents["required"])
@@ -910,15 +910,15 @@ class LifecycleTests(StatusTestCase):
 		(
 			client
 			/ client_lifecycle.PREPARATION_DIR
-			/ "Engagement Letter - Alice Example.docx"
+			/ "Engagement Letter - Alice Example (draft).docx"
 		).write_bytes(b"letter")
 		write_engagement(client)
 		drafts = client / client_lifecycle.DRAFTS_DIR
-		(drafts / "Will - Alice Example (review).docx").write_bytes(b"review")
+		(drafts / "Will - Alice Example (draft).docx").write_bytes(b"review")
 		finals = client / client_lifecycle.FINALS_DIR
-		(finals / "Will - Alice Example.pdf").write_bytes(b"%PDF")
+		(finals / "Will - Alice Example (ready).pdf").write_bytes(b"%PDF")
 		signed = client / client_lifecycle.SIGNED_DIR
-		(signed / "Will - Alice Example.pdf").write_bytes(b"%PDF")
+		(signed / "Will - Alice Example (signed).pdf").write_bytes(b"%PDF")
 		report = self.scan(importer=record_importer([WILL]))
 		matter = next(
 			item for item in report["matters"] if item["path"] == str(client)
@@ -966,6 +966,112 @@ def complete_matter(**overrides) -> dict:
 	return matter
 
 
+class NamingTests(StatusTestCase):
+	def naming_matter(self) -> Path:
+		client = self.matter("Clients/Flanagan, Jessie and Timothy")
+		(
+			client
+			/ client_lifecycle.PREPARATION_DIR
+			/ "Questionnaire - Jessie and Timothy Flanagan.pdf"
+		).write_bytes(b"%PDF")
+		(
+			client
+			/ client_lifecycle.PREPARATION_DIR
+			/ "Engagement Letter - Jessie and Timothy Flanagan (draft).docx"
+		).write_bytes(b"letter")
+		(
+			client
+			/ client_lifecycle.PREPARATION_DIR
+			/ "Engagement Letter - Jessie and Timothy Flanagan (ready).pdf"
+		).write_bytes(b"%PDF")
+		return client
+
+	def matter_report(self) -> dict:
+		return self.only_matter(self.scan())
+
+	def steps(self, matter: dict) -> dict:
+		return {step["id"]: step for step in matter["lifecycle"]}
+
+	def test_a_folder_in_the_convention_has_no_naming_issues(self) -> None:
+		client = self.naming_matter()
+		(
+			client
+			/ client_lifecycle.DRAFTS_DIR
+			/ "Last Will - Jessie Flanagan (draft).docx"
+		).write_bytes(b"draft")
+		(
+			client
+			/ client_lifecycle.FINALS_DIR
+			/ "Last Will - Jessie Flanagan (ready).pdf"
+		).write_bytes(b"%PDF")
+		(
+			client
+			/ client_lifecycle.SIGNED_DIR
+			/ "Last Will - Jessie Flanagan (signed).pdf"
+		).write_bytes(b"%PDF")
+
+		matter = self.matter_report()
+		self.assertEqual("ready", matter["naming"]["state"])
+		self.assertEqual([], matter["naming"]["structural"])
+		self.assertEqual([], matter["naming"]["advisory"])
+		self.assertEqual("ready", self.steps(matter)["source"]["state"])
+
+	def test_a_ready_pdf_in_drafts_is_structural_and_holds_source(self) -> None:
+		client = self.naming_matter()
+		(
+			client
+			/ client_lifecycle.DRAFTS_DIR
+			/ "Last Will - Jessie Flanagan (ready).pdf"
+		).write_bytes(b"%PDF")
+
+		matter = self.matter_report()
+		self.assertEqual("review", matter["naming"]["state"])
+		self.assertEqual("misplaced", matter["naming"]["structural"][0]["kind"])
+		self.assertEqual("review", self.steps(matter)["source"]["state"])
+		self.assertIn("Organize", self.steps(matter)["source"]["detail"])
+
+	def test_the_retired_review_marker_is_structural(self) -> None:
+		client = self.naming_matter()
+		(
+			client
+			/ client_lifecycle.DRAFTS_DIR
+			/ "Last Will - Jessie Flanagan (review).docx"
+		).write_bytes(b"draft")
+
+		matter = self.matter_report()
+		self.assertEqual("review", matter["naming"]["state"])
+		self.assertEqual("legacy-review", matter["naming"]["structural"][0]["kind"])
+
+	def test_a_fixed_questionnaire_name_is_advisory_not_blocking(self) -> None:
+		client = self.matter("Clients/Flanagan, Jessie and Timothy")
+		(
+			client / client_lifecycle.PREPARATION_DIR / "Questionnaire.pdf"
+		).write_bytes(b"%PDF")
+
+		matter = self.matter_report()
+		self.assertEqual("advisory", matter["naming"]["state"])
+		self.assertEqual("client-name", matter["naming"]["advisory"][0]["kind"])
+		self.assertEqual("ready", self.steps(matter)["source"]["state"])
+
+	def test_a_manual_document_without_the_client_name_is_advisory(self) -> None:
+		client = self.naming_matter()
+		(
+			client
+			/ client_lifecycle.DRAFTS_DIR
+			/ "Special Warranty Deed Arizona (draft).docx"
+		).write_bytes(b"deed")
+
+		matter = self.matter_report()
+		self.assertEqual("advisory", matter["naming"]["state"])
+		self.assertTrue(
+			any(
+				issue["kind"] == "client-name"
+				for issue in matter["naming"]["advisory"]
+			)
+		)
+		self.assertEqual("ready", self.steps(matter)["source"]["state"])
+
+
 class NextStepPrecedenceTests(unittest.TestCase):
 	def step(self, matter: dict) -> str:
 		step, message = client_status._next_step(matter)
@@ -1010,7 +1116,7 @@ class NextStepPrecedenceTests(unittest.TestCase):
 						"state": "missing",
 						"present": False,
 						"review_count": 0,
-						"problem": "No Questionnaire.pdf.",
+						"problem": "No questionnaire.",
 					}
 				)
 			),
@@ -1162,6 +1268,7 @@ class ReportShapeTests(StatusTestCase):
 				"signed_count",
 				"finals_count",
 				"drafts_present",
+				"naming",
 				"lifecycle",
 				"next_step",
 				"message",
@@ -1185,7 +1292,7 @@ class ReportShapeTests(StatusTestCase):
 		)
 		self.assertEqual(["state", "status", "message"], list(matter["sync"]))
 		self.assertEqual(
-			["state", "present", "review_count", "problem"],
+			["state", "present", "filename", "review_count", "problem"],
 			list(matter["questionnaire"]),
 		)
 		self.assertEqual(
@@ -1193,7 +1300,7 @@ class ReportShapeTests(StatusTestCase):
 			list(matter["engagement"]),
 		)
 		self.assertEqual(
-			["state", "filename"],
+			["state", "filename", "status"],
 			list(matter["engagement_letter"]),
 		)
 		self.assertEqual(

@@ -274,11 +274,40 @@ class QuestionnaireAgentTests(unittest.TestCase):
 		self.assertEqual(str(self.client), answers["source"])
 		self.assertEqual(str(source), answers["questionnaire"])
 		self.assertEqual("Bob Example", answers["values"]["people.01.name"])
-		self.assertTrue((questionnaire_path(self.client, "Questionnaire.pdf")).is_file())
-		self.assertTrue((questionnaire_path(self.client, "Conversion Report.md")).is_file())
+		self.assertTrue((questionnaire_path(self.client, "Questionnaire - Alice Example.pdf")).is_file())
+		self.assertTrue((questionnaire_path(self.client, "Conversion Report - Alice Example.md")).is_file())
 		kinds = [call[0] for call in fake.calls]
 		self.assertEqual(["inspect", "read", "map-legacy", "build", "validate", "report"], kinds)
 		self.assertIn("people.01.name: Confirm the roster row.", result["review"])
+
+	def test_conversion_never_reads_a_current_form_or_a_final_as_its_source(self) -> None:
+		preparation = self.client / client_lifecycle.PREPARATION_DIR
+		current = preparation / "Questionnaire - Alice Example.pdf"
+		current.write_bytes(b"%PDF-1.4 current form")
+		finals = self.client / client_lifecycle.FINALS_DIR
+		finals.mkdir()
+		final = finals / "Will - Alice Example (ready).pdf"
+		final.write_bytes(b"%PDF-1.4 final")
+		fake = FakeConverter(
+			inspection(
+				pdf_entry(current, "fillable"),
+				pdf_entry(final, "flat-text"),
+				recommended=str(current),
+				candidates=[str(current), str(final)],
+			)
+		)
+
+		result = convert(
+			self.client, self.templates, converter=fake, run_root=self.run_root
+		)
+
+		self.assertEqual("failed", result["status"])
+		self.assertIn("No questionnaire was found", result["message"])
+		self.assertEqual(
+			["inspect"], [call[0] for call in fake.calls]
+		)
+		self.assertTrue(current.is_file())
+		self.assertTrue(final.is_file())
 
 	def test_scanned_questionnaire_reads_page_images_and_records_redacted_calls(self) -> None:
 		source = self.source_pdf("Scanned EPQ.pdf")

@@ -1262,41 +1262,18 @@ const POUR_OVER_TEMPLATE: &str =
 const TRUST_TEMPLATE: &str = "04 - Trust Templates/Trust Agreement Template.docx";
 
 fn suggested_folder_name(preview: &QuestionnairePreview) -> String {
-    let client = |key: &str| preview.clients.iter().find(|client| client.key == key);
-    let named = |client: &PreviewClient| {
-        format!(
-            "{}, {}",
-            sanitize_folder_name(&client.last_name),
-            sanitize_folder_name(&client.first_name)
-        )
-    };
-    match (client("a"), client("b")) {
-        (Some(a), Some(b)) if !b.first_name.is_empty() && !b.last_name.is_empty() => {
-            format!("{} and {}", named(a), named(b))
-        }
-        (Some(a), _) => named(a),
-        (None, Some(b)) => named(b),
-        (None, None) => "New Client".to_string(),
-    }
-}
-
-fn sanitize_folder_name(value: &str) -> String {
-    let mut result: String = value
-        .chars()
-        .map(|character| match character {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '#' | '^' | '[' | ']' => '-',
-            control if control.is_control() => '-',
-            other => other,
-        })
-        .collect();
-    while result.ends_with(' ') || result.ends_with('.') {
-        result.pop();
-    }
-    if result.trim().is_empty() {
-        "New Client".to_string()
-    } else {
-        result
-    }
+	let people: Vec<(String, String)> = preview
+		.clients
+		.iter()
+		.filter(|client| !client.first_name.is_empty() || !client.last_name.is_empty())
+		.map(|client| (client.first_name.clone(), client.last_name.clone()))
+		.collect();
+	let name = crate::client_names::folder_name(&people);
+	if name.is_empty() {
+		"New Client".to_string()
+	} else {
+		name
+	}
 }
 
 /// Build the client record for a parsed questionnaire.
@@ -1732,15 +1709,14 @@ fn required_documents(
 	let b = preview.clients.iter().find(|client| client.key == "b");
 	if let Some(a) = a {
 		let name = if joint {
-			format!(
-				"{} {} and {} {}",
-				a.first_name,
-				a.last_name,
-				b.map(|b| b.first_name.as_str()).unwrap_or_default(),
-				b.map(|b| b.last_name.as_str()).unwrap_or_default()
-			)
+			let people: Vec<(String, String)> = [Some(a), b]
+				.into_iter()
+				.flatten()
+				.map(|client| (client.first_name.clone(), client.last_name.clone()))
+				.collect();
+			crate::client_names::joint_name(&people)
 		} else {
-			format!("{} {}", a.first_name, a.last_name)
+			crate::client_names::person_name(&a.first_name, &a.last_name)
 		};
 		documents.push(required_document_in(
 			ENGAGEMENT_LETTER,
@@ -1755,7 +1731,7 @@ fn required_documents(
 		let Some(client) = client else {
 			continue;
 		};
-		let name = format!("{} {}", client.first_name, client.last_name);
+		let name = crate::client_names::person_name(&client.first_name, &client.last_name);
 		let ready = true;
 		if preview.roles.contains_key(&format!("{key}.fpoa")) {
 			documents.push(required_document(
@@ -1811,13 +1787,18 @@ fn required_documents(
 		}
 	}
 	if trust {
-		let name = match (a, b, joint) {
-			(Some(a), Some(b), true) => format!(
-				"{} {} and {} {}",
-				a.first_name, a.last_name, b.first_name, b.last_name
-			),
-			(Some(a), _, _) => format!("{} {}", a.first_name, a.last_name),
-			_ => String::new(),
+		let name = if joint {
+			let people: Vec<(String, String)> = [a, b]
+				.into_iter()
+				.flatten()
+				.map(|client| (client.first_name.clone(), client.last_name.clone()))
+				.collect();
+			crate::client_names::joint_name(&people)
+		} else {
+			match a {
+				Some(a) => crate::client_names::person_name(&a.first_name, &a.last_name),
+				None => String::new(),
+			}
 		};
 		documents.push(required_document(
 			TRUST_TEMPLATE,

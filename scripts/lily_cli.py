@@ -478,11 +478,13 @@ def command_docx_final(args) -> None:
 
 
 def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
-	"""Derive the client record from the preparation step's Questionnaire.pdf."""
-	questionnaire = client_lifecycle.questionnaire_file(client_dir, "Questionnaire.pdf")
-	if not questionnaire.is_file():
+	"""Derive the client record from the preparation step's current questionnaire."""
+	current = client_lifecycle.current_questionnaire(client_dir)
+	questionnaire = current.path
+	if questionnaire is None:
 		fail(
-			f"No Questionnaire.pdf in {questionnaire.parent}; "
+			current.problem
+			or f"No current questionnaire in {client_dir / client_lifecycle.PREPARATION_DIR}; "
 			"the drafting run imports the completed questionnaire"
 		)
 	binary = resolve_render_binary()

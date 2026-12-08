@@ -14,11 +14,15 @@ use tauri::command;
 use zip::ZipArchive;
 
 use crate::client_folders::{
-    is_root_file, is_stage_name, DRAFTS_DIR, ENGAGEMENT_DIR, FINALS_DIR,
-    LEGACY_CANONICAL_DRAFTS_DIR, LEGACY_DRAFTS_DIR, LEGACY_ENGAGEMENT_DIR, LEGACY_EXECUTED_DIR,
-    LEGACY_INFORMATION_DIR, LEGACY_QUESTIONNAIRE_DIR, LEGACY_SETUP_DIR, LEGACY_SIGNED_DIR,
-    LEGACY_SIGNINGS_DIR, LEGACY_SOURCE_DIR, PREPARATION_DIR, QUESTIONNAIRE_FILES, REVIEW_SUFFIX,
-    SIGNED_DIR, SOURCE_DIR, STAGE_DIRS,
+    is_preparation_file, is_report_name, is_questionnaire_name, is_root_file, is_stage_name,
+    DRAFTS_DIR, ENGAGEMENT_DIR, FINALS_DIR, LEGACY_CANONICAL_DRAFTS_DIR,
+    LEGACY_DRAFTS_DIR, LEGACY_ENGAGEMENT_DIR, LEGACY_EXECUTED_DIR, LEGACY_INFORMATION_DIR,
+    LEGACY_QUESTIONNAIRE_DIR, LEGACY_SETUP_DIR, LEGACY_SIGNED_DIR, LEGACY_SIGNINGS_DIR,
+    LEGACY_SOURCE_DIR, PREPARATION_DIR, SIGNED_DIR, SOURCE_DIR, STAGE_DIRS,
+};
+use crate::client_names::{
+    display_name_from_folder, is_engagement_letter, stage_for_status, status_suffix,
+    with_status_suffix, DRAFT_SUFFIX, LEGACY_REVIEW_SUFFIX, READY_SUFFIX, SIGNED_SUFFIX,
 };
 use crate::sync::SyncPolicy;
 
@@ -174,14 +178,226 @@ pub(crate) fn has_revisions(path: &Path) -> Result<bool, String> {
     Ok(document.contains("<w:ins ") || document.contains("<w:del "))
 }
 
-/// The file name a draft should have, given whether it carries revisions.
-fn review_name(filename: &str, has_revisions: bool) -> String {
-    let stem = filename.strip_suffix(".docx").unwrap_or(filename);
-    let base = stem.strip_suffix(REVIEW_SUFFIX).unwrap_or(stem);
-    if has_revisions {
-        format!("{base}{REVIEW_SUFFIX}.docx")
+/// The document stem and extension of a file name, without its status marker.
+fn document_parts(name: &str) -> Option<(&str, &str)> {
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|value| value.to_str())?;
+    let extension = path.extension().and_then(|value| value.to_str())?;
+    Some((stem, extension))
+}
+
+/// Whether a stage accepts a document with this extension.
+fn stage_accepts(stage: &str, extension: &str) -> bool {
+    let extension = extension.to_lowercase();
+    match stage {
+        DRAFTS_DIR => matches!(extension.as_str(), "docx" | "doc"),
+        FINALS_DIR | SIGNED_DIR => extension == "pdf",
+        PREPARATION_DIR | ENGAGEMENT_DIR => matches!(extension.as_str(), "docx" | "pdf"),
+        _ => false,
+    }
+}
+
+/// The status a document should carry in the stage it already sits in.
+fn status_for_stage(stage: &str, name: &str, extension: &str) -> Option<&'static str> {
+    let engagement = is_engagement_letter(name);
+    let extension = extension.to_lowercase();
+    match stage {
+        PREPARATION_DIR if engagement => match extension.as_str() {
+            "docx" => Some(DRAFT_SUFFIX),
+            "pdf" => Some(READY_SUFFIX),
+            _ => None,
+        },
+        ENGAGEMENT_DIR if engagement && extension == "pdf" => Some(SIGNED_SUFFIX),
+        DRAFTS_DIR if matches!(extension.as_str(), "docx" | "doc") => Some(DRAFT_SUFFIX),
+        FINALS_DIR if extension == "pdf" => Some(READY_SUFFIX),
+        SIGNED_DIR if extension == "pdf" => Some(SIGNED_SUFFIX),
+        _ => None,
+    }
+}
+
+/// One document's correct stage and name, if Organize should change it.
+fn planned_document(stage: &str, name: &str) -> Option<(String, String, String)> {
+    if stage == SOURCE_DIR {
+        return None;
+    }
+    let (stem, extension) = document_parts(name)?;
+    let current = status_suffix(stem).map(|suffix| {
+        if suffix == LEGACY_REVIEW_SUFFIX {
+            DRAFT_SUFFIX
+        } else {
+            suffix
+        }
+    });
+    let engagement = is_engagement_letter(name);
+    if stage == ENGAGEMENT_DIR && !engagement {
+        return None;
+    }
+    let (target_stage, target_status) = match current {
+        Some(status) => {
+            let target_stage = stage_for_status(status, engagement);
+            if target_stage.is_empty() || !stage_accepts(target_stage, extension) {
+                return None;
+            }
+            (target_stage, status)
+        }
+        None => {
+            let status = status_for_stage(stage, name, extension)?;
+            (stage, status)
+        }
+    };
+    let target_name = format!(
+        "{}.{}",
+        with_status_suffix(stem, target_status),
+        extension
+    );
+    if target_stage == stage && target_name == name {
+        return None;
+    }
+    let reason = if target_stage != stage {
+        match (target_status, engagement) {
+            (DRAFT_SUFFIX, true) | (READY_SUFFIX, true) => {
+                "the engagement letter is prepared in the preparation stage".to_string()
+            }
+            (SIGNED_SUFFIX, true) => {
+                "the signed engagement letter is filed in the engagement stage".to_string()
+            }
+            (DRAFT_SUFFIX, false) => "a working draft belongs in the drafts stage".to_string(),
+            (READY_SUFFIX, false) => {
+                "a signature-ready document belongs in the finals stage".to_string()
+            }
+            (SIGNED_SUFFIX, false) => "a signed document belongs in the signed stage".to_string(),
+            _ => "the document belongs in another lifecycle stage".to_string(),
+        }
+    } else if current == Some(LEGACY_REVIEW_SUFFIX) {
+        "the retired review marker is now a draft marker".to_string()
+    } else if current.is_none() {
+        format!("the stage names its documents with {target_status}")
     } else {
-        format!("{base}.docx")
+        format!("the {target_status} marker matches the document's stage")
+    };
+    Some((
+        target_stage.to_string(),
+        target_name,
+        reason,
+    ))
+}
+
+/// Propose the status suffix and stage each document should have.
+fn plan_document_names(folder: &Path, operations: &mut Vec<TidyOperation>) -> Result<(), String> {
+    for stage in [PREPARATION_DIR, ENGAGEMENT_DIR, DRAFTS_DIR, FINALS_DIR, SIGNED_DIR] {
+        let directory = folder.join(stage);
+        if directory.is_symlink() || !directory.is_dir() {
+            continue;
+        }
+        for entry in sorted_entries(&directory)? {
+            if !entry.path().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_hidden(&name) || is_questionnaire_name(&name) || is_report_name(&name) {
+                continue;
+            }
+            let Some((target_stage, target_name, reason)) = planned_document(stage, &name) else {
+                continue;
+            };
+            if target_stage == stage {
+                operations.push(operation(
+                    "rename",
+                    &entry.path(),
+                    &directory.join(&target_name),
+                    &reason,
+                ));
+            } else {
+                operations.push(operation(
+                    "move",
+                    &entry.path(),
+                    &folder.join(&target_stage).join(&target_name),
+                    &reason,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Move a current questionnaire or report that sits outside Preparation back
+/// into it. Their own names stay as they are; `plan_questionnaire_names`
+/// normalizes the qualifier once they are in place.
+fn plan_current_files(folder: &Path, preparation: &Path, operations: &mut Vec<TidyOperation>) {
+    for stage in [ENGAGEMENT_DIR, DRAFTS_DIR, FINALS_DIR, SIGNED_DIR] {
+        let directory = folder.join(stage);
+        if directory.is_symlink() || !directory.is_dir() {
+            continue;
+        }
+        let Ok(entries) = sorted_entries(&directory) else {
+            continue;
+        };
+        for entry in entries {
+            if !entry.path().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_hidden(&name) || (!is_questionnaire_name(&name) && !is_report_name(&name)) {
+                continue;
+            }
+            operations.push(operation(
+                "move",
+                &entry.path(),
+                &preparation.join(&name),
+                "the preparation step owns the current form and its report",
+            ));
+        }
+    }
+}
+
+/// Give the current questionnaire and report the client's name.
+fn plan_questionnaire_names(
+    folder: &Path,
+    preparation: &Path,
+    operations: &mut Vec<TidyOperation>,
+) {
+    if preparation.is_symlink() || !preparation.is_dir() {
+        return;
+    }
+    let Some(display) = folder
+        .file_name()
+        .and_then(|value| value.to_str())
+        .and_then(display_name_from_folder)
+    else {
+        return;
+    };
+    let targets = [
+        (
+            format!("Questionnaire - {display}.pdf"),
+            is_questionnaire_name as fn(&str) -> bool,
+            "the current questionnaire carries the client's name",
+        ),
+        (
+            format!("Conversion Report - {display}.md"),
+            is_report_name as fn(&str) -> bool,
+            "the conversion report carries the client's name",
+        ),
+    ];
+    for (target, matches, reason) in targets {
+        let Ok(entries) = sorted_entries(preparation) else {
+            continue;
+        };
+        let candidates: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                entry.path().is_file() && !is_hidden(&name) && matches(&name)
+            })
+            .collect();
+        if candidates.len() != 1 {
+            continue;
+        }
+        let source = candidates[0].path();
+        let name = candidates[0].file_name().to_string_lossy().to_string();
+        if name == target || preparation.join(&target).exists() {
+            continue;
+        }
+        operations.push(operation("rename", &source, &preparation.join(&target), reason));
     }
 }
 
@@ -319,49 +535,24 @@ fn plan_questionnaire_files(
     preparation: &Path,
     operations: &mut Vec<TidyOperation>,
 ) {
-    for name in QUESTIONNAIRE_FILES {
-        let from = folder.join(name);
-        if !from.is_file() {
+    let Ok(entries) = sorted_entries(folder) else {
+        return;
+    };
+    for entry in entries {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_hidden(&name) || !is_preparation_file(&name) {
             continue;
         }
         operations.push(operation(
             "move",
-            &from,
-            &preparation.join(name),
+            &entry.path(),
+            &preparation.join(&name),
             "the preparation step owns the current form and its answers",
         ));
     }
-}
-
-fn plan_draft_names(drafts: &Path, operations: &mut Vec<TidyOperation>) -> Result<(), String> {
-    if !drafts.is_dir() {
-        return Ok(());
-    }
-    for entry in sorted_entries(drafts)? {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.to_lowercase().ends_with(".docx") || is_hidden(&name) {
-            continue;
-        }
-        let revisions = has_revisions(&path)?;
-        let wanted = review_name(&name, revisions);
-        if wanted != name {
-            operations.push(operation(
-                "rename",
-                &path,
-                &drafts.join(&wanted),
-                if revisions {
-                    "a draft with tracked changes is a review copy"
-                } else {
-                    "a draft without tracked changes is not a review copy"
-                },
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Propose the moves and renames that put this folder in shape.
@@ -373,7 +564,6 @@ pub fn plan_folder_tidy(working_dir: String) -> Result<Vec<TidyOperation>, Strin
     }
     let source = folder.join(SOURCE_DIR);
     let preparation = folder.join(PREPARATION_DIR);
-    let drafts = folder.join(DRAFTS_DIR);
     let mut operations = Vec::new();
     let migrated = plan_stage_migrations(&folder, &mut operations)?;
     for stage in STAGE_DIRS {
@@ -398,7 +588,9 @@ pub fn plan_folder_tidy(working_dir: String) -> Result<Vec<TidyOperation>, Strin
     plan_questionnaire_files(&folder, &preparation, &mut operations);
     plan_root(&folder, &source, &mut operations)?;
     plan_categories(&source, &mut operations)?;
-    plan_draft_names(&drafts, &mut operations)?;
+    plan_current_files(&folder, &preparation, &mut operations);
+    plan_questionnaire_names(&folder, &preparation, &mut operations);
+    plan_document_names(&folder, &mut operations)?;
     Ok(operations)
 }
 
@@ -512,6 +704,7 @@ fn apply_folder_tidy_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_folders::QUESTIONNAIRE_FILES;
     use std::io::Write;
     use uuid::Uuid;
 
@@ -662,6 +855,16 @@ mod tests {
         for stage in STAGE_DIRS {
             assert!(folder.join(stage).is_dir(), "{} was not created", stage);
         }
+
+        // The migration and the document naming are separate passes: the
+        // second plan sees the files in their new stage folder.
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let results = apply_folder_tidy(display(&folder), operations).unwrap();
+        assert!(results.iter().all(|result| result.ok), "{:?}", results);
+        assert!(folder
+            .join(DRAFTS_DIR)
+            .join("Will - Client (draft).docx")
+            .is_file());
         let _ = fs::remove_dir_all(&folder);
     }
 
@@ -727,8 +930,13 @@ mod tests {
         );
 
         assert!(folder.join(DRAFTS_DIR).join("Old.docx").is_file());
-        assert!(folder.join(DRAFTS_DIR).join("New.docx").is_file());
+        assert!(folder.join(DRAFTS_DIR).join("New (draft).docx").is_file());
         assert!(!folder.join(LEGACY_DRAFTS_DIR).exists());
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let results = apply_folder_tidy(display(&folder), operations).unwrap();
+        assert!(results.iter().all(|result| result.ok), "{:?}", results);
+        assert!(folder.join(DRAFTS_DIR).join("Old (draft).docx").is_file());
         let _ = fs::remove_dir_all(&folder);
     }
 
@@ -837,21 +1045,253 @@ mod tests {
         assert!(!folder.join(SOURCE_DIR).join("Prior Docs").exists());
         assert!(folder
             .join(DRAFTS_DIR)
-            .join("Will - Client (review).docx")
+            .join("Will - Client (draft).docx")
             .is_file());
-        assert!(folder.join(DRAFTS_DIR).join("GPOA - Client.docx").is_file());
+        assert!(folder
+            .join(DRAFTS_DIR)
+            .join("GPOA - Client (draft).docx")
+            .is_file());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    fn operation_for<'a>(
+        operations: &'a [TidyOperation],
+        from_suffix: &str,
+    ) -> Option<&'a TidyOperation> {
+        operations
+            .iter()
+            .find(|operation| operation.from.ends_with(from_suffix))
+    }
+
+    #[test]
+    fn drafts_carry_the_draft_marker_whatever_their_revisions() {
+        let folder = temp_folder("draft-names");
+        fs::create_dir_all(folder.join(DRAFTS_DIR)).unwrap();
+        write_docx(&folder.join(DRAFTS_DIR).join("Will - Client.docx"), true);
+        write_docx(
+            &folder.join(DRAFTS_DIR).join("GPOA - Client (review).docx"),
+            false,
+        );
+        fs::write(
+            folder.join(DRAFTS_DIR).join("Special Deed (draft).docx"),
+            b"legacy",
+        )
+        .unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        assert_eq!(
+            "Will - Client (draft).docx",
+            operation_for(&operations, "Will - Client.docx")
+                .unwrap()
+                .to
+                .rsplit('/')
+                .next()
+                .unwrap()
+        );
+        assert_eq!(
+            "GPOA - Client (draft).docx",
+            operation_for(&operations, "GPOA - Client (review).docx")
+                .unwrap()
+                .to
+                .rsplit('/')
+                .next()
+                .unwrap()
+        );
+        assert!(
+            operation_for(&operations, "Special Deed (draft).docx").is_none(),
+            "an already-correct draft name was rewritten"
+        );
         let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]
-    fn review_names_follow_the_tracked_changes() {
-        assert_eq!("Will (review).docx", review_name("Will.docx", true));
-        assert_eq!("Will.docx", review_name("Will.docx", false));
-        assert_eq!(
-            "Will (review).docx",
-            review_name("Will (review).docx", true)
+    fn a_ready_pdf_in_drafts_moves_to_finals() {
+        let folder = temp_folder("ready-in-drafts");
+        for stage in STAGE_DIRS {
+            fs::create_dir_all(folder.join(stage)).unwrap();
+        }
+        fs::write(
+            folder.join(DRAFTS_DIR).join("Will - Client (ready).pdf"),
+            b"%PDF",
+        )
+        .unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let moved = operation_for(&operations, "Will - Client (ready).pdf").unwrap();
+        assert_eq!("move", moved.kind);
+        assert!(moved
+            .to
+            .ends_with(&format!("{FINALS_DIR}/Will - Client (ready).pdf")));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_signed_pdf_in_finals_moves_to_signed() {
+        let folder = temp_folder("signed-in-finals");
+        for stage in STAGE_DIRS {
+            fs::create_dir_all(folder.join(stage)).unwrap();
+        }
+        fs::write(
+            folder.join(FINALS_DIR).join("Will - Client (signed).pdf"),
+            b"%PDF",
+        )
+        .unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let moved = operation_for(&operations, "Will - Client (signed).pdf").unwrap();
+        assert_eq!("move", moved.kind);
+        assert!(moved
+            .to
+            .ends_with(&format!("{SIGNED_DIR}/Will - Client (signed).pdf")));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_draft_in_finals_moves_back_to_drafts() {
+        let folder = temp_folder("draft-in-finals");
+        for stage in STAGE_DIRS {
+            fs::create_dir_all(folder.join(stage)).unwrap();
+        }
+        write_docx(
+            &folder.join(FINALS_DIR).join("Will - Client (draft).docx"),
+            true,
         );
-        assert_eq!("Will.docx", review_name("Will (review).docx", false));
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let moved = operation_for(&operations, "Will - Client (draft).docx").unwrap();
+        assert_eq!("move", moved.kind);
+        assert!(moved
+            .to
+            .ends_with(&format!("{DRAFTS_DIR}/Will - Client (draft).docx")));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_engagement_letter_keeps_draft_and_ready_in_preparation() {
+        let folder = temp_folder("letter-stage");
+        for stage in STAGE_DIRS {
+            fs::create_dir_all(folder.join(stage)).unwrap();
+        }
+        write_docx(
+            &folder
+                .join(PREPARATION_DIR)
+                .join("Engagement Letter - Client (draft).docx"),
+            false,
+        );
+        fs::write(
+            folder
+                .join(PREPARATION_DIR)
+                .join("Engagement Letter - Client (ready).pdf"),
+            b"%PDF",
+        )
+        .unwrap();
+        fs::write(
+            folder
+                .join(PREPARATION_DIR)
+                .join("Engagement Letter - Client (signed).pdf"),
+            b"%PDF",
+        )
+        .unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        assert!(operation_for(&operations, "Engagement Letter - Client (draft).docx").is_none());
+        assert!(operation_for(&operations, "Engagement Letter - Client (ready).pdf").is_none());
+        let signed = operation_for(&operations, "Engagement Letter - Client (signed).pdf").unwrap();
+        assert_eq!("move", signed.kind);
+        assert!(signed.to.ends_with(&format!(
+            "{ENGAGEMENT_DIR}/Engagement Letter - Client (signed).pdf"
+        )));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_engagement_letter_without_a_marker_is_named_signed_in_the_engagement_stage() {
+        let folder = temp_folder("letter-signed");
+        fs::create_dir_all(folder.join(ENGAGEMENT_DIR)).unwrap();
+        fs::write(
+            folder
+                .join(ENGAGEMENT_DIR)
+                .join("Engagement Letter - Client.pdf"),
+            b"%PDF",
+        )
+        .unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let renamed = operation_for(&operations, "Engagement Letter - Client.pdf").unwrap();
+        assert_eq!("rename", renamed.kind);
+        assert!(renamed
+            .to
+            .ends_with("Engagement Letter - Client (signed).pdf"));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_questionnaire_and_report_take_the_client_name() {
+        let root = temp_folder("named-files");
+        let folder = root.join("Flanagan, Jessie and Timothy");
+        let preparation = folder.join(PREPARATION_DIR);
+        fs::create_dir_all(&preparation).unwrap();
+        fs::write(preparation.join("Questionnaire - Flanagan.pdf"), b"%PDF").unwrap();
+        fs::write(preparation.join("Conversion Report - Flanagan.md"), b"report").unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let questionnaire =
+            operation_for(&operations, "Questionnaire - Flanagan.pdf").unwrap();
+        assert_eq!("rename", questionnaire.kind);
+        assert!(questionnaire
+            .to
+            .ends_with("Questionnaire - Jessie and Timothy Flanagan.pdf"));
+        let report = operation_for(&operations, "Conversion Report - Flanagan.md").unwrap();
+        assert_eq!("rename", report.kind);
+        assert!(report
+            .to
+            .ends_with("Conversion Report - Jessie and Timothy Flanagan.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fixed_questionnaire_is_renamed_to_the_client_name() {
+        let root = temp_folder("fixed-name");
+        let folder = root.join("McFail, Leah");
+        let preparation = folder.join(PREPARATION_DIR);
+        fs::create_dir_all(&preparation).unwrap();
+        fs::write(preparation.join("Questionnaire.pdf"), b"%PDF").unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        let questionnaire = operation_for(&operations, "Questionnaire.pdf").unwrap();
+        assert_eq!("rename", questionnaire.kind);
+        assert!(questionnaire
+            .to
+            .ends_with("Questionnaire - Leah McFail.pdf"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_manual_documents_stem_is_never_rewritten() {
+        let folder = temp_folder("manual-stem");
+        fs::create_dir_all(folder.join(DRAFTS_DIR)).unwrap();
+        fs::write(
+            folder
+                .join(DRAFTS_DIR)
+                .join("Operating Agreement Flanagan (draft).doc"),
+            b"legacy",
+        )
+        .unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        assert!(operation_for(&operations, "Operating Agreement Flanagan (draft).doc").is_none());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_pdf_in_drafts_without_a_status_is_left_for_review() {
+        let folder = temp_folder("pdf-in-drafts");
+        fs::create_dir_all(folder.join(DRAFTS_DIR)).unwrap();
+        fs::write(folder.join(DRAFTS_DIR).join("Reference.pdf"), b"%PDF").unwrap();
+
+        let operations = plan_folder_tidy(display(&folder)).unwrap();
+        assert!(operation_for(&operations, "Reference.pdf").is_none());
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]

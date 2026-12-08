@@ -75,5 +75,109 @@ class LifecycleTests(unittest.TestCase):
 		self.assertFalse(client_lifecycle.is_stage_name("Client.lily"))
 
 
+class CurrentFileTests(unittest.TestCase):
+	def test_the_fixed_questionnaire_is_current(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			client = Path(temporary) / "Client"
+			preparation = client / client_lifecycle.PREPARATION_DIR
+			preparation.mkdir(parents=True)
+			(preparation / "Questionnaire.pdf").write_bytes(b"%PDF")
+			current = client_lifecycle.current_questionnaire(client)
+			self.assertIsNone(current.problem)
+			self.assertEqual(
+				preparation / "Questionnaire.pdf", current.path
+			)
+
+	def test_a_client_qualified_questionnaire_is_current(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			client = Path(temporary) / "Flanagan, Jessie and Timothy"
+			preparation = client / client_lifecycle.PREPARATION_DIR
+			preparation.mkdir(parents=True)
+			(
+				preparation / "Questionnaire - Jessie and Timothy Flanagan.pdf"
+			).write_bytes(b"%PDF")
+			current = client_lifecycle.current_questionnaire(client)
+			self.assertIsNone(current.problem)
+			self.assertEqual(
+				"Questionnaire - Jessie and Timothy Flanagan.pdf",
+				current.path.name,
+			)
+
+	def test_two_questionnaires_are_a_conflict(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			client = Path(temporary) / "Client"
+			preparation = client / client_lifecycle.PREPARATION_DIR
+			preparation.mkdir(parents=True)
+			(preparation / "Questionnaire.pdf").write_bytes(b"%PDF")
+			(preparation / "Questionnaire - Flanagan.pdf").write_bytes(b"%PDF")
+			current = client_lifecycle.current_questionnaire(client)
+			self.assertIsNone(current.path)
+			self.assertIn("More than one", current.problem)
+
+	def test_the_report_is_found_the_same_way(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			client = Path(temporary) / "Flanagan, Jessie and Timothy"
+			preparation = client / client_lifecycle.PREPARATION_DIR
+			preparation.mkdir(parents=True)
+			(
+				preparation / "Conversion Report - Jessie and Timothy Flanagan.md"
+			).write_text("# report")
+			current = client_lifecycle.current_report(client)
+			self.assertIsNone(current.problem)
+			self.assertEqual(
+				"Conversion Report - Jessie and Timothy Flanagan.md",
+				current.path.name,
+			)
+
+	def test_a_status_and_stage_are_mapped_for_each_document(self) -> None:
+		self.assertEqual(
+			(client_lifecycle.DRAFTS_DIR, " (draft)"),
+			client_lifecycle.target_stage_and_status(
+				client_lifecycle.DRAFTS_DIR, "Will - Client (review).docx"
+			),
+		)
+		self.assertEqual(
+			(client_lifecycle.FINALS_DIR, " (ready)"),
+			client_lifecycle.target_stage_and_status(
+				client_lifecycle.DRAFTS_DIR, "Will - Client (ready).pdf"
+			),
+		)
+		self.assertEqual(
+			(client_lifecycle.PREPARATION_DIR, " (ready)"),
+			client_lifecycle.target_stage_and_status(
+				client_lifecycle.PREPARATION_DIR,
+				"Engagement Letter - Client (ready).pdf",
+			),
+		)
+		self.assertEqual(
+			(client_lifecycle.ENGAGEMENT_DIR, " (signed)"),
+			client_lifecycle.target_stage_and_status(
+				client_lifecycle.ENGAGEMENT_DIR,
+				"Engagement Letter - Client.pdf",
+			),
+		)
+		self.assertIsNone(
+			client_lifecycle.target_stage_and_status(
+				client_lifecycle.ENGAGEMENT_DIR, "Payment receipt.pdf"
+			)
+		)
+
+	def test_the_preparation_working_set_is_one_name_check(self) -> None:
+		self.assertTrue(
+			client_lifecycle.is_preparation_file(
+				"Questionnaire - Jessie and Timothy Flanagan.pdf"
+			)
+		)
+		self.assertTrue(
+			client_lifecycle.is_preparation_file(
+				"Conversion Report - Flanagan.md"
+			)
+		)
+		self.assertTrue(
+			client_lifecycle.is_preparation_file("Questionnaire Answers.json")
+		)
+		self.assertFalse(client_lifecycle.is_preparation_file("Flanagan Deed.pdf"))
+
+
 if __name__ == "__main__":
 	unittest.main()

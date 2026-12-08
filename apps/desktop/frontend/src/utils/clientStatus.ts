@@ -30,6 +30,7 @@ export interface ClientQuestionnaireStatus {
 	/** `missing`, `unreadable`, `unvalidated`, `review`, or `ready`. */
 	state: string;
 	present?: boolean | null;
+	filename?: string | null;
 	review_count?: number | null;
 	problem?: string | null;
 }
@@ -46,6 +47,20 @@ export interface ClientEngagementLetterStatus {
 	/** `missing` or `present`. */
 	state: string;
 	filename?: string | null;
+	status?: string | null;
+}
+
+export interface NamingIssue {
+	kind: string;
+	path: string;
+	message: string;
+}
+
+export interface ClientNamingReport {
+	/** `ready`, `advisory`, or `review`. */
+	state: string;
+	structural?: NamingIssue[] | null;
+	advisory?: NamingIssue[] | null;
 }
 
 export interface ClientDocumentCounts {
@@ -70,6 +85,7 @@ export interface ClientStatusEntry {
 	signed_count?: number | null;
 	finals_count?: number | null;
 	drafts_present?: number | null;
+	naming?: ClientNamingReport | null;
 	lifecycle?: LifecycleStep[] | null;
 	/**
 	 * `wait_for_sync`, `signed`, `organize`, `preparation`,

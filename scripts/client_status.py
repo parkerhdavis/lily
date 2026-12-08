@@ -36,6 +36,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import client_lifecycle
+import client_names
 import dropbox_sync
 import engagement_agent
 import questionnaire_agent
@@ -235,7 +236,10 @@ class _Scan:
 		kinds = _entries(folder)
 		if any(kind == "directory" and name in STAGE_NAMES for name, kind in kinds.items()):
 			return True
-		if any(kind == "file" and name in ROOT_FILES for name, kind in kinds.items()):
+		if any(
+			kind == "file" and client_lifecycle.is_preparation_file(name)
+			for name, kind in kinds.items()
+		):
 			return True
 		if any(name.lower().endswith(".lily") for name in kinds):
 			return True
@@ -264,6 +268,7 @@ def inspect_matter(folder: Path, run_root: Path | str | None = None) -> dict:
 		"signed_count": _signed_count(folder),
 		"finals_count": _finals_count(folder),
 		"drafts_present": _drafts_present(folder),
+		"naming": _naming(folder),
 		"lifecycle": [],
 		"next_step": "",
 		"message": "",
@@ -284,7 +289,10 @@ def _organization(kinds: dict[str, str]) -> str:
 	for legacy, canonical in LEGACY_STAGES:
 		if legacy in directories and canonical in directories:
 			return "conflict"
-	root_questionnaire = any(name in kinds for name in ROOT_FILES)
+	root_questionnaire = any(
+		kind == "file" and client_lifecycle.is_preparation_file(name)
+		for name, kind in kinds.items()
+	)
 	if PREPARATION_DIRECTORY in directories and root_questionnaire:
 		return "conflict"
 	if root_questionnaire:
@@ -298,26 +306,39 @@ def _questionnaire(client: Path) -> dict:
 	"""The intake state, read without writing a receipt or an answer."""
 	folder = client / PREPARATION_DIRECTORY
 	answers = folder / questionnaire_agent.ANSWERS_FILE
-	present = (folder / questionnaire_agent.OUTPUT_PDF).is_file()
-	if not present:
+	current = client_lifecycle.current_questionnaire(client)
+	pdf = current.path
+	if pdf is None:
+		ambiguous = len(current.candidates) > 1
 		return {
-			"state": "missing",
-			"present": False,
+			"state": "unvalidated" if ambiguous else "missing",
+			"present": ambiguous,
+			"filename": None,
 			"review_count": 0,
-			"problem": f"No {questionnaire_agent.OUTPUT_PDF} in {PREPARATION_DIRECTORY}.",
+			"problem": _shorten(
+				current.problem
+				or f"No questionnaire in {PREPARATION_DIRECTORY}."
+			),
 		}
 	problem = questionnaire_agent.validation_receipt_problem(client)
 	if problem:
 		return {
 			"state": "unvalidated",
 			"present": True,
+			"filename": pdf.name,
 			"review_count": 0,
 			"problem": _shorten(problem),
 		}
 	if not answers.is_file():
 		# A PDF with neither answers nor a receipt is a legacy questionnaire:
 		# the engagement alone releases drafting, exactly as advance treats it.
-		return {"state": "ready", "present": True, "review_count": 0, "problem": None}
+		return {
+			"state": "ready",
+			"present": True,
+			"filename": pdf.name,
+			"review_count": 0,
+			"problem": None,
+		}
 	try:
 		lines = questionnaire_agent.pending_review_lines(
 			questionnaire_agent.read_answers(answers)
@@ -326,6 +347,7 @@ def _questionnaire(client: Path) -> dict:
 		return {
 			"state": "unvalidated",
 			"present": True,
+			"filename": pdf.name,
 			"review_count": 0,
 			"problem": _shorten(str(error)),
 		}
@@ -333,10 +355,17 @@ def _questionnaire(client: Path) -> dict:
 		return {
 			"state": "review",
 			"present": True,
+			"filename": pdf.name,
 			"review_count": len(lines),
 			"problem": _shorten("; ".join(lines)),
 		}
-	return {"state": "ready", "present": True, "review_count": 0, "problem": None}
+	return {
+		"state": "ready",
+		"present": True,
+		"filename": pdf.name,
+		"review_count": 0,
+		"problem": None,
+	}
 
 
 def _engagement_letter(client: Path) -> dict:
@@ -344,23 +373,178 @@ def _engagement_letter(client: Path) -> dict:
 
 	The letter is not generated here and its exact filename is the attorney's;
 	a DOCX or PDF whose name names the engagement letter or agreement is enough
-	to prove the preparation step has material behind it.
+	to prove the preparation step has material behind it. When the draft and
+	the ready PDF both exist, the ready PDF is the one reported.
 	"""
 	folder = client / PREPARATION_DIRECTORY
 	if folder.is_symlink() or not folder.is_dir():
-		return {"state": "missing", "filename": None}
-	for path in sorted(folder.iterdir()):
-		if path.is_symlink() or not path.is_file():
+		return {"state": "missing", "filename": None, "status": None}
+	candidates = [
+		path
+		for path in sorted(folder.iterdir())
+		if path.is_file()
+		and not path.is_symlink()
+		and path.suffix.lower() in {".docx", ".pdf"}
+		and client_names.is_engagement_letter(path.name)
+	]
+	if not candidates:
+		return {"state": "missing", "filename": None, "status": None}
+
+	def rank(path: Path) -> tuple[int, str]:
+		status = client_names.status_suffix(path.stem)
+		order = {
+			client_names.READY_SUFFIX: 0,
+			client_names.DRAFT_SUFFIX: 1,
+			client_names.SIGNED_SUFFIX: 2,
+		}
+		return order.get(status or "", 3), path.name
+
+	best = sorted(candidates, key=rank)[0]
+	return {
+		"state": "present",
+		"filename": best.name,
+		"status": client_names.status_suffix(best.stem),
+	}
+
+
+def _issue(kind: str, path: Path, message: str) -> dict:
+	return {"kind": kind, "path": str(path), "message": message}
+
+
+def _naming(client: Path) -> dict:
+	"""The file-level shape the lifecycle expects, and what breaks it.
+
+	Structural issues are the ones Organize can fix: a document carrying the
+	status of another stage, or a status marker the stage does not name. They
+	hold the later steps until Source is organized. Everything else — a legacy
+	Word file, a manually added document without the client's name, a nested
+	folder — is advisory, because Organize does not rewrite those names.
+	"""
+	structural: list[dict] = []
+	advisory: list[dict] = []
+	display = client_names.display_name_from_folder(client.name)
+	tokens = [
+		token
+		for token in re.split(r"[\s,]+", display or "")
+		if len(token) >= 3 and token.casefold() != "and"
+	]
+	documents = {".docx", ".doc", ".pdf"}
+
+	current = client_lifecycle.current_questionnaire(client)
+	if len(current.candidates) == 1:
+		path = current.candidates[0]
+		expected = client_names.questionnaire_filename({}, client)
+		if expected != "Questionnaire.pdf" and path.name != expected:
+			advisory.append(
+				_issue(
+					"client-name",
+					path,
+					f"The current questionnaire is named {expected}.",
+				)
+			)
+	report = client_lifecycle.current_report(client)
+	if len(report.candidates) == 1:
+		path = report.candidates[0]
+		expected = client_names.report_filename({}, client)
+		if expected != "Conversion Report.md" and path.name != expected:
+			advisory.append(
+				_issue(
+					"client-name",
+					path,
+					f"The conversion report is named {expected}.",
+				)
+			)
+
+	for stage in (
+		PREPARATION_DIRECTORY,
+		ENGAGEMENT_DIRECTORY,
+		DRAFTS_DIRECTORY,
+		FINALS_DIRECTORY,
+		client_lifecycle.SIGNED_DIR,
+	):
+		directory = client / stage
+		if directory.is_symlink() or not directory.is_dir():
 			continue
-		if path.suffix.lower() not in {".docx", ".pdf"}:
-			continue
-		stem = path.stem.lower()
-		if "engagement" not in stem:
-			continue
-		if "letter" not in stem and "agreement" not in stem:
-			continue
-		return {"state": "present", "filename": path.name}
-	return {"state": "missing", "filename": None}
+		for path in sorted(directory.iterdir()):
+			if path.is_symlink():
+				continue
+			if path.is_dir():
+				advisory.append(
+					_issue(
+						"nested",
+						path,
+						f"Files belong directly in {stage}, not in a subfolder.",
+					)
+				)
+				continue
+			if not path.is_file() or path.name.startswith("."):
+				continue
+			if client_lifecycle.is_preparation_file(path.name):
+				continue
+			if path.suffix.lower() not in documents:
+				continue
+			status = client_names.status_suffix(path.stem)
+			target = client_lifecycle.target_stage_and_status(stage, path.name)
+			if target is not None:
+				target_stage, target_status = target
+				if target_stage != stage:
+					structural.append(
+						_issue(
+							"misplaced",
+							path,
+							f"Belongs in {target_stage} with {target_status}.",
+						)
+					)
+				elif status != target_status:
+					if status == client_names.LEGACY_REVIEW_SUFFIX:
+						structural.append(
+							_issue(
+								"legacy-review",
+								path,
+								"The retired review marker is now (draft).",
+							)
+						)
+					else:
+						structural.append(
+							_issue(
+								"status",
+								path,
+								f"Carries {target_status} because it sits in {stage}.",
+							)
+						)
+			elif stage in {FINALS_DIRECTORY, client_lifecycle.SIGNED_DIR} and path.suffix.lower() != ".pdf":
+				advisory.append(
+					_issue("wrong-format", path, f"{stage} holds PDFs, not Word files.")
+				)
+			elif stage == DRAFTS_DIRECTORY and path.suffix.lower() == ".pdf":
+				advisory.append(
+					_issue(
+						"wrong-format",
+						path,
+						f"The drafts stage holds Word drafts; move this PDF out of {stage}.",
+					)
+				)
+			if tokens and not any(
+				token.casefold() in path.stem.casefold() for token in tokens
+			):
+				advisory.append(
+					_issue(
+						"client-name",
+						path,
+						f"The file name does not include the client's name ({display}).",
+					)
+				)
+			if path.suffix.lower() == ".doc":
+				advisory.append(
+					_issue(
+						"legacy-format",
+						path,
+						"Legacy Word format; Lily finalizes .docx files.",
+					)
+				)
+
+	state = "review" if structural else ("advisory" if advisory else "ready")
+	return {"state": state, "structural": structural, "advisory": advisory}
 
 
 def _review_reasons(record: dict) -> list[str]:
@@ -552,8 +736,8 @@ def _finals_count(client: Path) -> int:
 
 
 def _drafts_present(client: Path) -> int:
-	"""The DOCX drafts the finals step can draw from."""
-	return len(_visible_documents(client / DRAFTS_DIRECTORY, {".docx"}))
+	"""The Word drafts the finals step can draw from, including legacy .doc files."""
+	return len(_visible_documents(client / DRAFTS_DIRECTORY, {".docx", ".doc"}))
 
 
 # ── The lifecycle ───────────────────────────────────────────────────────────
@@ -567,7 +751,7 @@ def _lifecycle(matter: dict, directories: set[str]) -> list[dict]:
 	folder list and the actions cannot drift apart.
 	"""
 	states = {
-		"source": _source_step(matter["organization"], directories),
+		"source": _source_step(matter["organization"], directories, matter["naming"]),
 		"preparation": _preparation_step(
 			matter["questionnaire"], matter["engagement_letter"]
 		),
@@ -588,7 +772,9 @@ def _lifecycle(matter: dict, directories: set[str]) -> list[dict]:
 	]
 
 
-def _source_step(organization: str, directories: set[str]) -> tuple[str, str]:
+def _source_step(
+	organization: str, directories: set[str], naming: dict
+) -> tuple[str, str]:
 	if organization == "conflict":
 		return (
 			"review",
@@ -604,6 +790,20 @@ def _source_step(organization: str, directories: set[str]) -> tuple[str, str]:
 		return (
 			"review",
 			f"The folder is missing {', '.join(missing)}; organize it to create every lifecycle step.",
+		)
+	structural = naming.get("structural") or []
+	if structural:
+		count = len(structural)
+		return (
+			"review",
+			f"{count} file{'s' if count != 1 else ''} carry a status or a stage Organize needs to settle before the matter can advance.",
+		)
+	advisory = naming.get("advisory") or []
+	if advisory:
+		count = len(advisory)
+		return (
+			"ready",
+			f"The lifecycle folders are in place; {count} naming note{'s' if count != 1 else ''} {'are' if count != 1 else 'is'} advisory.",
 		)
 	return "ready", "The lifecycle folders are in place."
 
@@ -651,7 +851,7 @@ def _drafts_step(documents: dict) -> tuple[str, str]:
 		parts.append(f"{documents['ready']} document(s) are ready to draft")
 	if documents["filed"]:
 		parts.append(
-			f"{documents['filed']} of {documents['required']} review copies are filed"
+			f"{documents['filed']} of {documents['required']} drafts are filed"
 		)
 	if not parts:
 		parts.append("No document is ready to draft yet")
@@ -676,7 +876,7 @@ def _finals_step(
 			f"{drafts_present} draft(s) are in {DRAFTS_DIRECTORY}; finalize the approved ones into {FINALS_DIRECTORY}.",
 		)
 	if required:
-		return "waiting", "No review copies are filed yet; draft the documents first."
+		return "waiting", "No drafts are filed yet; draft the documents first."
 	return "waiting", "The questionnaire calls for no documents to finalize."
 
 
@@ -888,7 +1088,7 @@ def _next_step(matter: dict) -> tuple[str, str]:
 		if finals < documents["required"]:
 			return (
 				"finalize",
-				f"{documents['filed']} of {documents['required']} review copies are "
+				f"{documents['filed']} of {documents['required']} drafts are "
 				f"filed; finalize the approved drafts into {FINALS_DIRECTORY}.",
 			)
 		return (

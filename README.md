@@ -21,23 +21,24 @@ The app is a GUI over one client's lifecycle. The client folder holds the record
 - **Source** holds the source material the matter starts from: old questionnaires, existing documents, correspondence, and notes. Its action is Organize.
 - **Preparation** holds the current Estate Planning Questionnaire, its answers, its validation receipt, the conversion report, and the unsigned engagement letter. Its action is Prepare.
 - **Engagement** holds the signed letter, payment evidence, and scheduling that fix the signing date. Its action is Read Engagement Files.
-- **Drafts** holds the review copies and the drafting run's notes. Its action is Draft Documents.
+- **Drafts** holds the drafts and the drafting run's notes. Its action is Draft Documents.
 - **Finals** holds the PDFs of the approved documents, ready for signature. Its action is Finalize Documents.
 - **Signed** holds the signed PDFs of the executed documents. Its action opens the folder.
 
 ### Organize a Folder
-- Organize proposes the moves and renames that put the folder in the lifecycle shape: the six step folders, loose material gathered into `0 - Source`, category names settled on one spelling, and a draft's `(review)` marker matched to whether the file carries tracked changes
+- Organize proposes the moves and renames that put the folder in the lifecycle shape: the six step folders, loose material gathered into `0 - Source`, category names settled on one spelling, the current questionnaire and report named for the client, and each document carrying the status marker its stage expects. A draft carries `(draft)`, a signature-ready PDF carries `(ready)`, and a signed PDF carries `(signed)`; a document carrying another stage's marker is proposed for the move.
 - The questionnaire working files move from the client root into `1 - Preparation`; an older folder's stage names are migrated in place, highest slot first so a rename never lands on a folder that is itself waiting to move
 - Nothing changes until the proposal is applied, and a move whose destination exists is skipped
 
 ### Build a Questionnaire
-- The folder is the record. Lily reads the old questionnaire from the files already in `0 - Source` and builds the current Estate Planning Questionnaire in `1 - Preparation`
+- The folder is the record. Lily reads the old questionnaire from the files already in `0 - Source` and builds the current Estate Planning Questionnaire in `1 - Preparation` as `Questionnaire - <Client>.pdf`. A current form that is already in `1 - Preparation` is the intake itself and is not converted again
 - A fillable form is read field by field; a scanned, handwritten, or plain-text form is transcribed page by page. Anything illegible or ambiguous stays a review item, a minor inferred value such as a state read from the city and ZIP is explicitly marked for attorney review, and every review item holds drafting until the attorney settles it
 - The conversion report lists the values the new form could not place and the questions the attorney has to settle, and the answers file carries the review items that hold drafting until they are resolved
 - Every build writes `Questionnaire Validation.json` beside the form and the answers, with the page count, the hash of the built PDF, the hash of the answers it validated, and the validator's own details. Drafting reads that receipt, so editing the answers or rebuilding the PDF holds drafting until the questionnaire is rebuilt and revalidated
 
 ### Prepare the Engagement Letter
-- The Preparation step drafts the unsigned engagement letter from its template into `1 - Preparation`, before the clients sign it, so the letter never waits on an engagement record that the letter itself creates
+- The Preparation step drafts the unsigned engagement letter from its template into `1 - Preparation` as `Engagement Letter - <Client> (draft).docx`, before the clients sign it, so the letter never waits on an engagement record that the letter itself creates
+- The letter is finalized beside the draft as `Engagement Letter - <Client> (ready).pdf`, and the signed copy is filed in `2 - Engagement` as `(signed).pdf`
 - The letter is handed the current date as guidance, because its date is the date it is sent; the substantive documents are dated later with the signing date
 
 ### Record the Engagement
@@ -50,13 +51,14 @@ The app is a GUI over one client's lifecycle. The client folder holds the record
 - Lily lists the documents the questionnaire calls for and holds them until the engagement record is ready, the questionnaire's validation receipt matches the current questionnaire and answers, and the answers have no unresolved review items
 - Lily never starts drafting on its own. The plan shows which documents are ready, and the attorney selects the documents and presses Draft; a document already filed in its stage is never drafted again
 - The signing date is written into the job as guidance beside the template's own instructions, so every document dates the client's signature the same way
-- Every run drafts from the template, reviews each rendered page, and files a review copy in `3 - Drafts`
-- Each run writes `3 - Drafts/Review Notes.md` with every document it selected, the review copy's path, and the agent's summary and flags, including the rows that failed
+- Every run drafts from the template, reviews each rendered page, and files a `(draft)` copy in `3 - Drafts`
+- Each run writes `3 - Drafts/Review Notes.md` with every document it selected, the draft's path, and the agent's summary and flags, including the rows that failed
 
 ### Finalize Documents
 - The Finals step lists the DOCX files in `3 - Drafts` and lets the attorney select the approved ones
-- Each selected draft has its tracked changes accepted and is rendered to PDF with WordCraft (or LibreOffice as a fallback), then filed in `4 - Finals`
-- A signed PDF is filed in `5 - Signed` after execution; the app never alters a signed instrument
+- Each selected draft has its tracked changes accepted and is rendered to PDF with WordCraft (or LibreOffice as a fallback), then filed in `4 - Finals` as `<Document> - <Client> (ready).pdf`
+- The Preparation step uses the same finalize action for the engagement letter, writing `(ready).pdf` beside the `(draft).docx`
+- A signed PDF is filed in `5 - Signed` as `(signed).pdf` after execution; the app never alters a signed instrument
 
 ### Dropbox-Backed Client Folders
 - A client folder inside the firm's Dropbox is changed only while Dropbox reports it up to date. The root is `/home/parker/Carelaw/carelaw-dropbox/Team Care Law Dropbox/CLC and EAB DATA/JDR/Estate Planning Files`, overridden with `LILY_DROPBOX_ROOT`
@@ -78,11 +80,18 @@ The app is a GUI over one client's lifecycle. The client folder holds the record
 
 ### What a Client Folder Holds
 - `0 - Source/` for the material the matter started from
-- `1 - Preparation/` for `Questionnaire.pdf`, `Conversion Report.md`, `Questionnaire Answers.json`, `Questionnaire Validation.json`, and the unsigned engagement letter
+- `1 - Preparation/` for `Questionnaire - <Client>.pdf`, `Conversion Report - <Client>.md`, `Questionnaire Answers.json`, `Questionnaire Validation.json`, and the engagement letter's `(draft).docx` and `(ready).pdf`
 - `2 - Engagement/` for the engagement evidence, its record, and its review
-- `3 - Drafts/` for the drafts and the run's review notes
-- `4 - Finals/` for the PDFs of approved documents, ready for signature
-- `5 - Signed/` for the signed PDFs of executed documents
+- `3 - Drafts/` for the `(draft)` copies and the run's review notes
+- `4 - Finals/` for the `(ready)` PDFs of approved documents, ready for signature
+- `5 - Signed/` for the `(signed)` PDFs of executed documents
+
+### File Names
+- A generated document is `<Document> - <Name> (<status>)`. The status is `(draft)` while the document is being worked on, `(ready)` when it is signature-ready, and `(signed)` once it is executed. The stage folder and the status marker agree, and Organize moves a document whose marker names another stage.
+- `<Name>` is the full client name. One client is `First Last`; a couple sharing a surname is `Jessie and Timothy Flanagan`; a couple with different surnames is `Sarah Olsen and Jeremy Valdez`. The two names are ordered by surname and then first name, and a new folder suggestion uses the same order.
+- The current questionnaire and conversion report carry the client name: `Questionnaire - Jessie and Timothy Flanagan.pdf` and `Conversion Report - Jessie and Timothy Flanagan.md`. `Questionnaire Answers.json` and `Questionnaire Validation.json` keep their fixed names because they are machine records that pair with each other.
+- A manually added document keeps its own stem and takes the stage's status marker. A stem that does not carry the client name is reported as advisory rather than rewritten.
+- `(review)` is the retired marker from before the six-step lifecycle. Organize reads it as `(draft)` and rewrites it.
 
 ## Development
 

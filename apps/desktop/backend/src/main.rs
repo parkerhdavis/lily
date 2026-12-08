@@ -4,6 +4,7 @@
 
 mod actions;
 mod client_folders;
+mod client_names;
 mod client_status;
 mod engagement;
 mod finals;

@@ -17,10 +17,11 @@ use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 use crate::client_folders::{
-    stage_folder, DRAFTS_STAGE, LETTER_DATE_GUIDANCE, PREPARATION_DIR, PREPARATION_NOTES,
-    QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_PDF, QUESTIONNAIRE_VALIDATION, REVIEW_NOTES,
-    REVIEW_SUFFIX, SIGNING_DATE_GUIDANCE,
+    current_questionnaire, stage_folder, DRAFTS_STAGE, LETTER_DATE_GUIDANCE, PREPARATION_DIR,
+    PREPARATION_NOTES, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_VALIDATION, REVIEW_NOTES,
+    SIGNING_DATE_GUIDANCE,
 };
+use crate::client_names::{with_status_suffix, DRAFT_SUFFIX, READY_SUFFIX};
 use crate::repository::repository;
 use crate::engagement;
 use crate::lily_file::LilyFile;
@@ -37,6 +38,8 @@ pub struct PlannedDocument {
 	pub template_rel_path: String,
 	pub label: String,
 	pub filename: String,
+	/// The file already in the stage, when one is filed.
+	pub filed_name: Option<String>,
 	pub client_key: Option<String>,
 	pub draft_ready: bool,
 	/// `preparation` for the unsigned engagement letter, `drafts` otherwise.
@@ -112,14 +115,27 @@ fn document_label(template_rel_path: &str) -> String {
 	stem.trim_end_matches(" Template").to_string()
 }
 
-/// The review copy's file name, e.g. `Last Will - Jessie Flanagan (review).docx`.
-fn review_filename(filename: &str) -> String {
+/// The draft's file name, e.g. `Last Will - Jessie Flanagan (draft).docx`.
+fn draft_filename(filename: &str) -> String {
 	let path = Path::new(filename);
 	let stem = path
 		.file_stem()
 		.and_then(|value| value.to_str())
 		.unwrap_or("Document");
-	format!("{stem}{REVIEW_SUFFIX}.docx")
+	let extension = path
+		.extension()
+		.and_then(|value| value.to_str())
+		.unwrap_or("docx");
+	format!("{}.{extension}", with_status_suffix(stem, DRAFT_SUFFIX))
+}
+
+/// The signature-ready PDF's file name, e.g. `Last Will - Jessie Flanagan (ready).pdf`.
+fn ready_filename(filename: &str) -> String {
+	let stem = Path::new(filename)
+		.file_stem()
+		.and_then(|value| value.to_str())
+		.unwrap_or("Document");
+	format!("{}.pdf", with_status_suffix(stem, READY_SUFFIX))
 }
 
 fn last_lines(text: &str, limit: usize) -> String {
@@ -239,9 +255,9 @@ fn file_sha256(path: &Path) -> Result<String, String> {
 /// gate; a receipt without its answers holds drafting rather than passing as
 /// legacy.
 fn questionnaire_validation(folder: &Path) -> Option<String> {
-	let questionnaire = folder.join(PREPARATION_DIR);
-	let answers = questionnaire.join(QUESTIONNAIRE_ANSWERS);
-	let receipt_path = questionnaire.join(QUESTIONNAIRE_VALIDATION);
+	let directory = folder.join(PREPARATION_DIR);
+	let answers = directory.join(QUESTIONNAIRE_ANSWERS);
+	let receipt_path = directory.join(QUESTIONNAIRE_VALIDATION);
 	if !answers.is_file() {
 		if receipt_path.is_file() {
 			return Some(format!(
@@ -251,6 +267,18 @@ fn questionnaire_validation(folder: &Path) -> Option<String> {
 		}
 		return None;
 	}
+	let current = match current_questionnaire(folder) {
+		Ok(current) => current,
+		Err(error) => return Some(error),
+	};
+	let Some(pdf) = current.path() else {
+		return current.problem.or_else(|| {
+			Some(format!(
+				"No current questionnaire is in {}",
+				directory.display()
+			))
+		});
+	};
 	if !receipt_path.is_file() {
 		return Some(format!(
 			"No {} beside the questionnaire answers; rebuild the questionnaire so it validates before drafting",
@@ -294,14 +322,6 @@ fn questionnaire_validation(folder: &Path) -> Option<String> {
 			detail
 		));
 	}
-	let pdf = questionnaire.join(QUESTIONNAIRE_PDF);
-	if !pdf.is_file() {
-		return Some(format!(
-			"No {} in {}; rebuild the questionnaire before drafting",
-			QUESTIONNAIRE_PDF,
-			questionnaire.display()
-		));
-	}
 	let answers_hash = match file_sha256(&answers) {
 		Ok(value) => value,
 		Err(error) => return Some(error),
@@ -312,7 +332,7 @@ fn questionnaire_validation(folder: &Path) -> Option<String> {
 				.to_string(),
 		);
 	}
-	let questionnaire_hash = match file_sha256(&pdf) {
+	let questionnaire_hash = match file_sha256(pdf) {
 		Ok(value) => value,
 		Err(error) => return Some(error),
 	};
@@ -323,7 +343,9 @@ fn questionnaire_validation(folder: &Path) -> Option<String> {
 	{
 		return Some(format!(
 			"{} changed since it was last validated; rebuild it before drafting",
-			QUESTIONNAIRE_PDF
+			pdf.file_name()
+				.and_then(|value| value.to_str())
+				.unwrap_or("The questionnaire")
 		));
 	}
 	None
@@ -397,21 +419,30 @@ fn build_draft_plan(
 				.unwrap_or("Document");
 			format!("{stem}.docx")
 		});
-		let filed_name = if stage == crate::client_folders::PREPARATION_STAGE {
-			filename.clone()
+		let draft_path = stage_dir.join(draft_filename(&filename));
+		let ready_path = stage_dir.join(ready_filename(&filename));
+		let filed_path = if draft_path.is_file() {
+			Some(draft_path)
+		} else if stage == crate::client_folders::PREPARATION_STAGE && ready_path.is_file() {
+			Some(ready_path)
 		} else {
-			review_filename(&filename)
+			None
 		};
-		let review_filed = stage_dir.join(filed_name).is_file();
+		let filed_name = filed_path
+			.as_ref()
+			.and_then(|path| path.file_name())
+			.and_then(|name| name.to_str())
+			.map(str::to_string);
 		planned.push(PlannedDocument {
 			id: requirement.id.clone(),
 			label: document_label(&requirement.template_rel_path),
 			template_rel_path: requirement.template_rel_path.clone(),
 			filename,
+			filed_name,
 			client_key: requirement.client_key.clone(),
 			draft_ready: requirement.draft_ready,
 			stage: stage.to_string(),
-			review_filed,
+			review_filed: filed_path.is_some(),
 		});
 	}
 	let notes_name = if stage == crate::client_folders::PREPARATION_STAGE {
@@ -445,21 +476,28 @@ pub fn plan_client_documents(
 		return Err(format!("Client folder not found: {}", working_dir));
 	}
 	let stage = stage.unwrap_or_else(|| DRAFTS_STAGE.to_string());
-	let questionnaire_dir = folder.join(PREPARATION_DIR);
-	let questionnaire = questionnaire_dir.join(QUESTIONNAIRE_PDF);
-	if !questionnaire.is_file() {
-		return Err(format!(
-			"No {} in {}",
-			QUESTIONNAIRE_PDF,
-			questionnaire_dir.display()
-		));
-	}
+	let current = current_questionnaire(&folder)?;
+	let questionnaire = match current.path() {
+		Some(path) => path.to_path_buf(),
+		None => {
+			return Err(current.problem.clone().unwrap_or_else(|| {
+				format!(
+					"No questionnaire PDF in {}",
+					folder.join(PREPARATION_DIR).display()
+				)
+			}));
+		}
+	};
+	let questionnaire_name = questionnaire
+		.file_name()
+		.and_then(|value| value.to_str())
+		.unwrap_or("Questionnaire.pdf");
 	let templates = PathBuf::from(&templates_dir);
 	if !templates.is_dir() {
 		return Err(format!("Template library not found: {}", templates_dir));
 	}
 	let preview = preview_pdf_questionnaire(questionnaire.to_string_lossy().to_string())?;
-	let lily = build_client_lily(&preview, QUESTIONNAIRE_PDF);
+	let lily = build_client_lily(&preview, questionnaire_name);
 	build_draft_plan(&folder, &lily, &SyncPolicy::from_env(), &stage)
 }
 
@@ -546,13 +584,9 @@ where
 	if !folder.is_dir() {
 		return Err(format!("Client folder not found: {}", working_dir));
 	}
-	let questionnaire_dir = folder.join(PREPARATION_DIR);
-	if !questionnaire_dir.join(QUESTIONNAIRE_PDF).is_file() {
-		return Err(format!(
-			"No {} in {}",
-			QUESTIONNAIRE_PDF,
-			questionnaire_dir.display()
-		));
+	let current = current_questionnaire(&folder)?;
+	if let Some(problem) = current.problem.clone() {
+		return Err(problem);
 	}
 	// The runner is independently invokable, so it re-checks the gate rather
 	// than trusting the screen that called it.
@@ -616,14 +650,18 @@ where
 				message: message.to_string(),
 			});
 		};
-		let filed_name = if preparation {
-			document.filename.clone()
+		let filed_name = draft_filename(&document.filename);
+		let destination = stage_dir.join(&filed_name);
+		let ready = stage_dir.join(ready_filename(&document.filename));
+		let existing = if destination.is_file() {
+			Some(destination.clone())
+		} else if preparation && ready.is_file() {
+			Some(ready)
 		} else {
-			review_filename(&document.filename)
+			None
 		};
-		let destination = stage_dir.join(filed_name);
-		if destination.is_file() {
-			let message = destination.to_string_lossy().to_string();
+		if let Some(existing) = existing {
+			let message = existing.to_string_lossy().to_string();
 			report("skipped", &format!("Already filed: {}", message));
 			records.push(DraftRecord {
 				template_rel_path: document.template_rel_path,
@@ -903,7 +941,10 @@ fn write_review_notes(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::client_folders::DRAFTS_DIR;
+	use crate::client_folders::{
+		DRAFTS_DIR, FINALS_DIR, PREPARATION_DIR, QUESTIONNAIRE_ANSWERS, QUESTIONNAIRE_PDF,
+		QUESTIONNAIRE_VALIDATION,
+	};
     use crate::lily_file::{DocumentStage, DocumentStatus, RequiredDocument};
 	#[cfg(unix)]
 	use std::os::unix::fs::PermissionsExt;
@@ -1002,14 +1043,14 @@ mod tests {
 	}
 
 	#[test]
-	fn review_names_keep_the_draft_name_and_mark_the_copy() {
+	fn draft_names_keep_the_document_name_and_mark_the_copy() {
 		assert_eq!(
-			"Last Will - Jessie Flanagan (review).docx",
-			review_filename("Last Will - Jessie Flanagan.docx")
+			"Last Will - Jessie Flanagan (draft).docx",
+			draft_filename("Last Will - Jessie Flanagan.docx")
 		);
 		assert_eq!(
-			"GPOA - Timothy Flanagan (review).docx",
-			review_filename("GPOA - Timothy Flanagan.docx")
+			"GPOA - Timothy Flanagan (draft).docx",
+			draft_filename("GPOA - Timothy Flanagan.docx")
 		);
 	}
 
@@ -1246,7 +1287,7 @@ mod tests {
 		fs::write(
 			client
 				.join(DRAFTS_DIR)
-				.join("Will - Client (review).docx"),
+				.join("Will - Client (draft).docx"),
 			b"filed",
 		)
 		.unwrap();
@@ -1306,7 +1347,7 @@ out.mkdir(parents=True, exist_ok=True)
 		assert!(outcomes[0].ok && !outcomes[0].skipped);
 		let filed = client
 			.join(DRAFTS_DIR)
-			.join("Will - Client (review).docx");
+			.join("Will - Client (draft).docx");
 		assert_eq!(b"review", fs::read(&filed).unwrap().as_slice());
 		assert_eq!(vec!["running", "done"], progress.into_inner());
 
@@ -1387,7 +1428,7 @@ out.mkdir(parents=True, exist_ok=True)
 		fs::write(
 			client
 				.join(DRAFTS_DIR)
-				.join("Will - Client (review).docx"),
+				.join("Will - Client (draft).docx"),
 			b"filed",
 		)
 		.unwrap();
@@ -1422,7 +1463,7 @@ out.mkdir(parents=True, exist_ok=True)
 		assert!(outcomes[0].ok && outcomes[0].skipped);
 		let filed = client
 			.join(DRAFTS_DIR)
-			.join("Will - Client (review).docx");
+			.join("Will - Client (draft).docx");
 		assert_eq!(b"filed", fs::read(&filed).unwrap().as_slice());
 		let notes = fs::read_to_string(client.join(DRAFTS_DIR).join(REVIEW_NOTES)).unwrap();
 		assert_eq!("Previous run notes\n", notes);
@@ -1610,11 +1651,11 @@ out.mkdir(parents=True, exist_ok=True)
 		assert!(outcomes[0].ok, "{}", outcomes[0].message);
 		let filed = client
 			.join(PREPARATION_DIR)
-			.join("Engagement Letter - Client.docx");
+			.join("Engagement Letter - Client (draft).docx");
 		assert_eq!(b"clean letter", fs::read(&filed).unwrap().as_slice());
 		assert!(!client
 			.join(PREPARATION_DIR)
-			.join("Engagement Letter - Client (review).docx")
+			.join("Engagement Letter - Client.docx")
 			.exists());
 		let notes = fs::read_to_string(client.join(PREPARATION_DIR).join(PREPARATION_NOTES)).unwrap();
 		assert!(notes.contains("Status: Drafted"), "{}", notes);

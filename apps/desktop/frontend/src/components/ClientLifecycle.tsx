@@ -64,6 +64,7 @@ export default function ClientLifecycle() {
 		matter?.questionnaire?.review_count,
 		matter?.engagement?.state,
 		matter?.engagement?.signing_date,
+		matter?.engagement_letter?.filename,
 	].join("|");
 	const finalsKey = [matter?.drafts_present, matter?.finals_count].join("|");
 
@@ -161,7 +162,9 @@ export default function ClientLifecycle() {
 								</div>
 							) : (
 								<>
-									{active.id === "source" && <TidyAction onChanged={refresh} />}
+									{active.id === "source" && (
+										<TidyAction onChanged={refresh} naming={matter?.naming} />
+									)}
 									{active.id === "preparation" && (
 										<>
 											<QuestionnaireAction
@@ -171,6 +174,12 @@ export default function ClientLifecycle() {
 											<DraftAction
 												stageFolder={active.folder}
 												stage="preparation"
+												reloadKey={draftKey}
+												onChanged={refresh}
+											/>
+											<FinalizeAction
+												stage="preparation"
+												stageFolder={active.folder}
 												reloadKey={draftKey}
 												onChanged={refresh}
 											/>
@@ -189,7 +198,8 @@ export default function ClientLifecycle() {
 									)}
 									{active.id === "finals" && (
 										<FinalizeAction
-											finalsFolder={active.folder}
+											stage="drafts"
+											stageFolder={active.folder}
 											reloadKey={finalsKey}
 											onChanged={refresh}
 										/>

@@ -10,9 +10,9 @@ any action reads it.
 
 Each stage holds one kind of file. Preparation holds the questionnaire and the
 unsigned engagement letter, Engagement holds the signed letter and payment
-evidence, Drafts holds the review copies, Finals holds the PDFs ready for
-signature, and Signing holds the signed PDFs. A document therefore never shares
-a folder with its own signed version.
+evidence, Drafts holds the drafts, Finals holds the PDFs ready for signature,
+and Signed holds the signed PDFs. A document therefore never shares a folder
+with its own signed version.
 
 Questionnaire files live inside their step folder rather than at the client
 root. The step folder is the record for that stage, and moving between stages
@@ -21,7 +21,10 @@ is what advancing the matter means.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+
+import client_names
 
 # The ordered lifecycle. `folder` is the directory inside a client folder,
 # `action` is the one operation that advances this step, and `purpose` is what
@@ -63,7 +66,7 @@ LIFECYCLE = (
 		"label": "Drafts",
 		"action": "draft",
 		"purpose": (
-			"Review copies of the documents the questionnaire calls for, with the "
+			"Drafts of the documents the questionnaire calls for, with the "
 			"run's review notes."
 		),
 	},
@@ -107,6 +110,8 @@ QUESTIONNAIRE_PDF = "Questionnaire.pdf"
 QUESTIONNAIRE_ANSWERS = "Questionnaire Answers.json"
 QUESTIONNAIRE_VALIDATION = "Questionnaire Validation.json"
 CONVERSION_REPORT = "Conversion Report.md"
+QUESTIONNAIRE_PREFIX = "Questionnaire - "
+REPORT_PREFIX = "Conversion Report - "
 QUESTIONNAIRE_FILES = (
 	QUESTIONNAIRE_PDF,
 	QUESTIONNAIRE_ANSWERS,
@@ -161,3 +166,128 @@ def stage_dir(client_dir: str | Path, stage: str) -> Path:
 def is_stage_name(name: str) -> bool:
 	"""Whether a directory name is one of the lifecycle folders, past or present."""
 	return name in STEP_BY_FOLDER or name in LEGACY_STAGE_NAMES
+
+
+def is_preparation_file(name: str) -> bool:
+	"""Whether a file belongs to the preparation step's working set."""
+	return (
+		name in QUESTIONNAIRE_FILES
+		or client_names.is_questionnaire_name(name)
+		or client_names.is_report_name(name)
+	)
+
+
+@dataclass(frozen=True)
+class CurrentFile:
+	"""The one current questionnaire or report, or the conflict that blocks it."""
+
+	candidates: tuple[Path, ...] = ()
+	problem: str | None = None
+
+	@property
+	def path(self) -> Path | None:
+		if self.problem is None and len(self.candidates) == 1:
+			return self.candidates[0]
+		return None
+
+
+def _current_file(
+	client_dir: str | Path, matches, label: str
+) -> CurrentFile:
+	folder = step_dir(client_dir, PREPARATION_STAGE)
+	if not folder.is_dir():
+		return CurrentFile(problem=f"No {label} in {folder}")
+	candidates = tuple(
+		sorted(
+			path
+			for path in folder.iterdir()
+			if path.is_file() and not path.is_symlink() and matches(path.name)
+		)
+	)
+	if not candidates:
+		return CurrentFile(problem=f"No {label} in {folder}")
+	if len(candidates) > 1:
+		return CurrentFile(
+			candidates=candidates,
+			problem=(
+				f"More than one {label} is in {folder}; settle which is current."
+			),
+		)
+	return CurrentFile(candidates=candidates)
+
+
+def current_questionnaire(client_dir: str | Path) -> CurrentFile:
+	"""``Questionnaire.pdf``, or exactly one client-qualified questionnaire."""
+	return _current_file(client_dir, client_names.is_questionnaire_name, "questionnaire")
+
+
+def current_report(client_dir: str | Path) -> CurrentFile:
+	"""``Conversion Report.md``, or exactly one client-qualified report."""
+	return _current_file(client_dir, client_names.is_report_name, "conversion report")
+
+
+def stage_accepts(stage: str, extension: str) -> bool:
+	"""Whether a lifecycle stage accepts a document with this extension."""
+	extension = extension.lower()
+	if stage == DRAFTS_DIR:
+		return extension in {".docx", ".doc"}
+	if stage in {FINALS_DIR, SIGNED_DIR}:
+		return extension == ".pdf"
+	if stage in {PREPARATION_DIR, ENGAGEMENT_DIR}:
+		return extension in {".docx", ".pdf"}
+	return False
+
+
+def status_for_stage(stage: str, name: str) -> str | None:
+	"""The status a document should carry in the stage it already sits in."""
+	extension = Path(name).suffix.lower()
+	engagement = client_names.is_engagement_letter(name)
+	if stage == PREPARATION_DIR and engagement:
+		return client_names.DRAFT_SUFFIX if extension == ".docx" else (
+			client_names.READY_SUFFIX if extension == ".pdf" else None
+		)
+	if stage == ENGAGEMENT_DIR and engagement and extension == ".pdf":
+		return client_names.SIGNED_SUFFIX
+	if stage == DRAFTS_DIR and extension in {".docx", ".doc"}:
+		return client_names.DRAFT_SUFFIX
+	if stage == FINALS_DIR and extension == ".pdf":
+		return client_names.READY_SUFFIX
+	if stage == SIGNED_DIR and extension == ".pdf":
+		return client_names.SIGNED_SUFFIX
+	return None
+
+
+def target_stage_and_status(stage: str, name: str) -> tuple[str, str] | None:
+	"""The stage and status a document should have, if it should move or rename."""
+	if stage == SOURCE_DIR:
+		return None
+	stem = Path(name).stem
+	extension = Path(name).suffix
+	current = client_names.status_suffix(stem)
+	if current == client_names.LEGACY_REVIEW_SUFFIX:
+		current = client_names.DRAFT_SUFFIX
+	engagement = client_names.is_engagement_letter(name)
+	if stage == ENGAGEMENT_DIR and not engagement:
+		return None
+	if current:
+		target = stage_for_status(current, engagement)
+		if target is None or not stage_accepts(target, extension):
+			return None
+		return target, current
+	status = status_for_stage(stage, name)
+	if status is None:
+		return None
+	return stage, status
+
+
+def stage_for_status(status: str, engagement_letter: bool) -> str | None:
+	"""The stage a status marker belongs to, accounting for the engagement letter."""
+	mapping = {
+		(client_names.DRAFT_SUFFIX, False): DRAFTS_DIR,
+		(client_names.READY_SUFFIX, False): FINALS_DIR,
+		(client_names.SIGNED_SUFFIX, False): SIGNED_DIR,
+		(client_names.DRAFT_SUFFIX, True): PREPARATION_DIR,
+		(client_names.READY_SUFFIX, True): PREPARATION_DIR,
+		(client_names.SIGNED_SUFFIX, True): ENGAGEMENT_DIR,
+	}
+	return mapping.get((status, engagement_letter))

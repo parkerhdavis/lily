@@ -284,6 +284,29 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual("converted", result["questionnaire"]["status"])
 		self.assertTrue((client_lifecycle.questionnaire_file(self.client, questionnaire_agent.VALIDATION_FILE)).is_file())
 
+	def test_a_current_questionnaire_is_not_converted_again(self) -> None:
+		self.ready_engagement()
+		preparation = self.client / client_lifecycle.PREPARATION_DIR
+		(
+			preparation / "Questionnaire - Alice Example.pdf"
+		).write_bytes(b"%PDF-1.4 current form")
+
+		with patch.object(
+			client_workflow.questionnaire_agent,
+			"convert",
+			side_effect=AssertionError(
+				"a current questionnaire must not be converted again"
+			),
+		):
+			result = self.advance([WILL], converter=FakeConverter())
+
+		self.assertEqual("current", result["questionnaire"]["status"])
+		self.assertIn(
+			"Questionnaire - Alice Example.pdf",
+			result["questionnaire"]["message"],
+		)
+		self.assertTrue((preparation / "Questionnaire - Alice Example.pdf").is_file())
+
 	def test_existing_answers_are_rebuilt_without_being_rewritten(self) -> None:
 		self.ready_engagement()
 		answers = client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)
@@ -316,7 +339,7 @@ class AdvanceTests(unittest.TestCase):
 		self.assertTrue((client_lifecycle.questionnaire_file(self.client, questionnaire_agent.VALIDATION_FILE)).is_file())
 		self.assertEqual([], commands)
 		self.assertEqual(["ready"], [row["status"] for row in result["documents"]])
-		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists())
+		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (draft).docx").exists())
 
 	def test_a_validation_failure_stops_before_the_engagement(self) -> None:
 		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
@@ -404,7 +427,7 @@ class AdvanceTests(unittest.TestCase):
 		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		drafts = self.client / client_lifecycle.DRAFTS_DIR
 		drafts.mkdir()
-		filed = drafts / "HIPAA - Alice Example (review).docx"
+		filed = drafts / "HIPAA - Alice Example (draft).docx"
 		filed.write_bytes(b"filed earlier")
 		commands: list = []
 
@@ -415,8 +438,8 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual(2, len(commands))
 		bases = [Path(command[command.index("--base") + 1]).name for command in commands]
 		self.assertEqual(["Will Template.docx", "GPOA Template.docx"], bases)
-		self.assertTrue((drafts / "Will - Alice Example (review).docx").is_file())
-		self.assertTrue((drafts / "GPOA Template (review).docx").is_file())
+		self.assertTrue((drafts / "Will - Alice Example (draft).docx").is_file())
+		self.assertTrue((drafts / "GPOA Template (draft).docx").is_file())
 		self.assertEqual(b"filed earlier", filed.read_bytes())
 
 		rows = {row["id"]: row for row in result["documents"]}
@@ -467,7 +490,7 @@ class AdvanceTests(unittest.TestCase):
 		self.assertIn("the drafting agent failed", rows["doc-will"]["message"])
 		self.assertEqual("drafted", rows["doc-gpoa"]["status"])
 		self.assertTrue(
-			(self.client / client_lifecycle.DRAFTS_DIR / "GPOA Template (review).docx").is_file()
+			(self.client / client_lifecycle.DRAFTS_DIR / "GPOA Template (draft).docx").is_file()
 		)
 
 		notes = Path(result["review_notes"]).read_text()
@@ -481,7 +504,7 @@ class AdvanceTests(unittest.TestCase):
 		(client_lifecycle.questionnaire_file(self.client, questionnaire_agent.ANSWERS_FILE)).write_text(json.dumps(ANSWERS) + "\n")
 		drafts = self.client / client_lifecycle.DRAFTS_DIR
 		drafts.mkdir()
-		filed = drafts / "HIPAA - Alice Example (review).docx"
+		filed = drafts / "HIPAA - Alice Example (draft).docx"
 		filed.write_bytes(b"filed earlier")
 		commands: list = []
 
@@ -502,8 +525,8 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual("ready", rows["doc-will"]["status"])
 		self.assertEqual("ready", rows["doc-gpoa"]["status"])
 		self.assertEqual("filed", rows["doc-hipaa"]["status"])
-		self.assertFalse((drafts / "Will - Alice Example (review).docx").exists())
-		self.assertFalse((drafts / "GPOA Template (review).docx").exists())
+		self.assertFalse((drafts / "Will - Alice Example (draft).docx").exists())
+		self.assertFalse((drafts / "GPOA Template (draft).docx").exists())
 		self.assertFalse((drafts / client_workflow.REVIEW_NOTES).exists())
 		self.assertEqual(b"filed earlier", filed.read_bytes())
 		self.assertEqual([], commands)
@@ -545,7 +568,7 @@ class AdvanceTests(unittest.TestCase):
 			converter=FakeConverter(),
 		)
 		self.assertEqual("failed", first["status"])
-		filed = self.client / client_lifecycle.DRAFTS_DIR / "GPOA Template (review).docx"
+		filed = self.client / client_lifecycle.DRAFTS_DIR / "GPOA Template (draft).docx"
 		self.assertTrue(filed.is_file())
 		filed_before = filed.read_bytes()
 
@@ -695,7 +718,7 @@ class AdvanceTests(unittest.TestCase):
 		)
 		self.assertEqual("ready_to_draft", prepared["status"])
 		self.assertEqual([], commands)
-		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists())
+		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (draft).docx").exists())
 
 		syncing_cli = self.fake_dropbox("/client: syncing", name="fake-dropbox-syncing")
 		held = self.draft(
@@ -709,7 +732,7 @@ class AdvanceTests(unittest.TestCase):
 		self.assertEqual("sync", held["stage"])
 		self.assertIn("syncing", held["message"])
 		self.assertEqual([], commands)
-		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists())
+		self.assertFalse((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (draft).docx").exists())
 
 		drafted = self.draft(
 			[WILL],
@@ -720,7 +743,7 @@ class AdvanceTests(unittest.TestCase):
 		)
 		self.assertEqual("drafted", drafted["status"])
 		self.assertEqual(1, len(commands))
-		self.assertTrue((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").is_file())
+		self.assertTrue((self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (draft).docx").is_file())
 
 	def test_old_stage_names_are_renamed_in_place(self) -> None:
 		(self.client / "0 - Source Files").mkdir()
@@ -813,17 +836,17 @@ class AdvanceTests(unittest.TestCase):
 		letter = (
 			self.client
 			/ client_lifecycle.PREPARATION_DIR
-			/ "Engagement Letter - Alice Example.docx"
+			/ "Engagement Letter - Alice Example (draft).docx"
 		)
 		self.assertEqual(b"candidate", letter.read_bytes())
 		self.assertFalse(
-			(self.client / client_lifecycle.PREPARATION_DIR / "Engagement Letter - Alice Example (review).docx").exists()
+			(self.client / client_lifecycle.PREPARATION_DIR / "Engagement Letter - Alice Example.docx").exists()
 		)
 		notes = self.client / client_lifecycle.PREPARATION_DIR / client_workflow.PREPARATION_NOTES
 		self.assertTrue(notes.is_file())
 		self.assertIn("Letter date:", notes.read_text())
 		self.assertFalse(
-			(self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").exists()
+			(self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (draft).docx").exists()
 		)
 
 	def test_drafts_stage_excludes_the_preparation_letter(self) -> None:
@@ -848,7 +871,7 @@ class AdvanceTests(unittest.TestCase):
 			(self.client / client_lifecycle.PREPARATION_DIR / "Engagement Letter - Alice Example.docx").exists()
 		)
 		self.assertTrue(
-			(self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (review).docx").is_file()
+			(self.client / client_lifecycle.DRAFTS_DIR / "Will - Alice Example (draft).docx").is_file()
 		)
 
 	def test_conflicting_stage_names_stop_with_a_readable_gate(self) -> None:

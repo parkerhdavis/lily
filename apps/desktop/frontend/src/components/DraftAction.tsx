@@ -13,6 +13,8 @@ interface PlannedDocument {
 	template_rel_path: string;
 	label: string;
 	filename: string;
+	/** The file already in the stage, when one is filed. */
+	filed_name: string | null;
 	client_key: string | null;
 	draft_ready: boolean;
 	stage: string;
@@ -321,7 +323,7 @@ export default function DraftAction({
 				<section className="flex flex-col gap-3">
 					<div className="flex items-baseline justify-between">
 						<SectionHeading>
-							{preparation ? "Engagement Letter" : "Documents"}
+							{preparation ? "Engagement Letter Draft" : "Documents"}
 						</SectionHeading>
 						<span className="text-xs text-base-content/50">
 							{selected.size} of {documents.length} selected
@@ -359,7 +361,7 @@ export default function DraftAction({
 											)}
 										</div>
 										<span className="block truncate text-xs text-base-content/50">
-											{document.filename}
+											{document.filed_name ?? document.filename}
 										</span>
 										{state && (
 											<span

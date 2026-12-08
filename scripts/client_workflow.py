@@ -10,13 +10,13 @@ fresh Dropbox and readiness check, drafts each ready document that is not
 already filed under its stage.
 
 The preparation stage drafts only the unsigned engagement letter, into
-``1 - Preparation``. Every other document is a review copy in ``3 - Drafts``.
+``1 - Preparation``. Every other document is a draft in ``3 - Drafts``.
 Pass ``stage="preparation"`` to stop before the engagement stage, because the
 letter is prepared before the clients sign it.
 
 Every step reads and writes files in the client folder, so running either
 command twice is safe: a rebuild never rewrites the answers, an unchanged
-engagement reading skips the model, and a review copy already in its stage is
+engagement reading skips the model, and a draft already in its stage is
 never drafted again. A folder inside the firm's Dropbox is changed only while
 ``dropbox filestatus`` reports it ``up to date``; see ``dropbox_sync``.
 
@@ -43,6 +43,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import client_lifecycle
+import client_names
 import dropbox_sync
 import engagement_agent
 import ollama_agent
@@ -54,7 +55,7 @@ LEGACY_STAGES = client_lifecycle.LEGACY_STAGES
 PREPARATION_DIR = client_lifecycle.PREPARATION_DIR
 DRAFTS_DIR = client_lifecycle.DRAFTS_DIR
 ANSWERS_FILE = questionnaire_agent.ANSWERS_FILE
-REVIEW_SUFFIX = " (review)"
+DRAFT_SUFFIX = client_names.DRAFT_SUFFIX
 REVIEW_NOTES = "Review Notes.md"
 PREPARATION_NOTES = "Preparation Notes.md"
 SIGNING_DATE_GUIDANCE = "Signing Date.md"
@@ -121,9 +122,11 @@ def migrate_questionnaire_files(client: Path) -> str | None:
 	"""
 	folder = client / PREPARATION_DIR
 	moves = [
-		(client / name, folder / name)
-		for name in client_lifecycle.QUESTIONNAIRE_FILES
-		if (client / name).is_file()
+		(path, folder / path.name)
+		for path in sorted(client.iterdir())
+		if path.is_file()
+		and not path.is_symlink()
+		and client_lifecycle.is_preparation_file(path.name)
 	]
 	if not moves:
 		return None
@@ -143,10 +146,12 @@ def migrate_questionnaire_files(client: Path) -> str | None:
 # ── Document selection ──────────────────────────────────────────────────────
 
 
-def review_filename(filename: str) -> str:
-	"""The review copy's name, e.g. `Last Will - Jessie Flanagan (review).docx`."""
-	stem = Path(filename).stem or "Document"
-	return f"{stem}{REVIEW_SUFFIX}.docx"
+def draft_filename(filename: str) -> str:
+	"""The draft's name, e.g. `Last Will - Jessie Flanagan (draft).docx`."""
+	path = Path(filename)
+	stem = path.stem or "Document"
+	extension = path.suffix or ".docx"
+	return f"{client_names.with_status_suffix(stem, DRAFT_SUFFIX)}{extension}"
 
 
 def proposed_filename(requirement: dict) -> str:
@@ -214,7 +219,14 @@ def _planned_row(folder: Path, requirement: dict, stage: str) -> dict | None:
 	if not template_rel_path:
 		return None
 	filename = proposed_filename(requirement)
-	destination = folder / (filename if stage == client_lifecycle.PREPARATION_STAGE else review_filename(filename))
+	destination = folder / draft_filename(filename)
+	ready_copy = folder / (
+		client_names.with_status_suffix(Path(filename).stem, client_names.READY_SUFFIX)
+		+ ".pdf"
+	)
+	filed = destination if destination.is_file() else (
+		ready_copy if stage == client_lifecycle.PREPARATION_STAGE and ready_copy.is_file() else None
+	)
 	row = {
 		"id": requirement.get("id"),
 		"filename": filename,
@@ -229,12 +241,12 @@ def _planned_row(folder: Path, requirement: dict, stage: str) -> dict | None:
 		"flags": [],
 		"message": "",
 	}
-	if destination.is_file():
+	if filed is not None:
 		row.update(
 			status="filed",
 			skipped=True,
-			review_copy=str(destination),
-			message=f"Already filed: {destination}",
+			review_copy=str(filed),
+			message=f"Already filed: {filed}",
 		)
 	elif requirement.get("draft_ready") is False:
 		row.update(
@@ -316,11 +328,7 @@ def draft_requirements(
 			continue
 		template_rel_path = row["template"]
 		filename = row["filename"]
-		destination = folder / (
-			filename
-			if stage == client_lifecycle.PREPARATION_STAGE
-			else review_filename(filename)
-		)
+		destination = folder / draft_filename(filename)
 		base = templates / template_rel_path
 		if not base.is_file():
 			row.update(status="failed", ok=False, skipped=False, message=f"Template not found: {base}")
@@ -616,7 +624,7 @@ def _planned_outcome(
 		)
 	else:
 		message = (
-			"Every document the questionnaire calls for already has a review copy in "
+			"Every document the questionnaire calls for already has a draft in "
 			f"{DRAFTS_DIR}."
 			if filed
 			else "The questionnaire calls for no documents to draft."
@@ -814,7 +822,7 @@ def _draft_stage(
 		)
 	else:
 		message = (
-			"Every document the questionnaire calls for already has a review copy in "
+			"Every document the questionnaire calls for already has a draft in "
 			f"{DRAFTS_DIR}."
 			if filed
 			else "The questionnaire calls for no documents to draft."
@@ -916,14 +924,47 @@ def _advance(
 				converter=converter,
 			)
 		else:
-			questionnaire = questionnaire_agent.convert(
-				client,
-				templates,
-				agent_model=model,
-				timeout=timeout,
-				run_root=questionnaire_run,
-				converter=converter,
-			)
+			current = client_lifecycle.current_questionnaire(client)
+			if current.path is not None:
+				# The current form is already the intake the drafting run reads.
+				# Converting it again would only write a second copy of itself.
+				questionnaire = {
+					"status": "current",
+					"ok": True,
+					"message": f"The current questionnaire is {current.path.name}.",
+					"questionnaire": str(current.path),
+					"kind": "current",
+					"answers": None,
+					"report": None,
+					"page_count": 0,
+					"review": [],
+					"mismatches": [],
+					"run_dir": None,
+				}
+			elif current.candidates:
+				questionnaire = {
+					"status": "needs_review",
+					"ok": False,
+					"message": current.problem
+					or "More than one current questionnaire is in Preparation.",
+					"questionnaire": None,
+					"kind": None,
+					"answers": None,
+					"report": None,
+					"page_count": 0,
+					"review": [],
+					"mismatches": [],
+					"run_dir": None,
+				}
+			else:
+				questionnaire = questionnaire_agent.convert(
+					client,
+					templates,
+					agent_model=model,
+					timeout=timeout,
+					run_root=questionnaire_run,
+					converter=converter,
+				)
 	except (questionnaire_agent.QuestionnaireError, OSError) as error:
 		return _outcome(
 			"failed",

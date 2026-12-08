@@ -23,15 +23,19 @@ interface FinalsOutcome {
 
 /**
  * The finals action: accept a reviewed draft's tracked changes, render it to
- * PDF, and file the PDF in `4 - Finals`.
+ * PDF, and file the PDF in its stage. At Finals it works on `3 - Drafts` and
+ * writes `4 - Finals`; at Preparation it converts the engagement letter draft
+ * to a ready PDF beside it.
  */
 export default function FinalizeAction({
-	finalsFolder,
+	stage,
+	stageFolder,
 	reloadKey,
 	onChanged,
 }: {
-	finalsFolder: string;
-	/** Changes when the drafts or finals counts change, so the list reloads. */
+	stage: "preparation" | "drafts";
+	stageFolder: string;
+	/** Changes when the source or output files change, so the list reloads. */
 	reloadKey?: string;
 	onChanged?: () => void;
 }) {
@@ -43,6 +47,7 @@ export default function FinalizeAction({
 	const [running, setRunning] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [outcomes, setOutcomes] = useState<FinalsOutcome[] | null>(null);
+	const preparation = stage === "preparation";
 
 	const loadPlan = useCallback(
 		async (directory: string) => {
@@ -51,6 +56,7 @@ export default function FinalizeAction({
 			try {
 				const result = await invoke<FinalsDocument[]>("plan_client_finals", {
 					workingDir: directory,
+					stage,
 				});
 				if (directory !== folder) return;
 				setDocuments(result);
@@ -68,7 +74,7 @@ export default function FinalizeAction({
 				setLoading(false);
 			}
 		},
-		[folder, reloadKey],
+		[folder, reloadKey, stage],
 	);
 
 	useEffect(() => {
@@ -96,6 +102,7 @@ export default function FinalizeAction({
 					workingDir: folder,
 					documents: [...selected].map((filename) => ({ filename })),
 					agentRepoDir: settings.agent_repo_dir,
+					stage,
 				},
 			);
 			setOutcomes(result);
@@ -108,10 +115,10 @@ export default function FinalizeAction({
 		}
 	};
 
-	const revealFinals = async () => {
+	const revealStage = async () => {
 		if (!folder) return;
 		await invoke("open_file_in_os", {
-			filePath: `${folder}/${finalsFolder}`,
+			filePath: `${folder}/${stageFolder}`,
 		});
 	};
 
@@ -133,14 +140,18 @@ export default function FinalizeAction({
 
 			{!loading && documents.length === 0 && (
 				<p className="text-sm text-base-content/60">
-					No DOCX drafts are in the drafts folder yet.
+					{preparation
+						? "No engagement letter draft is in the preparation folder yet."
+						: "No Word drafts are in the drafts folder yet."}
 				</p>
 			)}
 
 			{documents.length > 0 && (
 				<section className="flex flex-col gap-3">
 					<div className="flex items-baseline justify-between">
-						<SectionHeading>Drafts</SectionHeading>
+						<SectionHeading>
+							{preparation ? "Ready Letter" : "Drafts"}
+						</SectionHeading>
 						<span className="text-xs text-base-content/50">
 							{selected.size} of {pending.length} selected
 						</span>
@@ -172,7 +183,7 @@ export default function FinalizeAction({
 										)}
 										{document.final_filed && (
 											<span className="badge badge-success badge-xs">
-												Final Filed
+												{preparation ? "Ready Letter Filed" : "Final Filed"}
 											</span>
 										)}
 									</div>
@@ -184,7 +195,9 @@ export default function FinalizeAction({
 										<span className="mt-1 block text-xs text-base-content/50">
 											{document.final_filed
 												? document.final_path
-												: "The final PDF will be written to the finals folder."}
+												: preparation
+													? "The ready PDF will be written beside the letter."
+													: "The final PDF will be written to the finals folder."}
 										</span>
 									)}
 								</div>
@@ -202,14 +215,18 @@ export default function FinalizeAction({
 				>
 					{running
 						? "Finalizing..."
-						: `Create ${selected.size} Final PDF${selected.size === 1 ? "" : "s"}`}
+						: preparation
+							? selected.size === 1
+								? "Create Ready Letter"
+								: `Create ${selected.size} Ready Letters`
+							: `Create ${selected.size} Final PDF${selected.size === 1 ? "" : "s"}`}
 				</button>
 				{folder && (
 					<button
 						className="btn btn-ghost btn-sm"
-						onClick={() => void revealFinals()}
+						onClick={() => void revealStage()}
 					>
-						Open Finals Folder
+						{preparation ? "Open Preparation Folder" : "Open Finals Folder"}
 					</button>
 				)}
 			</div>

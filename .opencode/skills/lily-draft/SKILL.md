@@ -12,7 +12,7 @@ The deterministic editing tool owns DOCX manipulation and formatting preservatio
 ## Inputs
 
 - The base DOCX: a pristine template for a new draft or the existing document for a revision.
-- The client directory containing `1 - Preparation/Questionnaire.pdf`. The drafting run derives its record directly from the current PDF.
+- The client directory containing the current questionnaire in `1 - Preparation`, either `Questionnaire.pdf` or its client-qualified `Questionnaire - <Client>.pdf`. The drafting run derives its record directly from that PDF.
 - Written drafting guidance and approved DOCX snippets, when supplied.
 - An output directory for the candidate and review bundle. Keep client data in the task's `.tmp/` directory.
 
