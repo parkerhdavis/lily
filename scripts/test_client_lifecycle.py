@@ -75,6 +75,54 @@ class LifecycleTests(unittest.TestCase):
 		self.assertFalse(client_lifecycle.is_stage_name("Client.lily"))
 
 
+class ClientFolderPathTests(unittest.TestCase):
+	def test_a_questionnaire_anywhere_inside_the_client_finds_the_client(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			root = Path(temporary)
+			client = root / "Example, Client"
+			source = client / "0 - Source" / "Correspondence and Notes" / "Old Questionnaire.pdf"
+			source.parent.mkdir(parents=True)
+			source.write_bytes(b"%PDF-1.4 old")
+			self.assertEqual(client.resolve(), client_lifecycle.client_dir_for_path(source))
+			root_form = client / "Questionnaire.pdf"
+			root_form.write_bytes(b"%PDF-1.4 current")
+			self.assertEqual(client.resolve(), client_lifecycle.client_dir_for_path(root_form))
+			preparation = client / "1 - Preparation"
+			preparation.mkdir()
+			prepared = preparation / "Questionnaire - Example.pdf"
+			prepared.write_bytes(b"%PDF-1.4 prepared")
+			self.assertEqual(client.resolve(), client_lifecycle.client_dir_for_path(prepared))
+
+	def test_a_client_with_only_a_legacy_stage_folder_is_still_found(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			client = Path(temporary) / "Example, Client"
+			source = client / "0 - Setup" / "Old Questionnaire.pdf"
+			source.parent.mkdir(parents=True)
+			source.write_bytes(b"%PDF-1.4 old")
+			self.assertEqual(client.resolve(), client_lifecycle.client_dir_for_path(source))
+
+	def test_a_client_record_is_a_marker(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			client = Path(temporary) / "Example, Client"
+			client.mkdir()
+			(client / "Example, Client.lily").write_text("{}")
+			answers = client / "Questionnaire Answers.json"
+			answers.write_text("{}")
+			self.assertEqual(client.resolve(), client_lifecycle.client_dir_for_path(answers))
+
+	def test_a_loose_questionnaire_has_no_client_folder(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			loose = Path(temporary) / "Old Questionnaire.pdf"
+			loose.write_bytes(b"%PDF-1.4 old")
+			self.assertIsNone(client_lifecycle.client_dir_for_path(loose))
+
+	def test_a_stage_folder_is_not_itself_a_client_folder(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			stage = Path(temporary) / "0 - Source"
+			stage.mkdir()
+			self.assertFalse(client_lifecycle.looks_like_client_dir(stage))
+
+
 class CurrentFileTests(unittest.TestCase):
 	def test_the_fixed_questionnaire_is_current(self) -> None:
 		with tempfile.TemporaryDirectory() as temporary:

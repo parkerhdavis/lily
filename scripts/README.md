@@ -1,10 +1,23 @@
 # Lily Agent Tool Layer
 
-`scripts/lily` is the command line over the client, template, and document primitives that agent workflows need. It reads a client folder, its questionnaire PDF, and the template library; inspects a `.docx` without the UI; extracts and diffs normalized document text; applies minimal formatting-preserving edits; and produces independently verified agent review bundles. Drafting starts from a copied DOCX and its `.instructions.md` sidecar rather than a document plan. The CLI prints JSON unless a command is explicitly a text diff.
+`scripts/lily` is the headless command line over the client, template, and document primitives that agent workflows need. Every workflow the app offers is available here; the GUI is a convenience over the same primitives, never a prerequisite. It reads a client folder, its questionnaire PDF, and the template library; inspects a `.docx` without the UI; extracts and diffs normalized document text; applies minimal formatting-preserving edits; and produces independently verified agent review bundles. Drafting starts from a copied DOCX and its `.instructions.md` sidecar rather than a document plan. The CLI prints JSON unless a command is explicitly a text diff.
 
 ## Commands
 
 ```bash
+# Generate a client's current questionnaire from its source materials
+scripts/lily client prepare --client-dir "/path/to/client"
+
+# Draft selected documents from one questionnaire PDF, headless
+scripts/lily draft --questionnaire "/path/to/Questionnaire - Client.pdf" \
+  --templates-dir "/path/to/Templates" \
+  --document "Pour Over Will" --document "Living Will"
+
+# Show or change the settings the app and the CLI share
+scripts/lily config show
+scripts/lily config set templates_dir "/path/to/Templates"
+scripts/lily config set ollama_api_key "<key>"
+
 # Prepare the folder's file-first workflow and plan its documents (never drafts)
 scripts/lily client advance --client-dir "/path/to/client" \
   --templates-dir "/path/to/Templates" [--stage preparation|drafts]
@@ -42,6 +55,8 @@ scripts/lily docx draft-agent --base "/path/to/Template.docx" \
   --output-dir ".tmp/draft/agent"
 
 # Build the current questionnaire from an old form, or rebuild after editing answers
+scripts/lily questionnaire convert --questionnaire "/path/to/old-questionnaire.pdf" \
+  --templates-dir "/path/to/Templates"
 scripts/lily questionnaire convert --client-dir "/path/to/client" \
   --templates-dir "/path/to/Templates"
 scripts/lily questionnaire rebuild --client-dir "/path/to/client" \
@@ -63,6 +78,49 @@ scripts/lily doctor
 scripts/lily doctor --strict
 ```
 
+## Prepare a Questionnaire
+
+`client prepare` is the goal-sized command: point it at a client folder and it finds the old questionnaire in the source material, uses the configured template library, converts or rebuilds the current form, and writes the four working files into `1 - Preparation`.
+
+```bash
+scripts/lily client prepare --client-dir "/path/to/client"
+```
+
+It needs no source path, template path, or `questionnaire convert` step. A folder with `Questionnaire Answers.json` is rebuilt rather than converted; a folder with a current questionnaire and no answers keeps that form. `--templates-dir` overrides the configured library, and `--run-root` keeps the conversion bundle elsewhere.
+
+Use `questionnaire convert` when you need to name the old form explicitly or choose between several candidates.
+
+## Settings Shared with the App
+
+The CLI reads the same `settings.json` the desktop app writes, so a template library or Ollama Cloud key saved in the app is available headlessly. `config show` prints the settings with the key redacted; `config set` changes one value and writes the file owner-only.
+
+```bash
+scripts/lily config show
+scripts/lily config set templates_dir "/path/to/Templates"
+scripts/lily config set ollama_api_key "<key>"
+scripts/lily config set agent_model "deepseek-v4.1-flash:1017#low"
+```
+
+`LILY_TEMPLATES`, `OLLAMA_API_KEY`, and `LILY_AGENT_MODEL` override the settings file for a single run. The settings file lives at `~/.config/lily/settings.json` unless `LILY_SETTINGS` or `XDG_CONFIG_HOME` moves it.
+
+## Draft from a Questionnaire
+
+`draft` is the short headless path from one completed questionnaire PDF to the tracked-changes drafts an attorney reviews. It needs no answers file, validation receipt, engagement record, or client lifecycle:
+
+```bash
+scripts/lily draft \
+  --questionnaire "/path/to/1 - Preparation/Questionnaire - Client.pdf" \
+  --templates-dir "/path/to/0 - Templates" \
+  --document "Pour Over Will" \
+  --document "Living Will"
+```
+
+The questionnaire is imported through `lily-render --questionnaire`, the same importer the app uses. The record's own document plan supplies each requirement's template and client. A per-client document is drafted once for every client the record names; `--client "Client A"` or `--client "Dawn"` limits it, and a joint document is drafted once. `--document` is repeatable and accepts the names people use, including `Last Will and Testament`, `Pour Over Will`, `Living Will`, `GPOA`, `HPOA`, `HIPAA`, and `Trust`. With no `--document`, every review document in the plan is selected; the engagement letter is not.
+
+Each draft runs through `docx draft-agent` and is filed as the tracked-changes `review-copy.docx` named `<Document> - <Client> (draft).docx`. The run writes `Review Notes.md` beside the drafts with each agent summary and flag. When the questionnaire sits anywhere inside a client folder, the drafts default to that folder's `3 - Drafts` and the Dropbox check uses the client folder; otherwise the output defaults to a `drafts` folder beside the questionnaire. An existing draft is never replaced without `--force`, and a document the record marks not ready is held unless `--force` overrides it.
+
+The generated per-document guidance tells the editor which client record to use. That matters because the imported record keeps Client A in `variables` and Client B in `co_client`; without it, the editor could draft Client B's document from Client A's facts.
+
 ## Agent-First DOCX Drafting
 
 The drafted document is described by a small `docx-edit-script` with `replace_text`, `delete_range`, `insert_snippet`, and `repeat_paragraph` operations. The editor changes text inside existing runs, adds and removes whole recorded paragraphs, or clones one paragraph's formatting for new final text. It never regenerates the document body. Approved snippets are plain DOCX paragraphs without relationships, fields, drawings, notes, or section properties; `repeat_paragraph` refuses such a source for the same reason rather than duplicating it.
@@ -83,7 +141,24 @@ Drafting inputs come from the client folder, the template, and the template's ow
 
 ## Questionnaire Conversion and Rebuild
 
-`questionnaire convert` inspects the source folder and picks the old form. A fillable PDF goes through `read` and `map-legacy` with no model call. A scanned or flat-text PDF is rendered page by page and transcribed with vision tool calls; a DOCX is converted to PDF with WordCraft (or LibreOffice as a fallback) first and then read the same way. The source is a file in `0 - Source` or outside the lifecycle stages; a current form or a final PDF is never chosen as the source. Every path ends by building `Questionnaire - <Client>.pdf`, validating it against the answers, and writing `Conversion Report - <Client>.md` and `Questionnaire Validation.json`, all beside `Questionnaire Answers.json` in `1 - Preparation`.
+`questionnaire convert` turns an old questionnaire into the current form, headlessly. Give it the old form directly, or give it the client folder and let it choose the recommended form from `0 - Source`:
+
+```bash
+scripts/lily questionnaire convert \
+  --questionnaire "/path/to/client/0 - Source/Old Questionnaire.pdf" \
+  --templates-dir "/path/to/0 - Templates"
+```
+
+When the questionnaire sits anywhere inside a client folder, the command infers that folder from its lifecycle stage folders, questionnaire working files, or a `.lily` record. The form can be in the client root, `1 - Preparation`, a correspondence subfolder, or an old stage folder, not only `0 - Source`. A form anywhere else is fine too; name the folder that should receive the converted files with `--client-dir`, which is created if it does not exist:
+
+```bash
+scripts/lily questionnaire convert \
+  --questionnaire "$HOME/Downloads/Old Questionnaire.pdf" \
+  --client-dir "/path/to/client" \
+  --templates-dir "/path/to/0 - Templates"
+```
+
+`--run-root` keeps the conversion bundle elsewhere. A fillable PDF goes through `read` and `map-legacy` with no model call. A scanned or flat-text PDF is rendered page by page and transcribed with vision tool calls; a DOCX is converted to PDF with WordCraft (or LibreOffice as a fallback) first and then read the same way. The source is a file in `0 - Source` or outside the lifecycle stages; a current form or a final PDF is never chosen as the source. Every path ends by building `Questionnaire - <Client>.pdf`, validating it against the answers, and writing `Conversion Report - <Client>.md` and `Questionnaire Validation.json`, all beside `Questionnaire Answers.json` in `1 - Preparation`.
 
 `Questionnaire Validation.json` is the durable validation receipt: `ok`, `page_count`, `questionnaire_sha256` of the exact built PDF, `answers_sha256` of the answers it was validated against, the validator's mismatches, and its full JSON. A build or validation failure writes `ok:false` before it returns, so an earlier good receipt cannot release answers this run never validated. Drafting requires the receipt to say `ok:true` and match both current files; a folder holding a current questionnaire but no answers file keeps the engagement-only gate.
 

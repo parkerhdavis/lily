@@ -817,13 +817,28 @@ class OllamaAgentTests(unittest.TestCase):
 			ollama_agent.chat("key", "deepseek-v4.1-flash:1017#max", [], 8192, 30, ollama_agent.DRAFTING_TOOLS)
 		self.assertEqual("max", captured["payload"]["reasoning_effort"])
 
-	def test_dedicated_environment_key_is_the_only_credential_source(self) -> None:
+	def test_the_environment_key_wins_and_the_settings_key_is_the_fallback(self) -> None:
 		with patch.dict("os.environ", {"OLLAMA_API_KEY": "dedicated-key"}):
-			with patch("subprocess.check_output", side_effect=AssertionError("no subprocess is allowed")):
-				self.assertEqual("dedicated-key", ollama_agent.load_api_key())
+			with patch.object(
+				ollama_agent.lily_settings,
+				"try_read_settings",
+				return_value={"ollama_api_key": "settings-key"},
+			):
+				with patch("subprocess.check_output", side_effect=AssertionError("no subprocess is allowed")):
+					self.assertEqual("dedicated-key", ollama_agent.load_api_key())
 		with patch.dict("os.environ", {}, clear=True):
-			with self.assertRaisesRegex(ValueError, "OLLAMA_API_KEY"):
-				ollama_agent.load_api_key()
+			with patch.object(
+				ollama_agent.lily_settings,
+				"try_read_settings",
+				return_value={"ollama_api_key": "settings-key"},
+			):
+				self.assertEqual("settings-key", ollama_agent.load_api_key())
+		with patch.dict("os.environ", {}, clear=True):
+			with patch.object(
+				ollama_agent.lily_settings, "try_read_settings", return_value={}
+			):
+				with self.assertRaisesRegex(ValueError, "OLLAMA_API_KEY"):
+					ollama_agent.load_api_key()
 
 
 class ReviewSplitTests(unittest.TestCase):

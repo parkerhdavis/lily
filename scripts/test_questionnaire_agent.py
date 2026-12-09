@@ -280,6 +280,114 @@ class QuestionnaireAgentTests(unittest.TestCase):
 		self.assertEqual(["inspect", "read", "map-legacy", "build", "validate", "report"], kinds)
 		self.assertIn("people.01.name: Confirm the roster row.", result["review"])
 
+	def test_an_explicit_source_overrides_the_folder_recommendation(self) -> None:
+		source = self.client / client_lifecycle.SOURCE_DIR / "Old Questionnaire.pdf"
+		source.parent.mkdir(parents=True, exist_ok=True)
+		source.write_bytes(b"%PDF-1.4 old form")
+		other = self.client / client_lifecycle.SOURCE_DIR / "Other.pdf"
+		other.write_bytes(b"%PDF-1.4 other")
+		fake = FakeConverter(
+			inspection(
+				pdf_entry(source, "flat-text"),
+				pdf_entry(other, "flat-text"),
+				recommended=str(other),
+				candidates=[str(other)],
+			)
+		)
+		with (
+			patch.object(questionnaire_agent, "pdf_text", return_value=""),
+			patch.dict(os.environ, {"OLLAMA_API_KEY": "test-key"}),
+			patch.object(
+				ollama_agent,
+				"chat",
+				return_value=submission(
+					values={"a.client.first_name": "Alice"},
+					sources={"a.client.first_name": "page 1"},
+				),
+			),
+			patch.object(
+				questionnaire_agent,
+				"choose_questionnaire",
+				side_effect=AssertionError("an explicit source must not be chosen from the folder"),
+			),
+		):
+			result = convert(
+				self.client,
+				self.templates,
+				source=source,
+				converter=fake,
+				run_root=self.run_root,
+			)
+		self.assertEqual("converted", result["status"])
+		self.assertEqual("flat-text", result["kind"])
+		self.assertEqual(str(source), result["questionnaire"])
+		self.assertEqual(("inspect", str(source.parent)), fake.calls[0])
+
+	def test_a_missing_client_folder_is_created_for_an_explicit_source(self) -> None:
+		source = self.directory / "Loose Questionnaire.pdf"
+		source.write_bytes(b"%PDF-1.4 old form")
+		client = self.directory / "New Client"
+		fake = FakeConverter(
+			inspection(
+				pdf_entry(source, "flat-text"),
+				recommended=str(source),
+				candidates=[str(source)],
+			)
+		)
+		with (
+			patch.object(questionnaire_agent, "pdf_text", return_value=""),
+			patch.dict(os.environ, {"OLLAMA_API_KEY": "test-key"}),
+			patch.object(
+				ollama_agent,
+				"chat",
+				return_value=submission(
+					values={"a.client.first_name": "Alice"},
+					sources={"a.client.first_name": "page 1"},
+				),
+			),
+		):
+			result = convert(
+				client,
+				self.templates,
+				source=source,
+				converter=fake,
+				run_root=self.run_root,
+			)
+		self.assertEqual("converted", result["status"])
+		self.assertTrue((client / client_lifecycle.PREPARATION_DIR).is_dir())
+		answers = json.loads(Path(result["answers"]).read_text())
+		self.assertEqual("New Client", answers["client"])
+		self.assertEqual(str(source), answers["questionnaire"])
+
+	def test_a_missing_explicit_source_names_the_source_in_the_result(self) -> None:
+		source = self.client / client_lifecycle.SOURCE_DIR / "Missing Questionnaire.pdf"
+		result = convert(
+			self.client,
+			self.templates,
+			source=source,
+			converter=FakeConverter(inspection()),
+			run_root=self.run_root,
+		)
+		self.assertEqual("failed", result["status"])
+		self.assertEqual(str(source.resolve()), result["questionnaire"])
+		self.assertIn("Source questionnaire not found", result["message"])
+
+	def test_an_explicit_source_the_converter_does_not_recognize_fails(self) -> None:
+		source = self.client / client_lifecycle.SOURCE_DIR / "Old Questionnaire.pdf"
+		source.parent.mkdir(parents=True, exist_ok=True)
+		source.write_bytes(b"%PDF-1.4 old form")
+		fake = FakeConverter(inspection())
+		result = convert(
+			self.client,
+			self.templates,
+			source=source,
+			converter=fake,
+			run_root=self.run_root,
+		)
+		self.assertEqual("failed", result["status"])
+		self.assertIn("did not recognize", result["message"])
+		self.assertEqual(str(source), result["questionnaire"])
+
 	def test_conversion_never_reads_a_current_form_or_a_final_as_its_source(self) -> None:
 		preparation = self.client / client_lifecycle.PREPARATION_DIR
 		current = preparation / "Questionnaire - Alice Example.pdf"
@@ -662,6 +770,77 @@ class QuestionnaireAgentTests(unittest.TestCase):
 				lily_cli.command_questionnaire_convert(args)
 		self.assertNotEqual(0, context.exception.code)
 		self.assertEqual(result["status"], json.loads(stdout.getvalue())["status"])
+	def test_the_cli_infers_the_client_from_a_questionnaire_under_source(self) -> None:
+		source = self.client / client_lifecycle.SOURCE_DIR / "Old Questionnaire.pdf"
+		source.parent.mkdir(parents=True, exist_ok=True)
+		source.write_bytes(b"%PDF-1.4 old form")
+		args = argparse.Namespace(
+			client_dir=None,
+			questionnaire=str(source),
+			templates_dir=str(self.templates),
+			agent_model=None,
+			timeout=30,
+			run_root=None,
+		)
+		stdout = io.StringIO()
+		with (
+			patch.object(
+				questionnaire_agent,
+				"convert",
+				return_value={"status": "converted", "ok": True},
+			) as convert,
+			contextlib.redirect_stdout(stdout),
+		):
+			lily_cli.command_questionnaire_convert(args)
+		self.assertEqual(self.client, convert.call_args.args[0])
+		self.assertEqual(source.resolve(), convert.call_args.kwargs["source"])
+
+	def test_the_cli_infers_the_client_from_a_questionnaire_in_preparation(self) -> None:
+		source = questionnaire_path(self.client, "Questionnaire - Example.pdf")
+		source.write_bytes(b"%PDF-1.4 current")
+		args = argparse.Namespace(
+			client_dir=None,
+			questionnaire=str(source),
+			templates_dir=str(self.templates),
+			agent_model=None,
+			timeout=30,
+			run_root=None,
+		)
+		stdout = io.StringIO()
+		with (
+			patch.object(
+				questionnaire_agent,
+				"convert",
+				return_value={"status": "converted", "ok": True},
+			) as convert,
+			contextlib.redirect_stdout(stdout),
+		):
+			lily_cli.command_questionnaire_convert(args)
+		self.assertEqual(self.client, convert.call_args.args[0])
+
+	def test_the_cli_refuses_an_explicit_source_without_a_client_folder(self) -> None:
+		outside = self.directory / "Loose Questionnaire.pdf"
+		outside.write_bytes(b"%PDF-1.4 loose")
+		args = argparse.Namespace(
+			client_dir=None,
+			questionnaire=str(outside),
+			templates_dir=str(self.templates),
+			agent_model=None,
+			timeout=30,
+			run_root=None,
+		)
+		with contextlib.redirect_stderr(io.StringIO()):
+			with self.assertRaises(SystemExit) as context:
+				lily_cli.command_questionnaire_convert(args)
+		self.assertNotEqual(0, context.exception.code)
+		parser = lily_cli.build_parser()
+		parsed = parser.parse_args(
+			["questionnaire", "convert", "--questionnaire", str(outside), "--templates-dir", "t"]
+		)
+		self.assertIs(lily_cli.command_questionnaire_convert, parsed.func)
+		self.assertEqual(str(outside), parsed.questionnaire)
+		self.assertIsNone(parsed.client_dir)
+
 		parser = lily_cli.build_parser()
 		parsed = parser.parse_args(
 			["questionnaire", "rebuild", "--client-dir", "c", "--templates-dir", "t"]
@@ -1000,6 +1179,28 @@ class TranscriptionValidationTests(unittest.TestCase):
 			)
 			self.assertEqual(docx, source)
 			self.assertEqual("docx", kind)
+
+	def test_choose_questionnaire_prefers_a_named_source_over_an_earlier_prior_document(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			directory = Path(temporary)
+			fpoa = directory / "FPOA Martinez.pdf"
+			fpoa.write_bytes(b"%PDF")
+			old = directory / "Old Questionnaire - Client.pdf"
+			old.write_bytes(b"%PDF")
+			form = directory / "Estate Planning Questionnaire.pdf"
+			form.write_bytes(b"%PDF")
+			source, kind = choose_questionnaire(
+				inspection(
+					pdf_entry(fpoa, "scanned"),
+					pdf_entry(old, "flat-text"),
+					recommended=str(fpoa),
+					candidates=[str(fpoa), str(old)],
+				),
+				directory,
+				form,
+			)
+			self.assertEqual(old, source)
+			self.assertEqual("flat-text", kind)
 
 	def test_choose_questionnaire_prefers_the_recommended_pdf_over_a_docx(self) -> None:
 		with tempfile.TemporaryDirectory() as temporary:

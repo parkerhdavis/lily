@@ -46,6 +46,7 @@ import client_lifecycle
 import client_names
 import dropbox_sync
 import engagement_agent
+import lily_settings
 import ollama_agent
 import questionnaire_agent
 from lily_cli import import_questionnaire_record
@@ -867,6 +868,7 @@ def _advance(
 	model = (
 		agent_model
 		or os.environ.get("LILY_AGENT_MODEL")
+		or lily_settings.configured_agent_model()
 		or ollama_agent.DEFAULT_MODEL
 	)
 	base = {"client": client, "templates": templates}

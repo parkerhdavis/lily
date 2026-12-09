@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import docx_edit
+import lily_settings
 from docx_utils import extract_document_text, read_docx_xml_parts
 
 API_URL = "https://ollama.com/v1/chat/completions"
@@ -307,13 +308,15 @@ REVIEW_TOOL = {
 def load_api_key() -> str:
 	"""Return the dedicated Ollama Cloud key.
 
-	The draft talks to Ollama Cloud directly, so the key comes from the
-	environment alone; no OpenCode session or CLI is consulted.
+	The environment is checked first, then Lily's shared settings file, so a
+	key saved in the app is available to a headless run. No OpenCode session or
+	other CLI is consulted.
 	"""
-	key = os.environ.get("OLLAMA_API_KEY", "").strip()
+	key = lily_settings.configured_api_key()
 	if not key:
 		raise ValueError(
-			"No Ollama Cloud credential. Set OLLAMA_API_KEY in the environment that runs scripts/lily."
+			"No Ollama Cloud credential. Set OLLAMA_API_KEY in the environment, or save "
+			"the key in Lily's Settings (or `scripts/lily config set ollama_api_key`)."
 		)
 	return key
 

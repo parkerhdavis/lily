@@ -9,7 +9,10 @@ normalized document text; applies minimal formatting-preserving edits; and
 verifies the result.
 
 Usage:
-	scripts/lily client advance --client-dir <client-dir> --templates-dir <templates-dir> [--stage preparation|drafts]
+	scripts/lily config show|set <name> <value>
+	scripts/lily draft --questionnaire <pdf> [--templates-dir <templates-dir>] [--document <name> ...] [--client <name> ...]
+	scripts/lily client prepare --client-dir <client-dir> [--templates-dir <templates-dir>]
+	scripts/lily client advance --client-dir <client-dir> [--templates-dir <templates-dir>] [--stage preparation|drafts]
 	scripts/lily client draft --client-dir <client-dir> --templates-dir <templates-dir> [--stage preparation|drafts]
 	scripts/lily client status <library-root> [--no-sync]
 	scripts/lily client lifecycle <client-dir> [--no-sync]
@@ -21,7 +24,9 @@ Usage:
 	scripts/lily docx tracked --base <template.docx> --candidate <draft.docx> --output <review.docx>
 	scripts/lily docx final --docx <draft.docx> --output <final.pdf>
 	scripts/lily docx draft-agent --base <template.docx> --client-dir <client-dir> --output-dir <dir>
-	scripts/lily questionnaire convert|rebuild --client-dir <client-dir> --templates-dir <templates-dir>
+	scripts/lily questionnaire convert --questionnaire <pdf> [--templates-dir <templates-dir>]
+	scripts/lily questionnaire convert --client-dir <client-dir> [--templates-dir <templates-dir>]
+	scripts/lily questionnaire rebuild --client-dir <client-dir> [--templates-dir <templates-dir>]
 	scripts/lily layout --docx <document.docx> --output-dir <dir>
 	scripts/lily doctor [--strict]
 
@@ -49,6 +54,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from docx_utils import extract_document_text, is_variable_part, render_snapshot
 import client_lifecycle
 import docx_edit
+import lily_settings
 import track_changes
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -203,12 +209,109 @@ def inspect_part(part_name: str, xml: bytes) -> dict:
 
 
 
+def command_config_show(args) -> None:
+	try:
+		settings = lily_settings.read_settings()
+	except ValueError as error:
+		fail(str(error))
+	print(
+		json.dumps(
+			{
+				"path": str(lily_settings.settings_path()),
+				"settings": lily_settings.redacted_settings(settings),
+			},
+			indent=2,
+		)
+	)
+
+
+def command_config_set(args) -> None:
+	try:
+		settings = lily_settings.read_settings()
+	except ValueError as error:
+		fail(str(error))
+	value = args.value.strip()
+	if args.name == "templates_dir":
+		path = Path(value).expanduser()
+		if not path.is_dir():
+			fail(f"Template library not found: {path}")
+		value = str(path.resolve())
+	elif args.name == "ollama_api_key":
+		if not value:
+			fail("The Ollama Cloud key must not be empty.")
+	elif args.name == "agent_model":
+		if not value:
+			fail("The agent model must not be empty.")
+	settings[args.name] = value
+	path = lily_settings.write_settings(settings)
+	print(
+		json.dumps(
+			{
+				"ok": True,
+				"path": str(path),
+				"settings": lily_settings.redacted_settings(settings),
+			},
+			indent=2,
+		)
+	)
+
+
+def command_draft(args) -> None:
+	import draft_workflow
+
+	result = draft_workflow.draft(
+		Path(args.questionnaire).expanduser(),
+		resolve_templates_dir(args.templates_dir),
+		documents=args.documents,
+		clients=args.clients,
+		output_dir=Path(args.output_dir).expanduser() if args.output_dir else None,
+		guidance=[Path(value).expanduser() for value in (args.guidance or [])],
+		agent_model=args.agent_model,
+		timeout=args.timeout,
+		run_root=Path(args.run_root).expanduser() if args.run_root else None,
+		force=args.force,
+		no_sync=args.no_sync,
+		plan_only=args.plan,
+	)
+	print(json.dumps(result, indent=2))
+	if result.get("status") not in {"drafted", "complete", "ready_to_draft"}:
+		raise SystemExit(1)
+
+
+def command_client_prepare(args) -> None:
+	"""Generate or rebuild the client's current questionnaire from its source."""
+	import client_workflow
+
+	result = client_workflow.advance(
+		Path(args.client_dir).expanduser(),
+		resolve_templates_dir(args.templates_dir),
+		agent_model=args.agent_model,
+		timeout=args.timeout,
+		run_root=Path(args.run_root).expanduser() if getattr(args, "run_root", None) else None,
+		stage=client_lifecycle.PREPARATION_STAGE,
+	)
+	questionnaire = result.get("questionnaire") or {}
+	summary = {
+		"status": result.get("status"),
+		"ok": result.get("ok"),
+		"message": questionnaire.get("message") or result.get("message"),
+		"client_dir": result.get("client_dir"),
+		"templates_dir": result.get("templates_dir"),
+		"run_dir": result.get("run_dir"),
+		"questionnaire": questionnaire,
+		"engagement_letter": result.get("documents") or [],
+	}
+	print(json.dumps(summary, indent=2))
+	if result.get("status") not in {"ready_to_draft", "complete"}:
+		raise SystemExit(1)
+
+
 def command_client_advance(args) -> None:
 	import client_workflow
 
 	result = client_workflow.advance(
 		Path(args.client_dir).expanduser(),
-		Path(args.templates_dir).expanduser(),
+		resolve_templates_dir(args.templates_dir),
 		agent_model=args.agent_model,
 		timeout=args.timeout,
 		stage=args.stage,
@@ -223,7 +326,7 @@ def command_client_draft(args) -> None:
 
 	result = client_workflow.draft(
 		Path(args.client_dir).expanduser(),
-		Path(args.templates_dir).expanduser(),
+		resolve_templates_dir(args.templates_dir),
 		agent_model=args.agent_model,
 		timeout=args.timeout,
 		stage=args.stage,
@@ -477,16 +580,11 @@ def command_docx_final(args) -> None:
 	)
 
 
-def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
-	"""Derive the client record from the preparation step's current questionnaire."""
-	current = client_lifecycle.current_questionnaire(client_dir)
-	questionnaire = current.path
-	if questionnaire is None:
-		fail(
-			current.problem
-			or f"No current questionnaire in {client_dir / client_lifecycle.PREPARATION_DIR}; "
-			"the drafting run imports the completed questionnaire"
-		)
+def import_questionnaire_path(questionnaire: Path, output_dir: Path) -> Path:
+	"""Derive a client record from one completed questionnaire PDF."""
+	questionnaire = Path(questionnaire).expanduser().resolve()
+	if not questionnaire.is_file():
+		fail(f"Questionnaire not found: {questionnaire}")
 	binary = resolve_render_binary()
 	if not binary.is_file():
 		fail(
@@ -508,6 +606,19 @@ def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
 	path.parent.mkdir(parents=True, exist_ok=True)
 	path.write_text(json.dumps(record, indent=2) + "\n")
 	return path
+
+
+def import_questionnaire_record(client_dir: Path, output_dir: Path) -> Path:
+	"""Derive the client record from the preparation step's current questionnaire."""
+	current = client_lifecycle.current_questionnaire(client_dir)
+	questionnaire = current.path
+	if questionnaire is None:
+		fail(
+			current.problem
+			or f"No current questionnaire in {client_dir / client_lifecycle.PREPARATION_DIR}; "
+			"the drafting run imports the completed questionnaire"
+		)
+	return import_questionnaire_path(questionnaire, output_dir)
 
 
 def command_docx_draft_agent(args) -> None:
@@ -620,11 +731,38 @@ def command_docx_draft_agent(args) -> None:
 	print(json.dumps(result, indent=2))
 
 
+def resolve_templates_dir(value: str | None) -> Path:
+	"""The explicit template library, or the one Lily's settings names."""
+	candidate = (
+		Path(value).expanduser()
+		if value
+		else lily_settings.configured_templates_dir()
+	)
+	if candidate is None:
+		fail(
+			"No template library is configured. Pass --templates-dir, or set "
+			f"templates_dir in Lily's Settings ({lily_settings.settings_path()})."
+		)
+	candidate = candidate.resolve()
+	if not candidate.is_dir():
+		fail(f"Template library not found: {candidate}")
+	return candidate
+
+
 def resolve_render_binary() -> Path:
 	override = os.environ.get("LILY_RENDER_BIN")
 	if override:
 		return Path(override).expanduser().resolve()
-	return REPO_ROOT / "target" / "debug" / "lily-render"
+	local = REPO_ROOT / "target" / "debug" / "lily-render"
+	if local.is_file():
+		return local
+	# A worktree is a checkout without the main clone's build artifacts. Use
+	# the main checkout's binary when the worktree has not been built.
+	if REPO_ROOT.parent.name == ".worktrees":
+		main = REPO_ROOT.parent.parent / "target" / "debug" / "lily-render"
+		if main.is_file():
+			return main
+	return local
 
 
 
@@ -822,19 +960,35 @@ def command_doctor(args) -> None:
 	import questionnaire_agent
 
 	render_binary = resolve_render_binary()
-	templates = Path(
-		os.environ.get("LILY_TEMPLATES", "~/Carelaw/carelaw-lily/Templates")
-	).expanduser()
+	configured = lily_settings.configured_templates_dir()
+	templates = (
+		configured.expanduser()
+		if configured is not None
+		else Path("~/Carelaw/carelaw-lily/Templates").expanduser()
+	)
 	form = templates / "00 - Questionnaire" / "Estate Planning Questionnaire.pdf"
 	wordcraft = questionnaire_agent.wordcraft_binary()
 	libreoffice = questionnaire_agent.libreoffice_binary()
 	converter = wordcraft or libreoffice
+	settings_path = lily_settings.settings_path()
+	key_source = lily_settings.api_key_source()
 
 	checks = {
 		"python": {"version": sys.version.split()[0], "ok": sys.version_info >= (3, 10)},
 		"lily_render": {"path": str(render_binary), "ok": render_binary.is_file()},
+		"settings": {"path": str(settings_path), "ok": settings_path.is_file()},
 		"templates": {"path": str(templates), "ok": templates.is_dir()},
 		"questionnaire_form": {"path": str(form), "ok": form.is_file()},
+		"ollama_api_key": {
+			"source": key_source,
+			"ok": key_source != "missing",
+			"message": (
+				"Set OLLAMA_API_KEY, save it in Lily's Settings, or run "
+				"`scripts/lily config set ollama_api_key`."
+				if key_source == "missing"
+				else ""
+			),
+		},
 		"pdf_converter": {
 			"path": converter,
 			"backend": "wordcraft" if wordcraft else "libreoffice" if libreoffice else "",
@@ -846,14 +1000,38 @@ def command_doctor(args) -> None:
 		raise SystemExit(1)
 
 
+def client_dir_for_questionnaire(questionnaire: Path | None) -> Path | None:
+	"""The nearest client folder around a questionnaire, by its own markers."""
+	if questionnaire is None:
+		return None
+	return client_lifecycle.client_dir_for_path(questionnaire)
+
+
 def command_questionnaire_convert(args) -> None:
 	import questionnaire_agent
 
+	questionnaire = (
+		Path(args.questionnaire).expanduser()
+		if getattr(args, "questionnaire", None)
+		else None
+	)
+	client_dir = (
+		Path(args.client_dir).expanduser()
+		if getattr(args, "client_dir", None)
+		else client_dir_for_questionnaire(questionnaire)
+	)
+	if client_dir is None:
+		fail(
+			"Name --client-dir, or put the questionnaire inside a client folder "
+			"with its lifecycle folders or questionnaire working files."
+		)
 	result = questionnaire_agent.convert(
-		Path(args.client_dir),
-		Path(args.templates_dir),
+		client_dir,
+		resolve_templates_dir(args.templates_dir),
+		source=questionnaire,
 		agent_model=args.agent_model,
 		timeout=args.timeout,
+		run_root=Path(args.run_root).expanduser() if getattr(args, "run_root", None) else None,
 	)
 	print(json.dumps(result, indent=2))
 	if result.get("status") != "converted" or not result.get("ok"):
@@ -865,7 +1043,7 @@ def command_questionnaire_rebuild(args) -> None:
 
 	result = questionnaire_agent.rebuild(
 		Path(args.client_dir),
-		Path(args.templates_dir),
+		resolve_templates_dir(args.templates_dir),
 	)
 	print(json.dumps(result, indent=2))
 	if result.get("status") != "converted" or not result.get("ok"):
@@ -879,14 +1057,109 @@ def build_parser() -> argparse.ArgumentParser:
 	)
 	subparsers = parser.add_subparsers(dest="command", required=True)
 
+	config = subparsers.add_parser(
+		"config", help="Show or change Lily's shared settings"
+	)
+	config_sub = config.add_subparsers(dest="config_command", required=True)
+	config_show = config_sub.add_parser(
+		"show", help="Print the settings path and every setting, with secrets redacted"
+	)
+	config_show.set_defaults(func=command_config_show)
+	config_set = config_sub.add_parser(
+		"set", help="Set templates_dir, ollama_api_key, or agent_model"
+	)
+	config_set.add_argument(
+		"name",
+		choices=["templates_dir", "ollama_api_key", "agent_model"],
+	)
+	config_set.add_argument("value")
+	config_set.set_defaults(func=command_config_set)
+
+	draft = subparsers.add_parser(
+		"draft",
+		help="Draft selected documents from one questionnaire PDF, without the lifecycle",
+	)
+	draft.add_argument("--questionnaire", required=True, help="The completed questionnaire PDF")
+	draft.add_argument("--templates-dir", help="The template library; defaults to Lily's Settings")
+	draft.add_argument(
+		"--document",
+		action="append",
+		dest="documents",
+		help=(
+			"A document to draft, by the name the plan uses (for example, "
+			"'Pour Over Will' or 'Living Will'); repeat for more. Omit to draft "
+			"every review document the questionnaire calls for."
+		),
+	)
+	draft.add_argument(
+		"--client",
+		action="append",
+		dest="clients",
+		help=(
+			"Client A, Client B, or a client name; repeat for more. Omit to "
+			"draft each per-client document for every client the record names."
+		),
+	)
+	draft.add_argument(
+		"--output-dir",
+		help=(
+			"Where the (draft) DOCX files go. Defaults to the client folder's "
+			"3 - Drafts when the questionnaire is inside one."
+		),
+	)
+	draft.add_argument(
+		"--guidance",
+		action="append",
+		help="Additional written guidance; repeat for multiple files",
+	)
+	draft.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
+	draft.add_argument("--timeout", type=int, default=1800)
+	draft.add_argument(
+		"--run-root",
+		help="Where to keep the importing and drafting bundles; defaults to .tmp/draft",
+	)
+	draft.add_argument(
+		"--plan",
+		action="store_true",
+		help="Import the questionnaire and print the selected documents without drafting",
+	)
+	draft.add_argument(
+		"--force",
+		action="store_true",
+		help="Draft even when a filed copy exists or the record marks the document not ready",
+	)
+	draft.add_argument(
+		"--no-sync",
+		action="store_true",
+		help="Skip the Dropbox check",
+	)
+	draft.set_defaults(func=command_draft)
+
 	client = subparsers.add_parser("client", help="Inspect a client folder")
 	client_sub = client.add_subparsers(dest="client_command", required=True)
+	client_prepare = client_sub.add_parser(
+		"prepare",
+		help="Generate or rebuild the client's current questionnaire from its source materials",
+	)
+	client_prepare.add_argument("--client-dir", required=True, help="The client folder")
+	client_prepare.add_argument(
+		"--templates-dir",
+		help="The template library; defaults to Lily's Settings",
+	)
+	client_prepare.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
+	client_prepare.add_argument("--timeout", type=int, default=1800)
+	client_prepare.add_argument(
+		"--run-root",
+		help="Where to keep the conversion bundle; defaults to .tmp/client-advance",
+	)
+	client_prepare.set_defaults(func=command_client_prepare)
+
 	client_advance = client_sub.add_parser(
 		"advance",
 		help="Prepare a client folder and plan its documents without drafting",
 	)
 	client_advance.add_argument("--client-dir", required=True, help="The client folder")
-	client_advance.add_argument("--templates-dir", required=True, help="The template library")
+	client_advance.add_argument("--templates-dir", help="The template library; defaults to Lily's Settings")
 	client_advance.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	client_advance.add_argument("--timeout", type=int, default=1800)
 	client_advance.add_argument(
@@ -902,7 +1175,7 @@ def build_parser() -> argparse.ArgumentParser:
 		help="Prepare a client folder, then deliberately draft its ready documents",
 	)
 	client_draft.add_argument("--client-dir", required=True, help="The client folder")
-	client_draft.add_argument("--templates-dir", required=True, help="The template library")
+	client_draft.add_argument("--templates-dir", help="The template library; defaults to Lily's Settings")
 	client_draft.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	client_draft.add_argument("--timeout", type=int, default=1800)
 	client_draft.add_argument(
@@ -1025,13 +1298,26 @@ def build_parser() -> argparse.ArgumentParser:
 		"convert", help="Read the folder's old questionnaire into the current form"
 	)
 	questionnaire_convert.add_argument(
-		"--client-dir", required=True, help="Client folder holding the old questionnaire"
+		"--client-dir",
+		help=(
+			"Client folder holding the old questionnaire and receiving the current "
+			"form. Inferred from the questionnaire's nearest client folder."
+		),
 	)
 	questionnaire_convert.add_argument(
-		"--templates-dir", required=True, help="Template library holding 00 - Questionnaire"
+		"--questionnaire",
+		help="The old questionnaire PDF or DOCX to convert, instead of the folder's recommended form",
+	)
+	questionnaire_convert.add_argument(
+		"--templates-dir",
+		help="Template library holding 00 - Questionnaire; defaults to Lily's Settings",
 	)
 	questionnaire_convert.add_argument("--agent-model", default=os.environ.get("LILY_AGENT_MODEL"))
 	questionnaire_convert.add_argument("--timeout", type=int, default=1800)
+	questionnaire_convert.add_argument(
+		"--run-root",
+		help="Where to keep the conversion bundle; defaults to .tmp/questionnaire",
+	)
 	questionnaire_convert.set_defaults(func=command_questionnaire_convert)
 
 	questionnaire_rebuild = questionnaire_sub.add_parser(
@@ -1044,7 +1330,8 @@ def build_parser() -> argparse.ArgumentParser:
 		help="Client folder whose preparation step holds Questionnaire Answers.json",
 	)
 	questionnaire_rebuild.add_argument(
-		"--templates-dir", required=True, help="Template library holding 00 - Questionnaire"
+		"--templates-dir",
+		help="Template library holding 00 - Questionnaire; defaults to Lily's Settings",
 	)
 	questionnaire_rebuild.set_defaults(func=command_questionnaire_rebuild)
 

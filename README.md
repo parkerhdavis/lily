@@ -15,7 +15,7 @@ Lily turns a client's Estate Planning Questionnaire into drafts. An agent edits 
 
 ## Workflow
 
-The app is a GUI over one client's lifecycle. The client folder holds the record, and the six folders inside it are the six lifecycle steps: `0 - Source`, `1 - Preparation`, `2 - Engagement`, `3 - Drafts`, `4 - Finals`, and `5 - Signed`. Each step opens the one action that advances it, so the folder list, the lifecycle, and the actions are the same definition rather than three that can drift apart.
+The workflow is headless first: `scripts/lily` exposes every lifecycle action, and the app is a GUI convenience over the same client folder and document primitives. Nothing in the workflow requires the GUI. The client folder holds the record, and the six folders inside it are the six lifecycle steps: `0 - Source`, `1 - Preparation`, `2 - Engagement`, `3 - Drafts`, `4 - Finals`, and `5 - Signed`. Each step opens the one action that advances it, so the folder list, the lifecycle, and the actions are the same definition rather than three that can drift apart.
 
 ### The Client Lifecycle
 - **Source** holds the source material the matter starts from: old questionnaires, existing documents, correspondence, and notes. Its action is Organize.
@@ -32,6 +32,8 @@ The app is a GUI over one client's lifecycle. The client folder holds the record
 
 ### Build a Questionnaire
 - The folder is the record. Lily reads the old questionnaire from the files already in `0 - Source` and builds the current Estate Planning Questionnaire in `1 - Preparation` as `Questionnaire - <Client>.pdf`. A current form that is already in `1 - Preparation` is the intake itself and is not converted again
+- `scripts/lily client prepare --client-dir <client>` is the one-command path: it finds the old form in the source material, uses the configured template library, converts or rebuilds the current form, and writes the working files into `1 - Preparation`. The CLI reads the same `settings.json` as the app, so a template library or Ollama Cloud key saved in Settings is available headlessly; `scripts/lily config show` and `config set` manage those values
+- `scripts/lily questionnaire convert --questionnaire <old form> --templates-dir <templates>` runs the same conversion headlessly when the form must be named explicitly. When the form sits anywhere inside a client folder, the client folder and the `1 - Preparation` output are inferred from its lifecycle markers; `--client-dir` names the folder explicitly when the form is elsewhere, and is created if needed
 - A fillable form is read field by field; a scanned, handwritten, or plain-text form is transcribed page by page. Anything illegible or ambiguous stays a review item, a minor inferred value such as a state read from the city and ZIP is explicitly marked for attorney review, and every review item holds drafting until the attorney settles it
 - The conversion report lists the values the new form could not place and the questions the attorney has to settle, and the answers file carries the review items that hold drafting until they are resolved
 - Every build writes `Questionnaire Validation.json` beside the form and the answers, with the page count, the hash of the built PDF, the hash of the answers it validated, and the validator's own details. Drafting reads that receipt, so editing the answers or rebuilding the PDF holds drafting until the questionnaire is rebuilt and revalidated
@@ -53,6 +55,12 @@ The app is a GUI over one client's lifecycle. The client folder holds the record
 - The signing date is written into the job as guidance beside the template's own instructions, so every document dates the client's signature the same way
 - Every run drafts from the template, reviews each rendered page, and files a `(draft)` copy in `3 - Drafts`
 - Each run writes `3 - Drafts/Review Notes.md` with every document it selected, the draft's path, and the agent's summary and flags, including the rows that failed
+
+### Draft from a Questionnaire Without the App
+- `scripts/lily draft --questionnaire <pdf> --templates-dir <templates> [--document <name> ...] [--client <name> ...]` is the short headless path from one completed questionnaire to its tracked-changes drafts. It needs no answers file, validation receipt, engagement record, or client lifecycle
+- The questionnaire is imported through the same `lily-render --questionnaire` record the app uses. The record's own document plan supplies each requirement's template and client, so `--document "Pour Over Will" --document "Living Will"` drafts each per-client document for every client the record names. `--client` limits a run to one client; a joint document is drafted once
+- Each selected document runs through `docx draft-agent` and is filed as the tracked-changes `<Document> - <Client> (draft).docx`; the run writes `Review Notes.md` beside it. When the questionnaire sits anywhere inside a client folder, the drafts default to that folder's `3 - Drafts`, and the Dropbox check uses the client folder
+- An existing draft is never replaced without `--force`, and a document the record marks not ready is held unless `--force` overrides it. A failed document does not stop the run; it is recorded and the remaining documents continue
 
 ### Finalize Documents
 - The Finals step lists the DOCX files in `3 - Drafts` and lets the attorney select the approved ones

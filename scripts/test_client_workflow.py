@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -925,6 +926,7 @@ class ClientAdvanceCliTests(unittest.TestCase):
 		result = {"status": "needs_review", "ok": False, "message": "held at the gate"}
 		stdout = io.StringIO()
 		with (
+			patch.object(lily_cli, "resolve_templates_dir", return_value=Path("t")),
 			patch.object(client_workflow, "advance", return_value=result) as advance,
 			contextlib.redirect_stdout(stdout),
 		):
@@ -941,6 +943,7 @@ class ClientAdvanceCliTests(unittest.TestCase):
 		result = {"status": "ready_to_draft", "ok": True, "message": "ready"}
 		stdout = io.StringIO()
 		with (
+			patch.object(lily_cli, "resolve_templates_dir", return_value=Path("t")),
 			patch.object(client_workflow, "advance", return_value=result),
 			contextlib.redirect_stdout(stdout),
 		):
@@ -979,6 +982,7 @@ class ClientDraftCliTests(unittest.TestCase):
 		result = {"status": "needs_review", "ok": False, "message": "Dropbox is syncing"}
 		stdout = io.StringIO()
 		with (
+			patch.object(lily_cli, "resolve_templates_dir", return_value=Path("t")),
 			patch.object(client_workflow, "draft", return_value=result) as draft,
 			contextlib.redirect_stdout(stdout),
 		):
@@ -993,11 +997,68 @@ class ClientDraftCliTests(unittest.TestCase):
 		result = {"status": "drafted", "ok": True, "message": "Drafted 1 document."}
 		stdout = io.StringIO()
 		with (
+			patch.object(lily_cli, "resolve_templates_dir", return_value=Path("t")),
 			patch.object(client_workflow, "draft", return_value=result),
 			contextlib.redirect_stdout(stdout),
 		):
 			lily_cli.command_client_draft(parsed)
 		self.assertEqual("drafted", json.loads(stdout.getvalue())["status"])
+
+
+class RenderBinaryTests(unittest.TestCase):
+	def test_a_worktree_uses_the_main_checkout_binary(self) -> None:
+		with tempfile.TemporaryDirectory() as temporary:
+			main = Path(temporary) / "lily"
+			worktree = main / ".worktrees" / "task"
+			worktree.mkdir(parents=True)
+			binary = main / "target" / "debug" / "lily-render"
+			binary.parent.mkdir(parents=True)
+			binary.write_bytes(b"")
+			with (
+				patch.object(lily_cli, "REPO_ROOT", worktree),
+				patch.dict(os.environ, {"LILY_RENDER_BIN": ""}),
+			):
+				self.assertEqual(binary, lily_cli.resolve_render_binary())
+
+
+class ClientPrepareCliTests(unittest.TestCase):
+	def parse(self):
+		return lily_cli.build_parser().parse_args(
+			["client", "prepare", "--client-dir", "c"]
+		)
+
+	def test_the_parser_targets_the_prepare_command(self) -> None:
+		parsed = self.parse()
+		self.assertIs(lily_cli.command_client_prepare, parsed.func)
+		self.assertIsNone(parsed.templates_dir)
+
+	def test_the_summary_names_the_questionnaire_result(self) -> None:
+		parsed = self.parse()
+		result = {
+			"status": "ready_to_draft",
+			"ok": True,
+			"message": "ready",
+			"client_dir": "/client",
+			"templates_dir": "/templates",
+			"run_dir": "/run",
+			"questionnaire": {
+				"status": "converted",
+				"ok": True,
+				"message": "Built a 13 page questionnaire.",
+			},
+			"documents": [{"filename": "Engagement Letter - Example (draft).docx"}],
+		}
+		stdout = io.StringIO()
+		with (
+			patch.object(lily_cli, "resolve_templates_dir", return_value=Path("/templates")),
+			patch.object(client_workflow, "advance", return_value=result) as advance,
+			contextlib.redirect_stdout(stdout),
+		):
+			lily_cli.command_client_prepare(parsed)
+		summary = json.loads(stdout.getvalue())
+		self.assertEqual("Built a 13 page questionnaire.", summary["message"])
+		self.assertEqual("converted", summary["questionnaire"]["status"])
+		self.assertEqual("preparation", advance.call_args.kwargs["stage"])
 
 
 class QuestionnaireRecordImportTests(unittest.TestCase):

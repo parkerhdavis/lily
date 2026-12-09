@@ -177,6 +177,49 @@ def is_preparation_file(name: str) -> bool:
 	)
 
 
+def looks_like_client_dir(folder: str | Path) -> bool:
+	"""Whether a folder carries a client folder's markers.
+
+	A folder is a client folder when it has one of the lifecycle stage folders,
+	a legacy stage folder, a questionnaire working file at its root, or a
+	``.lily`` record. A stage folder itself is never a client folder; its parent
+	is.
+	"""
+	path = Path(folder).expanduser()
+	if not path.is_dir():
+		return False
+	if path.name in STEP_BY_FOLDER or path.name in LEGACY_STAGE_NAMES:
+		return False
+	if any(
+		(path / name).is_dir()
+		for name in (*STEP_BY_FOLDER, *LEGACY_STAGE_NAMES)
+	):
+		return True
+	try:
+		entries = list(path.iterdir())
+	except OSError:
+		return False
+	if any(entry.is_file() and entry.suffix.lower() == ".lily" for entry in entries):
+		return True
+	return any(entry.is_file() and is_preparation_file(entry.name) for entry in entries)
+
+
+def client_dir_for_path(path: str | Path) -> Path | None:
+	"""The nearest client folder containing a file or folder, when it has markers.
+
+	A questionnaire can sit anywhere inside the client folder: its root, a step
+	folder, a correspondence subfolder, or an old stage folder. A path outside
+	every client folder returns ``None`` so the caller can ask for the folder
+	instead of guessing one.
+	"""
+	resolved = Path(path).expanduser().resolve()
+	start = resolved if resolved.is_dir() else resolved.parent
+	for candidate in (start, *start.parents):
+		if looks_like_client_dir(candidate):
+			return candidate
+	return None
+
+
 @dataclass(frozen=True)
 class CurrentFile:
 	"""The one current questionnaire or report, or the conflict that blocks it."""

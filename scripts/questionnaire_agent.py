@@ -35,6 +35,7 @@ from pathlib import Path
 
 import client_lifecycle
 import client_names
+import lily_settings
 import ollama_agent
 
 QUESTIONNAIRE_PROJECT = "00 - Questionnaire"
@@ -325,11 +326,24 @@ def choose_questionnaire(
 
 	recommended = inspection.get("recommended")
 	if isinstance(recommended, str) and usable(recommended):
-		return _resolved(recommended), questionnaire_kind(inspection, Path(recommended))
+		if QUESTIONNAIRE_NAME.search(Path(recommended).name):
+			return _resolved(recommended), questionnaire_kind(inspection, Path(recommended))
 
-	for path in inspection.get("questionnaire_candidates") or []:
-		if isinstance(path, str) and usable(path):
-			return _resolved(path), questionnaire_kind(inspection, Path(path))
+	candidates = [
+		path
+		for path in inspection.get("questionnaire_candidates") or []
+		if isinstance(path, str) and usable(path)
+	]
+	named_candidates = [
+		path for path in candidates if QUESTIONNAIRE_NAME.search(Path(path).name)
+	]
+	if named_candidates:
+		path = named_candidates[0]
+		return _resolved(path), questionnaire_kind(inspection, Path(path))
+	if isinstance(recommended, str) and usable(recommended):
+		return _resolved(recommended), questionnaire_kind(inspection, Path(recommended))
+	if candidates:
+		return _resolved(candidates[0]), questionnaire_kind(inspection, Path(candidates[0]))
 
 	files = [entry for entry in inspection.get("files") or [] if isinstance(entry, dict) and entry.get("path")]
 	named = [entry for entry in files if QUESTIONNAIRE_NAME.search(Path(str(entry["path"])).name)]
@@ -1515,12 +1529,17 @@ def convert(
 	client_dir: Path | str,
 	templates_dir: Path | str,
 	*,
+	source: Path | str | None = None,
 	agent_model: str | None = None,
 	timeout: int = 1800,
 	run_root: Path | str | None = None,
 	converter: Converter | None = None,
 ) -> dict:
-	"""Convert the folder's old questionnaire into the current form."""
+	"""Convert the folder's old questionnaire into the current form.
+
+	``source`` names the old questionnaire directly. Without it the converter
+	inspects the folder and chooses the best old form in ``0 - Source``.
+	"""
 	client = _resolved(client_dir)
 	templates = _resolved(templates_dir)
 	answers_path = _working_file(client, ANSWERS_FILE)
@@ -1529,8 +1548,6 @@ def convert(
 		project, _, form = _questionnaire_project(templates)
 	except QuestionnaireError as error:
 		return _failed(client, str(error))
-	if not client.is_dir():
-		return _failed(client, f"Client folder not found: {client}")
 	if answers_path.exists():
 		# The answers file is the attorney's edit target. Converting again would
 		# rediscover its fields and destroy that work, so rebuilding is the only
@@ -1556,22 +1573,61 @@ def convert(
 		)
 	run_dir = _run_directory(client, Path(run_root).expanduser() if run_root else None)
 	active = converter or Converter(project)
-	try:
-		inspection = _source_inspection(active.inspect(client), client)
-		source, kind = choose_questionnaire(inspection, client, form)
-	except QuestionnaireError as error:
-		return _failed(client, str(error), run_dir=run_dir)
+	if source is not None:
+		source_path = _resolved(source)
+		if not source_path.is_file():
+			return _failed(
+				client,
+				f"Source questionnaire not found: {source_path}",
+				questionnaire=str(source_path),
+				run_dir=run_dir,
+			)
+		try:
+			inspection = active.inspect(source_path.parent)
+		except QuestionnaireError as error:
+			return _failed(client, str(error), run_dir=run_dir)
+		entry = next(
+			(
+				item
+				for item in inspection.get("files") or []
+				if isinstance(item, dict)
+				and item.get("path")
+				and _resolved(str(item["path"])) == source_path
+			),
+			None,
+		)
+		if entry is None:
+			return _failed(
+				client,
+				f"The converter did not recognize the source questionnaire: {source_path}",
+				questionnaire=str(source_path),
+				run_dir=run_dir,
+			)
+		source_path = _resolved(str(entry["path"]))
+		kind = str(entry.get("kind") or questionnaire_kind(inspection, source_path))
+	else:
+		try:
+			inspection = _source_inspection(active.inspect(client), client)
+			source_path, kind = choose_questionnaire(inspection, client, form)
+		except QuestionnaireError as error:
+			return _failed(client, str(error), run_dir=run_dir)
+
+	if not client.is_dir():
+		try:
+			client.mkdir(parents=True, exist_ok=True)
+		except OSError as error:
+			return _failed(client, f"Client folder could not be created: {error}")
 
 	try:
 		if kind == "fillable":
-			answers = _map_legacy(active, source, client, form, run_dir)
+			answers = _map_legacy(active, source_path, client, form, run_dir)
 		else:
-			answers = _transcribe(active, source, kind, client, form, run_dir, agent_model, timeout)
+			answers = _transcribe(active, source_path, kind, client, form, run_dir, agent_model, timeout)
 	except (QuestionnaireError, ValueError) as error:
 		return _failed(
 			client,
 			str(error),
-			questionnaire=str(source),
+			questionnaire=str(source_path),
 			kind=kind,
 			run_dir=run_dir,
 		)
@@ -1582,7 +1638,7 @@ def convert(
 		return _failed(
 			client,
 			f"The answers could not be written: {error}",
-			questionnaire=str(source),
+			questionnaire=str(source_path),
 			kind=kind,
 			run_dir=run_dir,
 		)
@@ -1594,7 +1650,7 @@ def convert(
 		questionnaire_path,
 		report_path,
 		client,
-		str(source),
+		str(source_path),
 		kind,
 		run_dir,
 	)
@@ -1636,7 +1692,12 @@ def _transcribe(
 	else:
 		raise QuestionnaireError(f"The questionnaire source is not a PDF or DOCX: {source}")
 	api_key = ollama_agent.load_api_key()
-	model = agent_model or os.environ.get("LILY_AGENT_MODEL") or ollama_agent.DEFAULT_MODEL
+	model = (
+		agent_model
+		or os.environ.get("LILY_AGENT_MODEL")
+		or lily_settings.configured_agent_model()
+		or ollama_agent.DEFAULT_MODEL
+	)
 	transcription, _ = transcribe(
 		api_key, model, source_pdf, kind, converter, form, run_dir, timeout
 	)
